@@ -29,8 +29,8 @@ export function InfoLink() {
   return <span className="ml-2 text-xs font-bold text-link">Info</span>;
 }
 
-export function StatusText({ state }: { state: string }) {
-  const ok = ["available", "attached", "associated", "active"].includes(state);
+export function StatusText({ state, ok: forceOk }: { state: string; ok?: boolean }) {
+  const ok = forceOk ?? ["available", "attached", "associated", "active"].includes(state);
   const label = state.charAt(0).toUpperCase() + state.slice(1);
   if (ok)
     return (

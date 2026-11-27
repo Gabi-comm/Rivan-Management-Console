@@ -31,6 +31,7 @@ export type VpcView = {
   internetMonitor: string | null;
   related: RelatedResource[];
   graph: ResourceGraph;
+  apiUrl: string;
 };
 
 const TYPE_LABEL: Record<string, { label: string; slug: string }> = {
@@ -85,6 +86,7 @@ export function buildVpcView(vpc: VpcResource, items: VpcResource[]): VpcView {
         return { type: t.label, id: i.id, name: i.name, state: i.state, href };
       }),
     graph: graphFromResources(vpc, items),
+    apiUrl: `/api/vpc/${vpc.id}`,
   };
 }
 

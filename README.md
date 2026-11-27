@@ -49,7 +49,9 @@ Rivan account, pick a region, and manage cloud building blocks: **VPC, EC2, RDS 
 | **Create VPC** | *VPC only* or *VPC and more*: CIDR with IP counts, IPv6, tenancy, encryption control, 1-3 AZs, public/private subnets, custom subnet CIDRs, NAT (regional / zonal), S3 gateway endpoint, DNS options, tags, live **Preview** map, **Preview code** (Rivan CLI) |
 | **Create VPC workflow** | Step-by-step creation log with links to every new resource, then **View VPC** |
 | **VPC details** | Details plus **Resource map** (hover to trace traffic, Show all details), **CIDRs** (add/remove secondary blocks), **Flow logs** (create/delete), **Tags** (manage), **Related resources** drawer, **Integrations** (internet monitor) |
-| **Resource lists** | Subnets, route tables, internet gateways, NAT gateways, Elastic IPs, endpoints, network ACLs, security groups, DHCP option sets |
+| **Subnets** | Multi-select list (ARN, AZ, route table, NACL…), Actions (subnet settings, replace route table / network ACL, CIDR reservations, share, flow logs, tags, delete), detail tabs (Route table, Network ACL, CIDR reservations, Sharing…), **Create subnet** with several subnets at once and overlap checks |
+| **Route tables** | List with explicit/edge associations and Main, tabs for **Routes** (edit to IGW / NAT targets), **Subnet associations**, **Edge associations**, Route propagation, Tags; Set main route table, **Create route table**, delete |
+| **Resource lists** | Internet gateways, NAT gateways, Elastic IPs, endpoints, network ACLs, security groups, DHCP option sets |
 
 NAT gateways and their Elastic IPs are metered hourly, so they appear in **Cost and usage** on Console Home.
 

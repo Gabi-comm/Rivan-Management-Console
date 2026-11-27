@@ -89,21 +89,21 @@ export function namesById(accountUuid: string): Map<string, string> {
 
 type Insert = { id: string; type: VpcType; name: string; vpcId: string | null; state: string; data: object };
 
-function insertAll(accountUuid: string, region: string, items: Insert[], now: number) {
+export function insertAll(accountUuid: string, region: string, items: Insert[], now: number) {
   const stmt = db.prepare(
     "INSERT INTO vpc_resources (id, account_id, region, type, name, vpc_id, state, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
   );
   for (const i of items) stmt.run(i.id, accountUuid, region, i.type, i.name, i.vpcId, i.state, JSON.stringify(i.data), now);
 }
 
-function meter(accountUuid: string, id: string, type: string, name: string, region: string, rate: number, now: number) {
+export function meter(accountUuid: string, id: string, type: string, name: string, region: string, rate: number, now: number) {
   db.prepare(
     `INSERT INTO resources (id, account_id, service, type, name, region, status, hourly_rate, started_at)
      VALUES (?, ?, 'Virtual Private Cloud', ?, ?, ?, 'running', ?, ?)`,
   ).run(id, accountUuid, type, name || id, region, rate, now);
 }
 
-function transaction<T>(fn: () => T): T {
+export function transaction<T>(fn: () => T): T {
   db.exec("BEGIN");
   try {
     const result = fn();
@@ -445,28 +445,7 @@ export function updateVpc(accountUuid: string, vpcId: string, change: VpcOp) {
       break;
     }
     case "create-flow-log": {
-      const f = change.flowLog ?? ({} as FlowLog);
-      const errors: Record<string, string> = {};
-      if (!["ACCEPT", "REJECT", "ALL"].includes(f.trafficType)) errors.trafficType = "Choose a traffic type.";
-      if (!["rivan-logs", "s3"].includes(f.destinationType)) errors.destinationType = "Choose a destination.";
-      const dest = String(f.destinationName ?? "").trim();
-      if (!dest) errors.destinationName = f.destinationType === "s3" ? "Enter an S3 bucket name." : "Enter a log group name.";
-      else if (f.destinationType === "s3" && !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(dest)) {
-        errors.destinationName = "Bucket names use 3-63 lowercase letters, numbers, dots and hyphens.";
-      }
-      if (![60, 600].includes(Number(f.interval))) errors.interval = "Choose 1 minute or 10 minutes.";
-      if (Object.keys(errors).length) throw new VpcInputError(errors);
-      const logs = [...((data.flowLogs as FlowLog[]) ?? [])];
-      logs.push({
-        id: `fl-${randomBytes(9).toString("hex").slice(0, 17)}`,
-        name: String(f.name ?? "").trim(),
-        trafficType: f.trafficType,
-        destinationType: f.destinationType,
-        destinationName: dest,
-        interval: Number(f.interval) as 60 | 600,
-        createdAt: Date.now(),
-      });
-      data.flowLogs = logs;
+      data.flowLogs = [...((data.flowLogs as FlowLog[]) ?? []), makeFlowLog(change.flowLog)];
       break;
     }
     case "delete-flow-logs": {
@@ -501,4 +480,48 @@ export function runningInstancesByRegion(accountUuid: string): Record<string, nu
     )
     .all(accountUuid) as { region: string; n: number }[];
   return Object.fromEntries(rows.map((r) => [r.region, r.n]));
+}
+
+/** Validate a "Create flow log" form; throws VpcInputError with field errors. */
+export function makeFlowLog(input: Partial<FlowLog> | undefined): FlowLog {
+  const f = input ?? {};
+  const errors: Record<string, string> = {};
+  if (!["ACCEPT", "REJECT", "ALL"].includes(String(f.trafficType))) errors.trafficType = "Choose a traffic type.";
+  if (!["rivan-logs", "s3"].includes(String(f.destinationType))) errors.destinationType = "Choose a destination.";
+  const dest = String(f.destinationName ?? "").trim();
+  if (!dest) errors.destinationName = f.destinationType === "s3" ? "Enter an S3 bucket name." : "Enter a log group name.";
+  else if (f.destinationType === "s3" && !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(dest)) {
+    errors.destinationName = "Bucket names use 3-63 lowercase letters, numbers, dots and hyphens.";
+  }
+  if (![60, 600].includes(Number(f.interval))) errors.interval = "Choose 1 minute or 10 minutes.";
+  if (Object.keys(errors).length) throw new VpcInputError(errors);
+  return {
+    id: `fl-${randomBytes(9).toString("hex").slice(0, 17)}`,
+    name: String(f.name ?? "").trim(),
+    trafficType: f.trafficType as FlowLog["trafficType"],
+    destinationType: f.destinationType as FlowLog["destinationType"],
+    destinationName: dest,
+    interval: Number(f.interval) as 60 | 600,
+    createdAt: Date.now(),
+  };
+}
+
+/** Validate a tag list where "Name" is allowed (it sets the resource name). */
+export function cleanTags(input: unknown): { name: string; tags: Tag[] } {
+  const tags = (Array.isArray(input) ? input : []).map((t: Partial<Tag>) => ({
+    key: String(t?.key ?? "").trim(),
+    value: String(t?.value ?? "").trim(),
+  }));
+  const errors: Record<string, string> = {};
+  const seen = new Set<string>();
+  tags.forEach((t, i) => {
+    if (!t.key) errors[`tag${i}`] = "Tag key is required.";
+    else if (t.key.length > 128) errors[`tag${i}`] = "Keys can be up to 128 characters.";
+    else if (seen.has(t.key)) errors[`tag${i}`] = "Keys must be unique.";
+    else if (t.value.length > 256) errors[`tag${i}`] = "Values can be up to 256 characters.";
+    seen.add(t.key);
+  });
+  if (tags.length > 50) errors.tags = "You can add up to 50 tags.";
+  if (Object.keys(errors).length) throw new VpcInputError(errors);
+  return { name: tags.find((t) => t.key === "Name")?.value ?? "", tags: tags.filter((t) => t.key !== "Name") };
 }

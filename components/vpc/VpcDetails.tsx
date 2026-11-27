@@ -4,7 +4,9 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, type ReactNode } from "react";
 import { ChevronDown, ChevronLeft, ChevronRight, ExternalLink, Info, RotateCw, Search, Settings, X } from "lucide-react";
-import type { VpcView } from "@/lib/vpc-views";
+import type { RelatedResource, VpcView } from "@/lib/vpc-views";
+import type { FlowLog } from "@/lib/vpc-store";
+import type { Tag } from "@/lib/vpc-plan";
 import { ResourceMap } from "./ResourceMap";
 import {
   CopyButton,
@@ -25,6 +27,16 @@ import {
 import { useDismiss } from "@/components/console/useDismiss";
 
 const dash = "–";
+
+/** Anything with an edit API, tags, flow logs and related resources (VPC, subnet…). */
+export type Target = {
+  id: string;
+  name: string;
+  apiUrl: string;
+  flowLogs: FlowLog[];
+  tags: Tag[];
+  related: RelatedResource[];
+};
 
 /* ---------------- Details grid ---------------- */
 
@@ -230,7 +242,7 @@ function EditCidrsModal({ vpc, onClose }: { vpc: VpcView; onClose: () => void })
 
 /* ---------------- Flow logs ---------------- */
 
-function FlowLogsTab({ vpc }: { vpc: VpcView }) {
+export function FlowLogsTab({ vpc }: { vpc: Target }) {
   const router = useRouter();
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
@@ -246,7 +258,7 @@ function FlowLogsTab({ vpc }: { vpc: VpcView }) {
 
   async function remove() {
     setMenu(false);
-    const res = await send(`/api/vpc/${vpc.id}`, "PATCH", { op: "delete-flow-logs", ids: selected });
+    const res = await send(vpc.apiUrl, "PATCH", { op: "delete-flow-logs", ids: selected });
     if (!res.ok) return setError(res.error ?? "Couldn't delete flow logs.");
     setSelected([]);
     router.refresh();
@@ -330,7 +342,7 @@ function FlowLogsTab({ vpc }: { vpc: VpcView }) {
   );
 }
 
-function CreateFlowLogModal({ vpc, onClose }: { vpc: VpcView; onClose: () => void }) {
+export function CreateFlowLogModal({ vpc, onClose }: { vpc: Target; onClose: () => void }) {
   const router = useRouter();
   const [form, setForm] = useState({
     name: "",
@@ -345,7 +357,7 @@ function CreateFlowLogModal({ vpc, onClose }: { vpc: VpcView; onClose: () => voi
 
   async function submit() {
     setBusy(true);
-    const res = await send(`/api/vpc/${vpc.id}`, "PATCH", { op: "create-flow-log", flowLog: form });
+    const res = await send(vpc.apiUrl, "PATCH", { op: "create-flow-log", flowLog: form });
     setBusy(false);
     if (!res.ok) return setErrors(res.errors ?? { form: res.error ?? "Couldn't create the flow log." });
     router.refresh();
@@ -415,13 +427,13 @@ function CreateFlowLogModal({ vpc, onClose }: { vpc: VpcView; onClose: () => voi
 
 /* ---------------- Tags ---------------- */
 
-function TagsTab({ vpc }: { vpc: VpcView }) {
+export function TagsTab({ vpc }: { vpc: Target }) {
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
   const rows = vpc.tags.filter((t) => `${t.key} ${t.value}`.toLowerCase().includes(query.toLowerCase()));
   return (
     <>
-      <Panel title="Tags" actions={<button className={btn} onClick={() => setOpen(true)}>Manage tags</button>}>
+      <Panel title="Tags" count={`(${vpc.tags.length})`} actions={<button className={btn} onClick={() => setOpen(true)}>Manage tags</button>}>
         <FilterBar value={query} onChange={setQuery} placeholder="Filter tags" />
         <div className="mt-2">
           <SimpleTable head={["Key", "Value"]} rows={rows.map((t) => [t.key, t.value || dash])} empty="No tags" />
@@ -432,7 +444,7 @@ function TagsTab({ vpc }: { vpc: VpcView }) {
   );
 }
 
-export function ManageTagsModal({ vpc, onClose }: { vpc: VpcView; onClose: () => void }) {
+export function ManageTagsModal({ vpc, onClose }: { vpc: Target; onClose: () => void }) {
   const router = useRouter();
   const [tags, setTags] = useState(vpc.tags.map((t) => ({ ...t })));
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -440,7 +452,7 @@ export function ManageTagsModal({ vpc, onClose }: { vpc: VpcView; onClose: () =>
 
   async function save() {
     setBusy(true);
-    const res = await send(`/api/vpc/${vpc.id}`, "PATCH", { op: "tags", tags });
+    const res = await send(vpc.apiUrl, "PATCH", { op: "tags", tags });
     setBusy(false);
     if (!res.ok) return setErrors(res.errors ?? { form: res.error ?? "Couldn't save tags." });
     router.refresh();
@@ -460,7 +472,7 @@ export function ManageTagsModal({ vpc, onClose }: { vpc: VpcView; onClose: () =>
       }
     >
       <ErrorAlert message={errors.form ?? errors.tags} />
-      <p className="text-sm text-muted">A tag is a label of a key and an optional value. The Name tag sets the VPC name.</p>
+      <p className="text-sm text-muted">A tag is a label of a key and an optional value. The Name tag sets the resource name.</p>
       <div className="mt-3 space-y-2">
         {tags.map((t, i) => (
           <div key={i}>
@@ -495,7 +507,7 @@ export function ManageTagsModal({ vpc, onClose }: { vpc: VpcView; onClose: () =>
 
 /* ---------------- Related resources ---------------- */
 
-function RelatedTab({ vpc }: { vpc: VpcView }) {
+export function RelatedTab({ vpc }: { vpc: Pick<Target, "related"> }) {
   const [open, setOpen] = useState(false);
   return (
     <>
@@ -538,7 +550,7 @@ function RelatedTab({ vpc }: { vpc: VpcView }) {
   );
 }
 
-function groupBy<T>(items: T[], key: (t: T) => string): [string, T[]][] {
+export function groupBy<T>(items: T[], key: (t: T) => string): [string, T[]][] {
   const map = new Map<string, T[]>();
   for (const i of items) map.set(key(i), [...(map.get(key(i)) ?? []), i]);
   return [...map.entries()];
@@ -756,7 +768,7 @@ export function FilterBar({ value, onChange, placeholder }: { value: string; onC
   );
 }
 
-function SimpleTable({ head, rows, empty }: { head: string[]; rows: ReactNode[][]; empty: string }) {
+export function SimpleTable({ head, rows, empty }: { head: string[]; rows: ReactNode[][]; empty: string }) {
   return (
     <div className="overflow-x-auto">
       <table className="w-full text-sm">
