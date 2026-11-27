@@ -1,0 +1,211 @@
+# Rivan Console: Requirements
+
+Requirements for **Rivan Management Console** (Rivan Console), a self-hosted cloud platform for lab
+networks where users manage VPC, EC2, RDS and S3 resources from a browser.
+
+Status legend: ✅ done (Phase 1) · 🔜 planned (later phase)
+
+---
+
+## 1. Purpose and scope
+
+| Item | Description |
+|------|-------------|
+| Goal | Give students and lab users an AWS-style console to practise cloud networking and services on their own infrastructure |
+| Users | Lab students, instructors, network/cloud engineers |
+| Deployment | One Ubuntu Server VM on VMware with its own static IP, reachable from any browser on the LAN |
+| In scope (Phase 1) | Landing page, account creation with email verification, sign-in, Console Home, header tools, RivanShell, cost and usage |
+| Out of scope (Phase 1) | Creating VPC/EC2/RDS/S3 resources (Phases 2–5), billing payments, multi-user IAM |
+
+---
+
+## 2. System requirements
+
+### 2.1 Host machine (runs VMware)
+
+| Requirement | Minimum | Recommended |
+|-------------|---------|-------------|
+| Hypervisor | VMware Workstation Player 17 / Workstation Pro 17 / ESXi 7 | Workstation Pro 17+ or ESXi 8 |
+| CPU | 4 cores with VT-x/AMD-V enabled | 6+ cores |
+| RAM | 8 GB | 16 GB |
+| Free disk | 40 GB | 80 GB SSD |
+| Network | Wired or Wi-Fi LAN that allows **bridged** networking | Wired Ethernet |
+
+### 2.2 Rivan VM
+
+| Requirement | Value |
+|-------------|-------|
+| OS | Ubuntu Server **24.04 LTS** (64-bit) |
+| vCPU | 2 (minimum) |
+| RAM | 4 GB (minimum), +256 MB per active RivanShell user |
+| Disk | 30 GB |
+| Network adapter | **Bridged** (Replicate physical network connection state) |
+| IP | **Static IPv4** set with netplan, outside the router's DHCP range |
+| Open ports | 22 (SSH), **80** (console), **8025** (Mailpit inbox) |
+| Software | Docker Engine 24+ with the Compose plugin, Git, OpenSSL |
+
+### 2.3 Docker services
+
+| Service | Image | Port | Purpose |
+|---------|-------|------|---------|
+| `nginx` | nginx:1.27-alpine | 80 (public) | Reverse proxy, WebSocket upgrade |
+| `web` | built from `Dockerfile` (node:24-slim) | 3000 (internal) | Next.js app + SQLite |
+| `shell-gateway` | built from `shell-gateway/Dockerfile` | 4000 (internal) | RivanShell WebSocket ↔ Docker |
+| `shell-image` | `rivan/shell:ubuntu` (Ubuntu 24.04) | none | Image for per-account shells (build only) |
+| `mailpit` | axllent/mailpit:v1.27 | 8025 (public), 1025 (internal) | Verification email inbox |
+
+### 2.4 Development machine
+
+| Requirement | Value |
+|-------------|-------|
+| Node.js | **24 or newer** (needed for built-in `node:sqlite`) |
+| npm | 11+ |
+| OS | Windows 10/11, macOS or Linux |
+| Optional | Docker Desktop (to run Mailpit and RivanShell locally) |
+
+### 2.5 Client (end user)
+
+| Requirement | Value |
+|-------------|-------|
+| Browser | Latest Chrome, Edge, Firefox or Safari (JavaScript + WebSocket) |
+| Network | Same LAN as the Rivan VM (or routed to it) |
+| Screen | 360 px wide and up (responsive) |
+
+### 2.6 npm packages
+
+| Package | Use |
+|---------|-----|
+| `next`, `react`, `react-dom` | App framework |
+| `tailwindcss` | Styling |
+| `motion` | Animations |
+| `recharts` | Cost chart |
+| `lucide-react` | Icons |
+| `jose` | JWT sessions and shell tokens |
+| `bcryptjs` | Password hashing |
+| `nodemailer` | Sending verification email |
+| `svg-captcha` | Security Verification images |
+| `@xterm/xterm`, `@xterm/addon-fit` | RivanShell terminal |
+| `ws`, `dockerode` (gateway) | WebSocket server, Docker API |
+| `vitest` (dev) | Unit tests |
+
+---
+
+## 3. Functional requirements
+
+### 3.1 Landing page
+
+| ID | Requirement | Status |
+|----|-------------|--------|
+| FR-L1 | Page titled **"Rivan Management Console"** with the Rivan logo | ✅ |
+| FR-L2 | Header shows **"Sign in to console"** and **"Create account"** | ✅ |
+| FR-L3 | Animated **How it works** walkthrough of 7 steps (account → region → VPC → EC2 → RDS → S3 → cost) with a topology diagram that builds step by step; play/pause and click-to-jump | ✅ |
+| FR-L4 | Service cards for VPC, EC2, RDS, S3 | ✅ |
+| FR-L5 | Animated RivanShell demo in the hero | ✅ |
+
+### 3.2 Create account ("Sign up for Rivan")
+
+| ID | Requirement | Status |
+|----|-------------|--------|
+| FR-S1 | Ask for **root user email address** and **Rivan account name**, then a **Verify email address** button | ✅ |
+| FR-S2 | Reject invalid emails, invalid account names (3–50 chars) and emails that already have an account | ✅ |
+| FR-S3 | Show a **Security Verification** modal: distorted character image, **audio** button, **refresh** button, input "Type the characters as shown above", **Reset** and **Submit** | ✅ |
+| FR-S4 | A wrong CAPTCHA answer shows an error and loads a new image | ✅ |
+| FR-S5 | After the CAPTCHA, show **Confirm it's you** with the email and a **Send verification code** button | ✅ |
+| FR-S6 | Email a **6-digit verification code** (expires in 10 minutes) | ✅ |
+| FR-S7 | **Verification code** screen: 6 input boxes, paste support, max 5 wrong attempts, **resend** after 60 seconds, link to the mail inbox | ✅ |
+| FR-S8 | Set a **root user password** (8+ chars, upper + lower case, number) with a strength meter and confirmation | ✅ |
+| FR-S9 | Create the account with a unique **12-digit account ID**, then return to **Sign in** with a success message | ✅ |
+| FR-S10 | Refreshing the page resumes the wizard at the current step; abandoned sign-ups expire after 30 minutes | ✅ |
+
+### 3.3 Sign in
+
+| ID | Requirement | Status |
+|----|-------------|--------|
+| FR-A1 | Sign in with email + password | ✅ |
+| FR-A2 | Generic error for wrong email or password (no hint which one was wrong) | ✅ |
+| FR-A3 | Rate limit: 10 attempts per email and 30 per IP per 15 minutes | ✅ |
+| FR-A4 | Session lasts 8 hours; signed-in users visiting `/signin` or `/signup` go to the console | ✅ |
+| FR-A5 | Signed-out users visiting `/console` go to sign-in, then back to the page they wanted | ✅ |
+
+### 3.4 Console header
+
+| ID | Requirement | Status |
+|----|-------------|--------|
+| FR-H1 | **Search bar** for services, opened with `Alt+S`, with keyboard navigation | ✅ |
+| FR-H2 | **All services** menu (grid icon) | ✅ |
+| FR-H3 | **RivanShell** button opens a bottom drawer with a real **Ubuntu bash** terminal | ✅ |
+| FR-H4 | **Notifications** bell: unread badge, account events, and a list of **running services** | ✅ |
+| FR-H5 | **Region picker** with **Regions** and **Local Zones** tabs, grouped by geography; the choice is saved per account | ✅ |
+| FR-H6 | **Account menu** shows account name + account ID; dropdown shows **account ID** (copy), **account name**, email, **Sign out** | ✅ |
+| FR-H7 | Help and Settings icons | ✅ placeholder · 🔜 content |
+
+### 3.5 Console Home
+
+| ID | Requirement | Status |
+|----|-------------|--------|
+| FR-C1 | **Console Home** title with "Info" link | ✅ |
+| FR-C2 | **Recently visited** widget lists services the user opened, newest first, with an **All services** button | ✅ |
+| FR-C3 | **Cost and usage** widget shows **current month cost** and **forecasted month-end cost** | ✅ |
+| FR-C4 | Stacked bar chart of the last 6 months by service (RDS, EC2-Compute, VPC, EC2-Other, S3, Others) | ✅ |
+| FR-C5 | Actions menu with **Refresh** and **Go to Billing** | ✅ |
+| FR-C6 | A new account shows $0.00 and "No usage yet" | ✅ |
+
+### 3.6 Cost engine
+
+| ID | Requirement | Status |
+|----|-------------|--------|
+| FR-$1 | Month-to-date = Σ hourly rate × hours each resource ran this month (UTC) | ✅ |
+| FR-$2 | Forecast = month-to-date + hourly rate of running resources × hours left in the month | ✅ |
+| FR-$3 | Resources crossing a month boundary are split between the months | ✅ |
+| FR-$4 | Hourly prices are kept per resource type and region (`lib/pricing.ts`); a resource keeps the rate it was created with | ✅ |
+
+### 3.7 RivanShell
+
+| ID | Requirement | Status |
+|----|-------------|--------|
+| FR-R1 | Each account gets its own Ubuntu 24.04 container with common network tools (ip, ping, traceroute, dig, curl, nc) | ✅ |
+| FR-R2 | Files in the home folder persist between sessions | ✅ |
+| FR-R3 | Terminal resizes with the drawer; drawer can expand, reconnect and close | ✅ |
+| FR-R4 | Up to 3 shell tabs per account; idle containers stop after 15 minutes | ✅ |
+| FR-R5 | Clear error message when the gateway is unreachable | ✅ |
+
+### 3.8 Services (later phases)
+
+| ID | Requirement | Status |
+|----|-------------|--------|
+| FR-V1 | **VPC**: create VPCs (CIDR), subnets, route tables, Internet Gateway, NAT Gateway, security groups | 🔜 Phase 2 |
+| FR-E1 | **EC2**: launch wizard (AMI, instance type, key pair, subnet, security group); start, stop, terminate | 🔜 Phase 3 |
+| FR-D1 | **RDS**: create MySQL/PostgreSQL instances in private subnets; endpoint and port | 🔜 Phase 4 |
+| FR-B1 | **S3**: buckets, upload/download/delete objects with real storage | 🔜 Phase 5 |
+| FR-X1 | Every created resource is metered (cost), listed under running services, and scoped to the selected region | 🔜 Phases 2–5 |
+
+---
+
+## 4. Non-functional requirements
+
+| ID | Category | Requirement |
+|----|----------|-------------|
+| NFR-1 | Security | Passwords hashed with bcrypt (cost 12); verification codes stored as HMAC hashes |
+| NFR-2 | Security | Sessions in httpOnly, SameSite=Lax cookies; secure cookies when HTTPS is enabled |
+| NFR-3 | Security | Shell containers: non-root, all capabilities dropped, no-new-privileges, 256 MB RAM, 0.5 CPU, 128 processes, isolated network |
+| NFR-4 | Security | `SESSION_SECRET` is required in production and never committed |
+| NFR-5 | Availability | All services restart automatically (`restart: unless-stopped`) after a VM reboot |
+| NFR-6 | Data | Account data lives on the `rivan-data` Docker volume and survives container rebuilds |
+| NFR-7 | Performance | Pages load in under 2 s on the LAN; the console supports at least 20 concurrent users on the minimum VM |
+| NFR-8 | Usability | Responsive from 360 px wide; no horizontal scrolling; keyboard access for menus and search |
+| NFR-9 | Accessibility | Labels on all inputs and icon buttons; audio alternative for the CAPTCHA; reduced-motion respected |
+| NFR-10 | Maintainability | TypeScript strict mode; ESLint clean; unit tests for the cost engine |
+| NFR-11 | Portability | Whole stack starts with one command: `docker compose up -d --build` |
+
+---
+
+## 5. Acceptance checklist (Phase 1)
+
+- [ ] VM has a static IP and `http://<vm-ip>` opens the landing page from another PC on the LAN
+- [ ] Create account: email + name → CAPTCHA → Confirm it's you → code arrives in Mailpit (`:8025`) → code accepted → password set
+- [ ] Sign in with the new account lands on **Console Home**
+- [ ] Header: search finds EC2, region switches to a Local Zone and stays after reload, account menu shows the 12-digit ID
+- [ ] Opening a service adds it to **Recently visited**
+- [ ] **Cost and usage** shows $0.00 for a new account
+- [ ] **RivanShell** opens a bash prompt; `whoami` prints `rivan`, `ping -c1 8.8.8.8` works
+- [ ] `npm test`, `npm run lint` and `npm run build` pass

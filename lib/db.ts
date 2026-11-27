@@ -70,6 +70,21 @@ CREATE TABLE IF NOT EXISTS notifications (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS notifications_account ON notifications(account_id, created_at);
+
+-- Networking resources (VPC service). One row per VPC, subnet, route table, gateway…
+CREATE TABLE IF NOT EXISTS vpc_resources (
+  id         TEXT PRIMARY KEY,           -- e.g. vpc-0a1b2c3d4e5f67890
+  account_id TEXT NOT NULL,
+  region     TEXT NOT NULL,
+  type       TEXT NOT NULL,              -- vpc, subnet, route-table, igw, nat, endpoint, nacl, sg, …
+  name       TEXT NOT NULL DEFAULT '',
+  vpc_id     TEXT,
+  state      TEXT NOT NULL,
+  data       TEXT NOT NULL DEFAULT '{}', -- JSON details per type
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS vpc_resources_account ON vpc_resources(account_id, region, type);
+CREATE INDEX IF NOT EXISTS vpc_resources_vpc ON vpc_resources(vpc_id);
 `;
 
 const globalForDb = globalThis as unknown as { rivanDb?: DatabaseSync };
@@ -84,6 +99,9 @@ function open(): DatabaseSync {
 }
 
 export const db: DatabaseSync = globalForDb.rivanDb ?? (globalForDb.rivanDb = open());
+// Re-apply on every module load (all statements are IF NOT EXISTS) so a dev server
+// that cached the connection before a schema change still gets new tables.
+db.exec(SCHEMA);
 
 export function newId(): string {
   return crypto.randomUUID();
