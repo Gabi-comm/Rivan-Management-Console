@@ -12,12 +12,6 @@ export function Navbar() {
           </span>
         </Link>
 
-        <div className="hidden items-center gap-7 text-sm text-black/70 md:flex">
-          <a href="#how" className="hover:text-black">How it works</a>
-          <a href="#services" className="hover:text-black">Services</a>
-          <a href="#lab" className="hover:text-black">Run it in your lab</a>
-        </div>
-
         <div className="flex items-center gap-2 sm:gap-4">
           <Link href="/signin" className="whitespace-nowrap px-1 py-2 text-sm font-medium text-ink hover:underline sm:px-2">
             Sign in<span className="hidden sm:inline"> to console</span>

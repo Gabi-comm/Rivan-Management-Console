@@ -10,25 +10,21 @@ const SERVICES = [
     icon: Network,
     name: "VPC",
     color: "#8c4fff",
-    text: "Isolated networks with CIDR planning, subnets, route tables, Internet and NAT gateways, and security groups.",
   },
   {
     icon: Server,
     name: "EC2",
     color: "#ed7100",
-    text: "Launch, stop and terminate virtual servers. Pick instance types, AMIs and key pairs.",
   },
   {
     icon: Database,
     name: "RDS",
     color: "#c925d1",
-    text: "Managed MySQL and PostgreSQL databases placed in private subnets.",
   },
   {
     icon: HardDrive,
     name: "S3",
     color: "#7aa116",
-    text: "Buckets and objects with real file storage behind them.",
   },
 ];
 
@@ -57,7 +53,6 @@ export function Services() {
                 <s.icon size={22} />
               </span>
               <h3 className="mt-5 text-lg font-semibold">{s.name}</h3>
-              <p className="mt-2 text-sm leading-relaxed text-black/60">{s.text}</p>
             </motion.div>
           ))}
         </div>
@@ -132,7 +127,6 @@ export function Footer() {
           <Image src="/rivan-logo.png" alt="" width={28} height={28} />
           <span>Rivan Management Console · Rivan Security Inc Academy</span>
         </div>
-        <span>Built for the lab. Not affiliated with any public cloud provider.</span>
       </div>
     </footer>
   );

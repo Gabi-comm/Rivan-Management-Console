@@ -28,13 +28,6 @@ export function Hero() {
       />
       <div className="mx-auto grid max-w-6xl items-center gap-12 px-4 pb-20 pt-16 sm:px-6 lg:grid-cols-[1.05fr_1fr] lg:pt-24">
         <div>
-          <motion.p
-            {...fade(0)}
-            className="mb-5 inline-flex items-center gap-2 rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-medium text-black/70"
-          >
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-            Rivan Console · Phase 1
-          </motion.p>
           <motion.h1
             {...fade(0.08)}
             className="text-4xl font-semibold leading-[1.05] tracking-tight sm:text-5xl lg:text-6xl"
@@ -43,12 +36,7 @@ export function Hero() {
             <br />
             running in your lab.
           </motion.h1>
-          <motion.p {...fade(0.16)} className="mt-6 max-w-xl text-lg leading-relaxed text-black/65">
-            Rivan Management Console is a self-hosted cloud platform. Design VPCs, launch EC2
-            instances, spin up RDS databases and store objects in S3, all from one console on
-            your own VMware server.
-          </motion.p>
-          <motion.div {...fade(0.24)} className="mt-9 flex flex-wrap items-center gap-3">
+          <motion.div {...fade(0.16)} className="mt-9 flex flex-wrap items-center gap-3">
             <Link
               href="/signup"
               className="inline-flex items-center gap-2 rounded-lg bg-ink px-5 py-3 font-semibold text-white transition hover:bg-black"

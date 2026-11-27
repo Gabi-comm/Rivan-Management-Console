@@ -8,31 +8,24 @@ import { Pause, Play } from "lucide-react";
 const STEPS = [
   {
     title: "Create your Rivan account",
-    body: "Sign up with your email and an account name. Verify with a security check and a code sent to your inbox. You get a 12-digit account ID.",
   },
   {
     title: "Pick a region",
-    body: "Choose where your resources live, from N. Virginia to Singapore, or a Local Zone like Manila. Switch it from the header at any time.",
   },
   {
     title: "Build a VPC",
-    body: "Carve out a private network (10.0.0.0/16), split it into public and private subnets, and attach an Internet Gateway.",
   },
   {
     title: "Launch EC2 instances",
-    body: "Start virtual servers in the public subnet. Pick an instance type, a key pair and a security group.",
   },
   {
     title: "Attach an RDS database",
-    body: "Run a managed database in the private subnet, reachable only from your instances.",
   },
   {
     title: "Store files in S3",
-    body: "Create buckets and upload objects. Your instances reach S3 through the VPC.",
   },
   {
     title: "Watch your cost",
-    body: "Every running resource is metered by the hour. Console Home shows month-to-date spend and the month-end forecast.",
   },
 ];
 
@@ -97,18 +90,6 @@ export function HowItWorks() {
                       </span>
                       <span className="font-semibold">{s.title}</span>
                     </div>
-                    <AnimatePresence initial={false}>
-                      {active && (
-                        <motion.p
-                          initial={{ height: 0, opacity: 0 }}
-                          animate={{ height: "auto", opacity: 1 }}
-                          exit={{ height: 0, opacity: 0 }}
-                          className="overflow-hidden pl-10 text-sm leading-relaxed text-white/75"
-                        >
-                          <span className="block pt-2">{s.body}</span>
-                        </motion.p>
-                      )}
-                    </AnimatePresence>
                   </button>
                 </li>
               );
