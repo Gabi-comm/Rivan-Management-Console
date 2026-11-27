@@ -2,7 +2,7 @@
 
 import { useCallback, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Check, ChevronDown, Copy, LogOut } from "lucide-react";
+import { Check, ChevronDown, Copy, LogOut, UserRound } from "lucide-react";
 import { useDismiss } from "./useDismiss";
 
 export type ConsoleAccount = {
@@ -40,8 +40,9 @@ export function AccountMenu({ account }: { account: ConsoleAccount }) {
         aria-expanded={open}
         className="flex flex-col items-end rounded px-2 py-0.5 text-right leading-tight hover:bg-black/5"
       >
-        <span className="flex items-center gap-1 rounded bg-black/[0.07] px-1.5 text-xs font-semibold">
-          <span className="max-w-[150px] truncate">
+        <span className="flex items-center gap-1 rounded bg-black/[0.07] px-1.5 py-0.5 text-xs font-semibold sm:py-0">
+          <UserRound size={14} className="sm:hidden" />
+          <span className="hidden max-w-[150px] truncate sm:inline">
             {account.accountName} ({account.accountId})
           </span>
           <ChevronDown size={13} />

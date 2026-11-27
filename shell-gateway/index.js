@@ -1,0 +1,206 @@
+// RivanShell gateway
+//
+// Browser ──WebSocket /shell/?token=…──> this service ──Docker API──> rivanshell-<accountId>
+//
+// Each Rivan account gets one long-lived Ubuntu container (stopped when idle) with a
+// persistent home volume. Every terminal tab is a separate `bash -l` exec in it.
+//
+// Security notes:
+//  • This service mounts /var/run/docker.sock, which is root-equivalent on the VM.
+//    It only acts for a valid, 60-second token signed by the Rivan Console, and it
+//    builds containers from a fixed image + fixed options; nothing comes from user input
+//    except the account ID inside the signed token (digits only).
+//  • Containers: non-root user, all capabilities dropped, no-new-privileges,
+//    memory/CPU/PID limits, their own bridge network.
+
+import http from "node:http";
+import Docker from "dockerode";
+import { jwtVerify } from "jose";
+import { WebSocketServer } from "ws";
+
+const PORT = Number(process.env.PORT || 4000);
+const IMAGE = process.env.SHELL_IMAGE || "rivan/shell:ubuntu";
+const NETWORK = process.env.SHELL_NETWORK || "rivanshell-net";
+const IDLE_MINUTES = Number(process.env.SHELL_IDLE_MINUTES || 15);
+const MAX_SESSIONS_PER_ACCOUNT = 3;
+
+const secretValue = process.env.SESSION_SECRET;
+if (!secretValue || secretValue.length < 16) {
+  console.error("SESSION_SECRET must be set (same value as the web service).");
+  process.exit(1);
+}
+const secret = new TextEncoder().encode(secretValue);
+const docker = new Docker({ socketPath: "/var/run/docker.sock" });
+
+/** accountId -> { sockets: Set<WebSocket>, lastActive: number } */
+const activity = new Map();
+
+function log(...args) {
+  console.log(new Date().toISOString(), ...args);
+}
+
+async function ensureNetwork() {
+  const nets = await docker.listNetworks({ filters: { name: [NETWORK] } });
+  if (!nets.some((n) => n.Name === NETWORK)) {
+    await docker.createNetwork({ Name: NETWORK, Driver: "bridge", Labels: { "rivan.role": "shell" } });
+    log("created network", NETWORK);
+  }
+}
+
+async function ensureContainer(accountId, accountName) {
+  const name = `rivanshell-${accountId}`;
+  let container = docker.getContainer(name);
+  let info;
+  try {
+    info = await container.inspect();
+  } catch (err) {
+    if (err.statusCode !== 404) throw err;
+    container = await docker.createContainer({
+      name,
+      Image: IMAGE,
+      Hostname: `rivan-${accountId.slice(-4)}`,
+      User: "rivan",
+      WorkingDir: "/home/rivan",
+      Cmd: ["sleep", "infinity"],
+      Env: [`RIVAN_ACCOUNT_ID=${accountId}`, `RIVAN_ACCOUNT_NAME=${accountName}`, "TERM=xterm-256color"],
+      Labels: { "rivan.role": "shell", "rivan.account": accountId },
+      HostConfig: {
+        Memory: 256 * 1024 * 1024,
+        MemorySwap: 256 * 1024 * 1024,
+        NanoCpus: 500_000_000, // 0.5 CPU
+        PidsLimit: 128,
+        CapDrop: ["ALL"],
+        SecurityOpt: ["no-new-privileges"],
+        Privileged: false,
+        NetworkMode: NETWORK,
+        Binds: [`rivanshell-home-${accountId}:/home/rivan`],
+        RestartPolicy: { Name: "no" },
+        // Unprivileged ICMP so `ping` works without NET_RAW.
+        Sysctls: { "net.ipv4.ping_group_range": "0 2147483647" },
+      },
+    });
+    log("created container", name);
+    info = await container.inspect();
+  }
+  if (!info.State.Running) {
+    await container.start();
+    log("started container", name);
+  }
+  return container;
+}
+
+async function attach(ws, claims) {
+  const accountId = String(claims.accountId || "");
+  if (!/^\d{12}$/.test(accountId)) throw new Error("bad account id");
+
+  const entry = activity.get(accountId) ?? { sockets: new Set(), lastActive: Date.now() };
+  if (entry.sockets.size >= MAX_SESSIONS_PER_ACCOUNT) {
+    ws.close(4002, "Too many RivanShell tabs open for this account (max 3).");
+    return;
+  }
+  activity.set(accountId, entry);
+  entry.sockets.add(ws);
+
+  const container = await ensureContainer(accountId, String(claims.accountName || "rivan"));
+  const exec = await container.exec({
+    Cmd: ["/bin/bash", "-l"],
+    AttachStdin: true,
+    AttachStdout: true,
+    AttachStderr: true,
+    Tty: true,
+    User: "rivan",
+    WorkingDir: "/home/rivan",
+    Env: ["TERM=xterm-256color"],
+  });
+  const stream = await exec.start({ hijack: true, stdin: true, Tty: true });
+
+  stream.on("data", (chunk) => {
+    entry.lastActive = Date.now();
+    if (ws.readyState === ws.OPEN) ws.send(chunk);
+  });
+  stream.on("end", () => ws.close(1000, "Shell exited."));
+
+  ws.on("message", (raw) => {
+    entry.lastActive = Date.now();
+    let msg;
+    try {
+      msg = JSON.parse(raw.toString());
+    } catch {
+      return;
+    }
+    if (msg.type === "input" && typeof msg.data === "string") {
+      stream.write(msg.data);
+    } else if (msg.type === "resize") {
+      const w = Math.max(10, Math.min(500, Number(msg.cols) || 80));
+      const h = Math.max(5, Math.min(200, Number(msg.rows) || 24));
+      exec.resize({ w, h }).catch(() => {});
+    }
+  });
+
+  ws.on("close", () => {
+    entry.sockets.delete(ws);
+    entry.lastActive = Date.now();
+    stream.end();
+  });
+
+  log("shell opened", accountId);
+}
+
+// Stop containers nobody has used for IDLE_MINUTES. The home volume keeps their files.
+setInterval(async () => {
+  try {
+    const list = await docker.listContainers({ filters: { label: ["rivan.role=shell"] } });
+    for (const c of list) {
+      const accountId = c.Labels["rivan.account"];
+      const entry = activity.get(accountId);
+      const idleMs = entry ? Date.now() - entry.lastActive : Infinity;
+      if ((!entry || entry.sockets.size === 0) && idleMs > IDLE_MINUTES * 60_000) {
+        await docker.getContainer(c.Id).stop({ t: 5 }).catch(() => {});
+        activity.delete(accountId);
+        log("stopped idle container", c.Names[0]);
+      }
+    }
+  } catch (err) {
+    log("idle reaper error", err.message);
+  }
+}, 60_000);
+
+const server = http.createServer((req, res) => {
+  if (req.url === "/healthz") {
+    res.writeHead(200, { "Content-Type": "text/plain" }).end("ok");
+    return;
+  }
+  res.writeHead(404).end();
+});
+
+const wss = new WebSocketServer({ noServer: true });
+
+server.on("upgrade", async (req, socket, head) => {
+  const url = new URL(req.url, "http://localhost");
+  if (!url.pathname.startsWith("/shell")) {
+    socket.destroy();
+    return;
+  }
+  let claims;
+  try {
+    const token = url.searchParams.get("token") || "";
+    ({ payload: claims } = await jwtVerify(token, secret, {
+      audience: "rivanshell",
+      issuer: "rivan-console",
+    }));
+  } catch {
+    socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    attach(ws, claims).catch((err) => {
+      log("attach failed", err.message);
+      ws.close(1011, "Couldn't start your RivanShell container. Check the gateway logs.");
+    });
+  });
+});
+
+ensureNetwork()
+  .catch((err) => log("network setup failed (is the Docker socket mounted?)", err.message))
+  .finally(() => server.listen(PORT, () => log(`RivanShell gateway listening on :${PORT}`)));

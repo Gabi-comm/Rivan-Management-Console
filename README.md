@@ -1,36 +1,76 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Rivan Management Console
 
-## Getting Started
+A self-hosted, cloud-style console for lab networks. Sign up, pick a region, and (in coming
+phases) build VPCs, launch EC2 instances, run RDS databases and store objects in S3. It runs on a
+VMware Ubuntu VM with its own IP.
 
-First, run the development server:
+## Phase 1 (this build)
 
-```bash
+- **Landing page** with an animated "How it works" walkthrough
+- **Sign up**: email + account name → Security Verification (CAPTCHA) → Confirm it's you →
+  6-digit email code → root password → a 12-digit account ID
+- **Sign in** with sessions (signed JWT cookie, 8 h)
+- **Console Home**
+  - Header: service search (`Alt+S`), services menu, **RivanShell** (real Ubuntu bash per account),
+    notifications (events + running services), region / Local Zone picker, account menu
+    (account ID, name, email, sign out)
+  - **Recently visited** services
+  - **Cost and usage**: month-to-date cost, month-end forecast, 6-month stacked chart by service
+
+## Stack
+
+| Part | Tech |
+|------|------|
+| Web | Next.js 16 (App Router), React 19, Tailwind CSS 4, Motion, Recharts |
+| Data | SQLite through Node's built-in `node:sqlite` (file on a Docker volume) |
+| Auth | bcrypt + signed JWT cookie (`jose`), route guard in `proxy.ts` |
+| Email | Nodemailer → Mailpit |
+| RivanShell | xterm.js ↔ WebSocket ↔ `shell-gateway` (ws + dockerode) ↔ per-account Ubuntu container |
+
+## Local development (Windows)
+
+```powershell
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open the URL `next dev` prints (http://localhost:3000, or the next free port).
+Without Mailpit running, verification codes are printed in the dev server terminal:
+`[rivan-mail] ... Code for you@example.com: 123456`. RivanShell needs Docker, so it only works on
+the VM.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+Local test account (exists only in your local `data/rivan.db`, which git ignores):
+`tester@rivan.test` / `RivanLab2026!`
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+```powershell
+npm test        # cost engine unit tests
+npm run lint
+npm run build
+```
 
-## Learn More
+## Deploy to the VMware VM
 
-To learn more about Next.js, take a look at the following resources:
+See [deploy/VMWARE_SETUP.md](deploy/VMWARE_SETUP.md): a bridged NIC, a static IP, Docker, then
+`docker compose up -d --build`.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## How cost is calculated
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+`lib/cost.ts` (pure, unit-tested):
 
-## Deploy on Vercel
+- **Month-to-date** = Σ hourly rate × hours each resource ran since the 1st of the month (UTC)
+- **Forecast** = month-to-date + (hourly rate of resources still running) × hours left in the month
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+Hourly rates live in `lib/pricing.ts`. Later phases store the rate on each `resources` row when it
+is created, so changing prices never rewrites past bills.
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+## Project map
+
+```
+app/                 pages + API routes (api/auth/*, api/console/*)
+components/landing   landing page sections
+components/auth      sign-up/sign-in UI, Security Verification modal
+components/console   header widgets, Console Home widgets, RivanShell drawer
+lib/                 db, sessions, signup flow, regions, services, pricing, cost engine
+shell-gateway/       RivanShell WebSocket gateway + Ubuntu image
+deploy/              VMware guide
+```

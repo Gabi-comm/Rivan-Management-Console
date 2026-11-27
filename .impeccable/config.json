@@ -1,0 +1,14 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "overused-font",
+        "value": "arial",
+        "createdAt": "2026-11-27T22:11:44.778Z",
+        "reason": "Claude: lib/mail.ts is HTML email; email clients need web-safe fonts like Arial, so a custom face would not load"
+      }
+    ]
+  }
+}

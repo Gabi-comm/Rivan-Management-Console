@@ -19,11 +19,14 @@ export async function POST(req: Request) {
     return Response.json({ error: `Wait ${wait}s before requesting another code.` }, { status: 429 });
   }
 
+  // Reserve the send slot first, so a double click can't send two emails.
   const code = generateCode();
+  updateSignupSession(s.id, { code_sent_at: Date.now() });
   try {
     await sendVerificationCode(s.email, s.accountName, code);
   } catch (err) {
     console.error("[send-code]", err);
+    updateSignupSession(s.id, { code_sent_at: s.codeSentAt });
     return Response.json(
       { error: "We couldn't send the email. Check that Mailpit is running." },
       { status: 502 },
@@ -33,7 +36,6 @@ export async function POST(req: Request) {
     step: "code",
     code_hash: hashSecret(code),
     code_expires_at: Date.now() + CODE_TTL_MS,
-    code_sent_at: Date.now(),
     attempts: 0,
   });
 

@@ -6,6 +6,9 @@ const transport = nodemailer.createTransport({
   port: Number(process.env.SMTP_PORT || 1025),
   secure: false,
   ignoreTLS: true, // Mailpit speaks plain SMTP inside the VM
+  connectionTimeout: 5_000,
+  greetingTimeout: 5_000,
+  socketTimeout: 10_000,
 });
 
 export async function sendVerificationCode(to: string, accountName: string, code: string) {

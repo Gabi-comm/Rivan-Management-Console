@@ -54,6 +54,9 @@ export function RivanShellDrawer({ region, onClose }: { region: string; onClose:
         url || `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/shell/`;
       ws = new WebSocket(`${base}?token=${encodeURIComponent(token)}`);
       ws.binaryType = "arraybuffer";
+      const connectTimer = setTimeout(() => {
+        if (ws && ws.readyState === WebSocket.CONNECTING) ws.close();
+      }, 8000);
 
       const sendSize = () => {
         if (ws?.readyState === WebSocket.OPEN) {
@@ -62,6 +65,7 @@ export function RivanShellDrawer({ region, onClose }: { region: string; onClose:
       };
 
       ws.onopen = () => {
+        clearTimeout(connectTimer);
         setStatus("connected");
         sendSize();
         term.focus();
@@ -70,6 +74,7 @@ export function RivanShellDrawer({ region, onClose }: { region: string; onClose:
         term.write(typeof e.data === "string" ? e.data : new Uint8Array(e.data));
       };
       ws.onclose = (e) => {
+        clearTimeout(connectTimer);
         if (disposed) return;
         setStatus(e.code === 1000 ? "closed" : "error");
         setMessage(
@@ -95,6 +100,7 @@ export function RivanShellDrawer({ region, onClose }: { region: string; onClose:
       ro.observe(hostRef.current);
 
       cleanup = () => {
+        clearTimeout(connectTimer);
         ro.disconnect();
         input.dispose();
         ws?.close(1000);

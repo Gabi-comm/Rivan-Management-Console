@@ -14,10 +14,10 @@ export function Widget({
   className?: string;
 }) {
   return (
-    <section className={`flex flex-col rounded-2xl border border-line bg-white shadow-sm ${className}`}>
-      <div className="flex items-center gap-2 border-b border-line px-4 py-3.5">
+    <section className={`flex min-w-0 flex-col rounded-2xl border border-line bg-white shadow-sm ${className}`}>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-2 border-b border-line px-4 py-3.5">
         <GripVertical size={16} className="text-black/40" aria-hidden />
-        <h2 className="text-lg font-bold">{title}</h2>
+        <h2 className="whitespace-nowrap text-lg font-bold">{title}</h2>
         <button className="text-xs font-bold text-link hover:underline">Info</button>
         <div className="ml-auto flex items-center gap-2">
           {actions}

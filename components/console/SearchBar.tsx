@@ -38,7 +38,7 @@ export function SearchBar() {
   }
 
   return (
-    <div ref={ref} className="relative w-full max-w-[620px]">
+    <div ref={ref} className="relative min-w-0 flex-1 md:max-w-[620px]">
       <div className="flex h-9 items-center gap-2 rounded-lg border border-[#8c8c94] bg-white px-3 focus-within:border-link focus-within:ring-2 focus-within:ring-link/20">
         <Search size={17} className="shrink-0 text-black/60" />
         <input

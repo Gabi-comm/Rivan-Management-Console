@@ -1,0 +1,127 @@
+# Running Rivan Console on a VMware VM
+
+The goal: one Ubuntu Server VM with its own IP on your LAN, so any browser on the network can open
+`http://<vm-ip>` and use Rivan Console.
+
+```
+Your PC / any LAN device ──http://192.168.1.50──▶ Nginx :80 ─┬─▶ web (Next.js :3000) ─▶ SQLite volume
+                                                             ├─▶ /shell/ ─▶ shell-gateway :4000 ─▶ rivanshell-<id> containers
+                          ──http://192.168.1.50:8025──▶ Mailpit (verification emails)
+```
+
+## 1. Create the VM
+
+1. Download **Ubuntu Server 24.04 LTS** ISO.
+2. VMware Workstation / Player: **Create a New Virtual Machine** → use the ISO.
+   - 2 vCPU, **4 GB RAM**, 30 GB disk
+3. **VM Settings → Network Adapter → Bridged** (tick *Replicate physical network connection state*).
+   Bridged mode puts the VM directly on your LAN, so it gets its own IP like any other device.
+   (NAT would hide it behind your PC; Host-only would make it reachable only from your PC.)
+4. Install Ubuntu. Tick **Install OpenSSH server** so you can SSH in from your PC.
+
+## 2. Give it a static IP
+
+Find the interface name and your current network:
+
+```bash
+ip -br addr          # e.g. ens33  UP  192.168.1.37/24
+ip route | grep default   # e.g. default via 192.168.1.1
+```
+
+Edit netplan (the file name may differ; use the one in `/etc/netplan/`):
+
+```bash
+sudo nano /etc/netplan/50-cloud-init.yaml
+```
+
+```yaml
+network:
+  version: 2
+  ethernets:
+    ens33:                      # your interface name
+      dhcp4: false
+      addresses: [192.168.1.50/24]   # pick a free IP outside your router's DHCP range
+      routes:
+        - to: default
+          via: 192.168.1.1           # your router
+      nameservers:
+        addresses: [1.1.1.1, 8.8.8.8]
+```
+
+```bash
+sudo chmod 600 /etc/netplan/*.yaml
+sudo netplan try      # press Enter to keep it if SSH still works
+ip -br addr           # should now show 192.168.1.50/24
+```
+
+If cloud-init keeps overwriting the file, disable its network config:
+`echo 'network: {config: disabled}' | sudo tee /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg`
+
+## 3. Install Docker
+
+```bash
+curl -fsSL https://get.docker.com | sudo sh
+sudo usermod -aG docker $USER
+newgrp docker
+docker compose version
+```
+
+## 4. Get Rivan Console and configure it
+
+```bash
+git clone https://github.com/<your-user>/Rivan-Management-Console.git
+cd Rivan-Management-Console
+cp .env.example .env
+sed -i "s/^SESSION_SECRET=.*/SESSION_SECRET=$(openssl rand -hex 32)/" .env
+```
+
+Leave `MAIL_INBOX_URL` and `SHELL_WS_URL` empty. The app works them out from the address you browse to.
+
+## 5. Start it
+
+```bash
+docker compose up -d --build
+docker compose ps          # nginx, web, shell-gateway, mailpit should be "running"
+```
+
+The first build takes a few minutes (it also builds the `rivan/shell:ubuntu` image for RivanShell).
+
+## 6. Open the firewall
+
+```bash
+sudo ufw allow OpenSSH
+sudo ufw allow 80/tcp
+sudo ufw allow 8025/tcp
+sudo ufw enable
+```
+
+## 7. Use it
+
+From any PC on the LAN:
+
+- Console: **http://192.168.1.50**
+- Verification emails: **http://192.168.1.50:8025** (Mailpit inbox; the sign-up page links to it)
+
+Optional friendly name: add `192.168.1.50  rivan.console` to `C:\Windows\System32\drivers\etc\hosts`
+on your PCs, then browse to `http://rivan.console`.
+
+## Operations
+
+| Task | Command |
+|------|---------|
+| Logs | `docker compose logs -f web` (or `shell-gateway`, `nginx`) |
+| Update after `git pull` | `docker compose up -d --build` |
+| Back up accounts | `docker run --rm -v rivan-management-console_rivan-data:/data -v $PWD:/b alpine cp /data/rivan.db /b/` |
+| List RivanShell containers | `docker ps --filter label=rivan.role=shell` |
+| Stop everything | `docker compose down` (data volume is kept) |
+
+## Security notes (lab use)
+
+- **Mailpit's inbox is open to the whole LAN**, so anyone who can reach port 8025 can read
+  verification codes. That's fine for a lab. Outside one, set a UI password (`MP_UI_AUTH_FILE`)
+  or switch `SMTP_HOST` to a real mail server.
+- **The shell gateway mounts the Docker socket**, which is root-equivalent on the VM. It only
+  accepts 60-second tokens signed with `SESSION_SECRET` and only starts containers from the fixed
+  `rivan/shell:ubuntu` image (non-root, no capabilities, 256 MB, 0.5 CPU, 128 processes).
+  Keep `SESSION_SECRET` private.
+- The site is plain HTTP. If you add TLS later, set `COOKIE_SECURE=true` in `.env`.

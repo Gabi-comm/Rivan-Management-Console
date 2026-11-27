@@ -12,7 +12,7 @@ export function RecentlyVisited({ visits }: { visits: { service: string; visited
       actions={
         <Link
           href="/console/services"
-          className="rounded-full border border-[#8c8c94] px-3.5 py-1 text-sm font-bold hover:bg-black/[0.03]"
+          className="whitespace-nowrap rounded-full border border-[#8c8c94] px-3.5 py-1 text-sm font-bold hover:bg-black/[0.03]"
         >
           All services
         </Link>
