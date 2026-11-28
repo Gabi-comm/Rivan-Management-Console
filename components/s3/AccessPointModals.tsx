@@ -9,7 +9,7 @@ import type {
 } from "@/lib/s3-types";
 import { CopyButton, ErrorAlert, KeyValue, Modal, send } from "@/components/vpc/ui";
 import { btn, btnPrimary, field, fieldError } from "@/components/vpc/styles";
-import { anyPublicAllowed, BlockPublicAccessEditor } from "./S3Ui";
+import { anyPublicAllowed, BlockPublicAccessEditor, useOrigin } from "./S3Ui";
 import { regionLabel, when } from "./format";
 
 export function CreateAccessPointModal({
@@ -36,7 +36,9 @@ export function CreateAccessPointModal({
   const [bucketOwn, setBucketOwn] = useState(defaultBucket ?? buckets[0]?.name ?? "");
   const [bucketOther, setBucketOther] = useState(defaultBucket ?? "");
   const [networkOrigin, setNetworkOrigin] = useState<"Internet" | "VPC">("Internet");
-  const [vpcId, setVpcId] = useState(vpcs[0]?.id ?? "");
+  const initialBucket = defaultBucket ?? buckets[0]?.name ?? "";
+  const initialRegion = buckets.find((b) => b.name === initialBucket)?.region ?? defaultRegion;
+  const [vpcId, setVpcId] = useState(() => vpcs.find((v) => v.region === initialRegion)?.id ?? "");
   const [bpa, setBpa] = useState<BlockPublicAccess>({
     blockPublicAcls: true,
     ignorePublicAcls: true,
@@ -51,6 +53,9 @@ export function CreateAccessPointModal({
 
   const selectedBucket = bucketMode === "own" ? bucketOwn : bucketOther.trim();
   const bucketRegion = buckets.find((b) => b.name === selectedBucket)?.region ?? defaultRegion;
+  const regionVpcs = vpcs.filter((v) => v.region === bucketRegion);
+  const effectiveVpcId =
+    regionVpcs.length > 0 && !regionVpcs.some((v) => v.id === vpcId) ? regionVpcs[0].id : vpcId;
 
   const examplePolicy = JSON.stringify(
     {
@@ -76,16 +81,18 @@ export function CreateAccessPointModal({
     setError(null);
     setBpaAckError(undefined);
     const trimmedName = name.trim();
-    if (trimmedName.length < 3 || trimmedName.length > 50 || !/^[a-z0-9-]+$/.test(trimmedName)) {
-      setError("Access point name must be 3–50 characters (lowercase letters, numbers, and hyphens).");
+    if (!/^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$/.test(trimmedName)) {
+      setError(
+        "Access point name must be 3–50 characters (lowercase letters, numbers, and hyphens) and begin and end with a letter or number.",
+      );
       return;
     }
     if (!selectedBucket) {
       setError("Choose or enter a bucket name.");
       return;
     }
-    if (networkOrigin === "VPC" && !vpcId.trim()) {
-      setError("Select or enter a VPC ID for VPC network origin.");
+    if (networkOrigin === "VPC" && !effectiveVpcId.trim()) {
+      setError(`Select a VPC in ${bucketRegion} for VPC network origin.`);
       return;
     }
     if (anyPublicAllowed(bpa) && !bpaAck) {
@@ -106,7 +113,7 @@ export function CreateAccessPointModal({
       name: trimmedName,
       bucket: selectedBucket,
       networkOrigin,
-      vpcId: networkOrigin === "VPC" ? vpcId.trim() : null,
+      vpcId: networkOrigin === "VPC" ? effectiveVpcId.trim() : null,
       blockPublicAccess: bpa,
       policy: trimmedPolicy || null,
     };
@@ -234,27 +241,33 @@ export function CreateAccessPointModal({
           </label>
           {networkOrigin === "VPC" && (
             <div className="pt-1">
-              {vpcs.length > 0 ? (
+              {regionVpcs.length > 0 ? (
                 <select
                   aria-label="VPC ID"
                   className={field}
-                  value={vpcId}
+                  value={effectiveVpcId}
                   onChange={(e) => setVpcId(e.target.value)}
                 >
-                  {vpcs.map((v) => (
+                  {regionVpcs.map((v) => (
                     <option key={v.id} value={v.id}>
                       {v.id} {v.name ? `(${v.name})` : ""} — {v.region}
                     </option>
                   ))}
                 </select>
               ) : (
-                <input
-                  aria-label="VPC ID"
-                  className={`${field} font-mono text-xs`}
-                  placeholder="vpc-0123456789abcdef0"
-                  value={vpcId}
-                  onChange={(e) => setVpcId(e.target.value)}
-                />
+                <div className="space-y-1.5">
+                  <p className="text-xs text-[#b80000]">
+                    No VPCs found in {bucketRegion}. Create a VPC in {bucketRegion} first or enter a valid VPC ID in
+                    that Region.
+                  </p>
+                  <input
+                    aria-label="VPC ID"
+                    className={`${field} font-mono text-xs`}
+                    placeholder="vpc-0123456789abcdef0"
+                    value={vpcId}
+                    onChange={(e) => setVpcId(e.target.value)}
+                  />
+                </div>
               )}
             </div>
           )}
@@ -330,6 +343,25 @@ export function AccessPointDetailModal({
   const [error, setError] = useState<string | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const origin = useOrigin();
+  const aliasEndpoint = origin ? `${origin}/s3/${ap.alias}/` : `/s3/${ap.alias}/`;
+  const exampleEditPolicy = JSON.stringify(
+    {
+      Version: "2012-10-17",
+      Statement: [
+        {
+          Sid: "AllowReadViaAccessPoint",
+          Effect: "Allow",
+          Principal: { AWS: `arn:rivan:iam::${ap.accountId}:root` },
+          Action: ["s3:GetObject", "s3:ListBucket"],
+          Resource: [ap.arn, `${ap.arn}/object/*`],
+        },
+      ],
+    },
+    null,
+    2,
+  );
 
   async function savePolicy() {
     setError(null);
@@ -424,8 +456,8 @@ export function AccessPointDetailModal({
               <CopyButton value={ap.alias} label="" />
               {ap.alias}
             </span>
-            <span className="mt-0.5 block text-[11px] text-muted">
-              Usable anywhere a bucket name is accepted, e.g. <code>/s3/{ap.alias}/&lt;key&gt;</code>
+            <span className="mt-0.5 block break-all text-[11px] text-muted">
+              Endpoint: <code className="font-mono">{aliasEndpoint}&lt;key&gt;</code>
             </span>
           </KeyValue>
           <KeyValue label="Amazon Resource Name (ARN)">
@@ -457,9 +489,18 @@ export function AccessPointDetailModal({
 
         {/* Policy */}
         <div className="space-y-2">
-          <label htmlFor="ap-edit-policy" className="block font-bold">
-            Access Point policy
-          </label>
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor="ap-edit-policy" className="block font-bold">
+              Access Point policy
+            </label>
+            <button
+              type="button"
+              className="text-xs font-bold text-link hover:underline"
+              onClick={() => setPolicyText(exampleEditPolicy)}
+            >
+              Insert example
+            </button>
+          </div>
           <textarea
             id="ap-edit-policy"
             rows={8}

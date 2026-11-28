@@ -50,6 +50,46 @@ type QueuedFile = {
 const MIN_PART_BYTES = 5 * 1024 * 1024;
 const MULTIPART_THRESHOLD = 16 * 1024 * 1024;
 
+type DropEntry = {
+  isFile: boolean;
+  isDirectory: boolean;
+  name: string;
+  file?: (cb: (f: File) => void, err?: (e: unknown) => void) => void;
+  createReader?: () => { readEntries: (cb: (entries: DropEntry[]) => void, err?: (e: unknown) => void) => void };
+};
+
+async function collectEntryFiles(entry: DropEntry, basePath = ""): Promise<{ file: File; relativePath: string }[]> {
+  if (entry.isFile && entry.file) {
+    return new Promise((resolve) => {
+      entry.file!(
+        (file) => resolve([{ file, relativePath: basePath ? `${basePath}/${file.name}` : file.name }]),
+        () => resolve([]),
+      );
+    });
+  }
+  if (entry.isDirectory && entry.createReader) {
+    const reader = entry.createReader();
+    const children: DropEntry[] = [];
+    while (true) {
+      const batch = await new Promise<DropEntry[]>((resolve) => {
+        reader.readEntries(
+          (entries) => resolve(entries),
+          () => resolve([]),
+        );
+      });
+      if (batch.length === 0) break;
+      children.push(...batch);
+    }
+    const nextBase = basePath ? `${basePath}/${entry.name}` : entry.name;
+    const out: { file: File; relativePath: string }[] = [];
+    for (const child of children) {
+      out.push(...(await collectEntryFiles(child, nextBase)));
+    }
+    return out;
+  }
+  return [];
+}
+
 export function UploadClient({
   bucket,
   isOwner = true,
@@ -89,6 +129,7 @@ export function UploadClient({
   const [lockMode, setLockMode] = useState<"" | ObjectLockMode>("");
   const [lockRetainUntil, setLockRetainUntil] = useState("");
   const [lockLegalHold, setLockLegalHold] = useState<"" | "ON" | "OFF">("");
+  const [doNotOverwrite, setDoNotOverwrite] = useState(false);
 
   const [prevSnapshot, setPrevSnapshot] = useState(quotaSnapshot);
   const [prevUsedProp, setPrevUsedProp] = useState(usedBytes);
@@ -119,23 +160,18 @@ export function UploadClient({
   const exceedsQuota = pendingTotalBytes > remainingQuota;
   const oversizedCount = files.filter((f) => f.file.size > maxObjectBytes && f.status !== "succeeded").length;
 
-  function addFiles(list: FileList | File[], preserveRelative = false) {
-    const incoming = Array.from(list);
+  function addResolvedFiles(incoming: { file: File; relativePath: string }[]) {
     if (!incoming.length) return;
     setFinished(false);
     setGlobalError(null);
     setFiles((prev) => [
       ...prev,
-      ...incoming.map((file, idx) => {
-        const relRaw =
-          preserveRelative && "webkitRelativePath" in file && typeof file.webkitRelativePath === "string"
-            ? file.webkitRelativePath
-            : "";
-        const relativePath = relRaw ? relRaw.replace(/^\/+/, "") : file.name;
+      ...incoming.map(({ file, relativePath }, idx) => {
+        const cleaned = relativePath.replace(/^\/+/, "") || file.name;
         return {
-          id: `${Date.now()}-${idx}-${relativePath}-${file.size}`,
+          id: `${Date.now()}-${idx}-${cleaned}-${file.size}`,
           file,
-          relativePath,
+          relativePath: cleaned,
           status: "pending" as const,
           progress: 0,
           error:
@@ -145,6 +181,42 @@ export function UploadClient({
         };
       }),
     ]);
+  }
+
+  function addFiles(list: FileList | File[], preserveRelative = false) {
+    const incoming = Array.from(list).map((file) => {
+      const relRaw =
+        preserveRelative && "webkitRelativePath" in file && typeof file.webkitRelativePath === "string"
+          ? file.webkitRelativePath
+          : "";
+      return { file, relativePath: relRaw || file.name };
+    });
+    addResolvedFiles(incoming);
+  }
+
+  async function handleDrop(e: React.DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    setDragging(false);
+    if (uploading) return;
+    const items = e.dataTransfer.items;
+    if (items && items.length > 0 && "webkitGetAsEntry" in items[0]) {
+      const entries: DropEntry[] = [];
+      for (const item of Array.from(items)) {
+        const entry = (item as DataTransferItem & { webkitGetAsEntry?: () => DropEntry | null }).webkitGetAsEntry?.();
+        if (entry) entries.push(entry);
+      }
+      if (entries.length > 0) {
+        const collected: { file: File; relativePath: string }[] = [];
+        for (const entry of entries) {
+          collected.push(...(await collectEntryFiles(entry)));
+        }
+        if (collected.length > 0) {
+          addResolvedFiles(collected);
+          return;
+        }
+      }
+    }
+    if (e.dataTransfer.files?.length) addFiles(e.dataTransfer.files, false);
   }
 
   function buildHeaders(file: File): Record<string, string> | { error: string } {
@@ -157,6 +229,9 @@ export function UploadClient({
     }
     if (encOverride !== "default") {
       headers["x-rivan-server-side-encryption"] = encOverride;
+    }
+    if (doNotOverwrite) {
+      headers["If-None-Match"] = "*";
     }
     if (checksumAlgo) {
       headers["x-rivan-checksum-algorithm"] = checksumAlgo;
@@ -594,11 +669,7 @@ export function UploadClient({
             if (!uploading) setDragging(true);
           }}
           onDragLeave={() => setDragging(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setDragging(false);
-            if (!uploading && e.dataTransfer.files?.length) addFiles(e.dataTransfer.files, false);
-          }}
+          onDrop={handleDrop}
           className={`mt-1 flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-4 py-8 text-center transition focus:outline-none focus:ring-2 focus:ring-link ${
             dragging
               ? "border-link bg-[#f0f7ff]"
@@ -607,7 +678,7 @@ export function UploadClient({
         >
           <UploadCloud size={32} className="text-link" aria-hidden />
           <p className="mt-2 text-sm font-bold text-[#0f141a]">
-            Drag and drop files here, or use Add files / Add folder
+            Drag and drop files or folders here, or use Add files / Add folder
           </p>
           <p className="mt-1 text-xs text-muted">
             Max per object: {formatBytes(maxObjectBytes)} (multipart automatically used above{" "}
@@ -743,6 +814,8 @@ export function UploadClient({
         onLockRetainUntilChange={setLockRetainUntil}
         lockLegalHold={lockLegalHold}
         onLockLegalHoldChange={setLockLegalHold}
+        doNotOverwrite={doNotOverwrite}
+        onDoNotOverwriteChange={setDoNotOverwrite}
         tags={tags}
         onTagsChange={setTags}
         metadata={metadata}

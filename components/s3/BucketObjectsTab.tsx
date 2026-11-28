@@ -7,6 +7,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Archive,
+  ArrowDown,
+  ArrowUp,
   Check,
   Copy,
   Download,
@@ -25,6 +27,7 @@ import { FilterBar } from "@/components/vpc/VpcDetails";
 import { ErrorAlert, Toggle } from "@/components/vpc/ui";
 import { btn, btnPrimary } from "@/components/vpc/styles";
 import {
+  EditObjectAclModal,
   EditObjectEncryptionModal,
   EditObjectLegalHoldModal,
   EditObjectMetadataModal,
@@ -35,6 +38,7 @@ import {
   MakePublicAclModal,
 } from "./ObjectEditModals";
 import {
+  BulkCopyMoveModal,
   CalculateSizeModal,
   CopyObjectModal,
   CreateFolderModal,
@@ -42,6 +46,7 @@ import {
   DownloadAsModal,
   MoveObjectModal,
   PresignModal,
+  RenameObjectModal,
   type DeleteTarget,
 } from "./ObjectModals";
 import {
@@ -61,12 +66,17 @@ type RowItem =
   | { id: string; kind: "folder"; folder: FolderView }
   | { id: string; kind: "object"; obj: ObjectView };
 
+type ObjectSortKey = "name" | "lastModified" | "sizeBytes" | "storageClass";
+
 type ModalKind =
   | "folder"
   | "delete"
   | "presign"
   | "copy"
   | "move"
+  | "bulk-copy"
+  | "bulk-move"
+  | "rename"
   | "download-as"
   | "calc-size"
   | "restore"
@@ -74,6 +84,7 @@ type ModalKind =
   | "encryption"
   | "metadata"
   | "tags"
+  | "acl"
   | "make-public"
   | "retention"
   | "legal-hold"
@@ -101,6 +112,9 @@ export function BucketObjectsTab({
   const [objects, setObjects] = useState<ObjectView[]>(initialResult.objects);
   const [nextToken, setNextToken] = useState<string | null>(initialResult.nextToken);
   const [filter, setFilter] = useState("");
+  const [serverSearch, setServerSearch] = useState("");
+  const [sortKey, setSortKey] = useState<ObjectSortKey>("name");
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -108,6 +122,20 @@ export function BucketObjectsTab({
   const [copiedKey, setCopiedKey] = useState<"uri" | "url" | null>(null);
   const [modal, setModal] = useState<ModalKind>(null);
   const selectAllRef = useRef<HTMLInputElement>(null);
+
+  const [prevInitialResult, setPrevInitialResult] = useState(initialResult);
+  const [prevInitialVersions, setPrevInitialVersions] = useState(initialVersions);
+
+  if (initialResult !== prevInitialResult || initialVersions !== prevInitialVersions) {
+    setPrevInitialResult(initialResult);
+    setPrevInitialVersions(initialVersions);
+    setPrefix(initialResult.prefix);
+    setShowVersions(initialVersions);
+    setFolders(initialResult.folders);
+    setObjects(initialResult.objects);
+    setNextToken(initialResult.nextToken);
+    setSelectedIds([]);
+  }
 
   const syncUrl = useCallback(
     (nextPrefix: string, nextVersions: boolean) => {
@@ -123,7 +151,7 @@ export function BucketObjectsTab({
   );
 
   const fetchList = useCallback(
-    async (targetPrefix: string, targetVersions: boolean, token?: string) => {
+    async (targetPrefix: string, targetVersions: boolean, token?: string, search?: string) => {
       if (token) setLoadingMore(true);
       else setLoading(true);
       setError(null);
@@ -132,6 +160,7 @@ export function BucketObjectsTab({
         if (targetPrefix) qs.set("prefix", targetPrefix);
         if (targetVersions) qs.set("versions", "1");
         if (token) qs.set("token", token);
+        if (search?.trim()) qs.set("search", search.trim());
         const res = await fetch(
           `/api/s3/buckets/${encodeURIComponent(bucket.name)}/objects?${qs.toString()}`,
           { cache: "no-store" },
@@ -168,6 +197,7 @@ export function BucketObjectsTab({
   function navigatePrefix(nextPrefix: string) {
     setPrefix(nextPrefix);
     setFilter("");
+    setServerSearch("");
     syncUrl(nextPrefix, showVersions);
     fetchList(nextPrefix, showVersions);
   }
@@ -175,12 +205,21 @@ export function BucketObjectsTab({
   function toggleVersions(next: boolean) {
     setShowVersions(next);
     syncUrl(prefix, next);
-    fetchList(prefix, next);
+    fetchList(prefix, next, undefined, serverSearch);
   }
 
   function refresh() {
-    fetchList(prefix, showVersions);
+    fetchList(prefix, showVersions, undefined, serverSearch);
     router.refresh();
+  }
+
+  function toggleSort(key: ObjectSortKey) {
+    if (sortKey === key) {
+      setSortDir((d) => (d === "asc" ? "desc" : "asc"));
+    } else {
+      setSortKey(key);
+      setSortDir(key === "lastModified" || key === "sizeBytes" ? "desc" : "asc");
+    }
   }
 
   const allRows: RowItem[] = [
@@ -193,7 +232,7 @@ export function BucketObjectsTab({
   ];
 
   const trimmedFilter = filter.trim().toLowerCase();
-  const visibleRows = trimmedFilter
+  const filteredRows = trimmedFilter
     ? allRows.filter((r) => {
         if (r.kind === "folder") {
           return (
@@ -206,20 +245,49 @@ export function BucketObjectsTab({
       })
     : allRows;
 
+  const mul = sortDir === "asc" ? 1 : -1;
+  const visibleRows = [...filteredRows].sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === "folder" ? -1 : 1;
+    if (a.kind === "folder" && b.kind === "folder") {
+      return a.folder.name.localeCompare(b.folder.name) * mul;
+    }
+    if (a.kind === "object" && b.kind === "object") {
+      switch (sortKey) {
+        case "lastModified":
+          return (a.obj.lastModified - b.obj.lastModified) * mul;
+        case "sizeBytes":
+          return (a.obj.sizeBytes - b.obj.sizeBytes) * mul;
+        case "storageClass":
+          return a.obj.storageClass.localeCompare(b.obj.storageClass) * mul;
+        default:
+          return a.obj.key.localeCompare(b.obj.key) * mul;
+      }
+    }
+    return 0;
+  });
+
   const selectedRows = allRows.filter((r) => selectedIds.includes(r.id));
   const selectedSingle = selectedRows.length === 1 ? selectedRows[0] : null;
   const selectedSingleObj =
     selectedSingle?.kind === "object" && !selectedSingle.obj.deleteMarker ? selectedSingle.obj : null;
+  const selectedReadableObjects = selectedRows
+    .filter((r): r is Extract<RowItem, { kind: "object" }> => r.kind === "object" && !r.obj.deleteMarker && r.obj.readable)
+    .map((r) => r.obj);
+  const canBulkCopy =
+    selectedRows.length > 1 && selectedRows.every((r) => r.kind === "object" && !r.obj.deleteMarker && r.obj.readable);
+  const canBulkMove =
+    selectedRows.length > 1 &&
+    selectedRows.every((r) => r.kind === "object" && !r.obj.deleteMarker && r.obj.isLatest && r.obj.readable);
   const singleUnrestored = !!selectedSingleObj && !selectedSingleObj.readable;
   const canRestoreSingle =
     !!selectedSingleObj &&
+    !selectedSingleObj.restore?.ongoing &&
     (isArchiveStorageClass(selectedSingleObj.storageClass) ||
       selectedSingleObj.tieringTier === "ARCHIVE_ACCESS" ||
       selectedSingleObj.tieringTier === "DEEP_ARCHIVE_ACCESS");
+  const canEditAclSingle = !!selectedSingleObj && bucket.objectOwnership !== "BucketOwnerEnforced";
   const canMakePublicAcl =
-    !!selectedSingleObj &&
-    bucket.objectOwnership !== "BucketOwnerEnforced" &&
-    !bucket.effectiveBlockPublicAccess.blockPublicAcls;
+    canEditAclSingle && !bucket.effectiveBlockPublicAccess.blockPublicAcls;
 
   const visibleSelectedCount = visibleRows.filter((r) => selectedIds.includes(r.id)).length;
   const allVisibleSelected = visibleRows.length > 0 && visibleSelectedCount === visibleRows.length;
@@ -338,15 +406,21 @@ export function BucketObjectsTab({
     },
     {
       id: "copy",
-      label: "Copy",
-      disabled: !selectedSingleObj || singleUnrestored,
-      onSelect: () => setModal("copy"),
+      label: canBulkCopy ? `Copy (${selectedReadableObjects.length} objects)` : "Copy",
+      disabled: !(selectedSingleObj && !singleUnrestored) && !canBulkCopy,
+      onSelect: () => setModal(canBulkCopy ? "bulk-copy" : "copy"),
     },
     {
       id: "move",
-      label: "Move",
+      label: canBulkMove ? `Move (${selectedReadableObjects.length} objects)` : "Move",
+      disabled: !(selectedSingleObj && selectedSingleObj.isLatest && !singleUnrestored) && !canBulkMove,
+      onSelect: () => setModal(canBulkMove ? "bulk-move" : "move"),
+    },
+    {
+      id: "rename",
+      label: "Rename object",
       disabled: !selectedSingleObj || !selectedSingleObj.isLatest || singleUnrestored,
-      onSelect: () => setModal("move"),
+      onSelect: () => setModal("rename"),
     },
     ...(isOwner
       ? ([
@@ -360,7 +434,7 @@ export function BucketObjectsTab({
           {
             id: "storage-class",
             label: "Edit storage class",
-            disabled: !selectedSingleObj || !selectedSingleObj.isLatest,
+            disabled: !selectedSingleObj || !selectedSingleObj.isLatest || singleUnrestored,
             dividerBefore: true,
             onSelect: () => setModal("storage-class"),
           },
@@ -383,10 +457,16 @@ export function BucketObjectsTab({
             onSelect: () => setModal("tags"),
           },
           {
+            id: "acl",
+            label: "Edit ACL",
+            disabled: !canEditAclSingle,
+            dividerBefore: true,
+            onSelect: () => setModal("acl"),
+          },
+          {
             id: "make-public",
             label: "Make public using ACL",
             disabled: !canMakePublicAcl,
-            dividerBefore: true,
             onSelect: () => setModal("make-public"),
           },
         ] satisfies MenuItem[])
@@ -618,7 +698,40 @@ export function BucketObjectsTab({
 
       <div className="mt-3">
         <ErrorAlert message={error} />
-        <FilterBar value={filter} onChange={setFilter} placeholder="Find objects by prefix" />
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="min-w-[220px] flex-1">
+            <FilterBar value={filter} onChange={setFilter} placeholder="Find objects by prefix or name" />
+          </div>
+          {(nextToken || serverSearch) && (
+            <>
+              <button
+                type="button"
+                className={btn}
+                disabled={loading}
+                onClick={() => {
+                  setServerSearch(filter.trim());
+                  fetchList(prefix, showVersions, undefined, filter.trim());
+                }}
+              >
+                Search entire prefix
+              </button>
+              {serverSearch && (
+                <button
+                  type="button"
+                  className={btn}
+                  disabled={loading}
+                  onClick={() => {
+                    setFilter("");
+                    setServerSearch("");
+                    fetchList(prefix, showVersions);
+                  }}
+                >
+                  Clear search
+                </button>
+              )}
+            </>
+          )}
+        </div>
       </div>
 
       <div className="mt-2 overflow-x-auto">
@@ -635,14 +748,54 @@ export function BucketObjectsTab({
                   aria-label="Select all objects"
                 />
               </th>
-              <th className="whitespace-nowrap px-3 py-2 font-bold">Name</th>
+              <th className="whitespace-nowrap px-3 py-2 font-bold">
+                <button
+                  type="button"
+                  onClick={() => toggleSort("name")}
+                  className="inline-flex items-center gap-1 hover:text-link"
+                >
+                  Name
+                  {sortKey === "name" &&
+                    (sortDir === "asc" ? <ArrowUp size={13} aria-hidden /> : <ArrowDown size={13} aria-hidden />)}
+                </button>
+              </th>
               {showVersions && (
                 <th className="whitespace-nowrap border-l border-line px-3 py-2 font-bold">Version ID</th>
               )}
               <th className="whitespace-nowrap border-l border-line px-3 py-2 font-bold">Type</th>
-              <th className="whitespace-nowrap border-l border-line px-3 py-2 font-bold">Last modified</th>
-              <th className="whitespace-nowrap border-l border-line px-3 py-2 font-bold">Size</th>
-              <th className="whitespace-nowrap border-l border-line px-3 py-2 font-bold">Storage class</th>
+              <th className="whitespace-nowrap border-l border-line px-3 py-2 font-bold">
+                <button
+                  type="button"
+                  onClick={() => toggleSort("lastModified")}
+                  className="inline-flex items-center gap-1 hover:text-link"
+                >
+                  Last modified
+                  {sortKey === "lastModified" &&
+                    (sortDir === "asc" ? <ArrowUp size={13} aria-hidden /> : <ArrowDown size={13} aria-hidden />)}
+                </button>
+              </th>
+              <th className="whitespace-nowrap border-l border-line px-3 py-2 font-bold">
+                <button
+                  type="button"
+                  onClick={() => toggleSort("sizeBytes")}
+                  className="inline-flex items-center gap-1 hover:text-link"
+                >
+                  Size
+                  {sortKey === "sizeBytes" &&
+                    (sortDir === "asc" ? <ArrowUp size={13} aria-hidden /> : <ArrowDown size={13} aria-hidden />)}
+                </button>
+              </th>
+              <th className="whitespace-nowrap border-l border-line px-3 py-2 font-bold">
+                <button
+                  type="button"
+                  onClick={() => toggleSort("storageClass")}
+                  className="inline-flex items-center gap-1 hover:text-link"
+                >
+                  Storage class
+                  {sortKey === "storageClass" &&
+                    (sortDir === "asc" ? <ArrowUp size={13} aria-hidden /> : <ArrowDown size={13} aria-hidden />)}
+                </button>
+              </th>
             </tr>
           </thead>
           <tbody>
@@ -804,7 +957,7 @@ export function BucketObjectsTab({
               type="button"
               className={btn}
               disabled={loadingMore}
-              onClick={() => fetchList(prefix, showVersions, nextToken)}
+              onClick={() => fetchList(prefix, showVersions, nextToken, serverSearch)}
             >
               {loadingMore ? "Loading more…" : "Load more objects"}
             </button>
@@ -826,6 +979,7 @@ export function BucketObjectsTab({
           bucket={bucket.name}
           items={deleteTargets}
           permanent={isPermanentDelete}
+          versionsMode={showVersions}
           objectLockEnabled={bucket.objectLock.enabled}
           isOwner={isOwner}
           onClose={() => setModal(null)}
@@ -880,6 +1034,39 @@ export function BucketObjectsTab({
             setSelectedIds([]);
             refresh();
           }}
+        />
+      )}
+      {(modal === "bulk-copy" || modal === "bulk-move") && selectedReadableObjects.length > 1 && (
+        <BulkCopyMoveModal
+          mode={modal === "bulk-copy" ? "copy" : "move"}
+          sourceBucket={bucket.name}
+          objects={selectedReadableObjects}
+          buckets={buckets}
+          onClose={() => setModal(null)}
+          onDone={() => {
+            setSelectedIds([]);
+            refresh();
+          }}
+        />
+      )}
+      {modal === "rename" && selectedSingleObj && (
+        <RenameObjectModal
+          bucket={bucket.name}
+          objectKey={selectedSingleObj.key}
+          onClose={() => setModal(null)}
+          onRenamed={() => {
+            setSelectedIds([]);
+            refresh();
+          }}
+        />
+      )}
+      {modal === "acl" && selectedSingleObj && (
+        <EditObjectAclModal
+          bucket={bucket.name}
+          obj={selectedSingleObj}
+          versionId={showVersions ? selectedSingleObj.versionId : undefined}
+          onClose={() => setModal(null)}
+          onSaved={refresh}
         />
       )}
       {modal === "restore" && selectedSingleObj && (

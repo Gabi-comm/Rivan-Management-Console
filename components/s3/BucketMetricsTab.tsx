@@ -32,7 +32,7 @@ export function BucketMetricsTab({
   const [reqLoading, setReqLoading] = useState(true);
   const [reloadKey, setReloadKey] = useState(0);
   const [reqError, setReqError] = useState<string | null>(null);
-  const [filterModal, setFilterModal] = useState(false);
+  const [filterModal, setFilterModal] = useState<{ open: true; initial: MetricsConfig | null } | null>(null);
   const [filterError, setFilterError] = useState<string | null>(null);
 
   const loadRequestMetrics = useCallback(() => {
@@ -92,6 +92,17 @@ export function BucketMetricsTab({
   ]);
 
   const rtcRules = bucket.replicationRules.filter((r) => r.rtc && r.enabled);
+  const rtcMetrics = bucket.replicationMetrics ?? [];
+  const totalReqSum = reqPoints.reduce((s, p) => s + p.allRequests, 0);
+  const totalDownloaded = reqPoints.reduce((s, p) => s + p.bytesDownloaded, 0);
+  const totalUploaded = reqPoints.reduce((s, p) => s + p.bytesUploaded, 0);
+  const total4xx = reqPoints.reduce((s, p) => s + p.errors4xx, 0);
+  const total5xx = reqPoints.reduce((s, p) => s + p.errors5xx, 0);
+  const latencyPoints = reqPoints.filter((p) => p.allRequests > 0 && p.totalRequestLatencyMs > 0);
+  const avgLatencyMs =
+    latencyPoints.length > 0
+      ? Math.round(latencyPoints.reduce((s, p) => s + p.totalRequestLatencyMs, 0) / latencyPoints.length)
+      : 0;
   const filterOptions = [
     { id: "EntireBucket", label: "EntireBucket (default)" },
     ...bucket.metricsConfigs
@@ -176,7 +187,7 @@ export function BucketMetricsTab({
             <button type="button" className={btn} disabled={reqLoading} onClick={loadRequestMetrics}>
               <RotateCw size={14} className={reqLoading ? "animate-spin" : ""} aria-hidden /> Refresh
             </button>
-            <button type="button" className={btnPrimary} onClick={() => setFilterModal(true)}>
+            <button type="button" className={btnPrimary} onClick={() => setFilterModal({ open: true, initial: null })}>
               <Plus size={14} aria-hidden /> Create filter
             </button>
           </div>
@@ -187,6 +198,31 @@ export function BucketMetricsTab({
           1-minute CloudWatch request metrics (24-hour retention) for filter <code className="font-mono">{filterId}</code>.
         </p>
 
+        <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          <div className="rounded-xl border border-line bg-[#f9f9fa] px-3.5 py-2.5">
+            <div className="text-[11px] font-bold uppercase tracking-wide text-muted">Total requests ({hours}h)</div>
+            <div className="mt-0.5 text-lg font-bold text-[#0f141a]">{formatNumber(totalReqSum)}</div>
+          </div>
+          <div className="rounded-xl border border-line bg-[#f9f9fa] px-3.5 py-2.5">
+            <div className="text-[11px] font-bold uppercase tracking-wide text-muted">Downloaded</div>
+            <div className="mt-0.5 text-lg font-bold text-[#0f141a]">{formatBytes(totalDownloaded)}</div>
+          </div>
+          <div className="rounded-xl border border-line bg-[#f9f9fa] px-3.5 py-2.5">
+            <div className="text-[11px] font-bold uppercase tracking-wide text-muted">Uploaded</div>
+            <div className="mt-0.5 text-lg font-bold text-[#0f141a]">{formatBytes(totalUploaded)}</div>
+          </div>
+          <div className="rounded-xl border border-line bg-[#f9f9fa] px-3.5 py-2.5">
+            <div className="text-[11px] font-bold uppercase tracking-wide text-muted">4xx / 5xx errors</div>
+            <div className="mt-0.5 text-lg font-bold text-[#0f141a]">
+              {formatNumber(total4xx)} / {formatNumber(total5xx)}
+            </div>
+          </div>
+          <div className="rounded-xl border border-line bg-[#f9f9fa] px-3.5 py-2.5">
+            <div className="text-[11px] font-bold uppercase tracking-wide text-muted">Avg latency</div>
+            <div className="mt-0.5 text-lg font-bold text-[#0f141a]">{avgLatencyMs} ms</div>
+          </div>
+        </div>
+
         <div className="mt-4 grid gap-4 lg:grid-cols-2">
           <div className="rounded-xl border border-line p-3.5">
             <h3 className="mb-2 text-sm font-bold">All requests &amp; operations</h3>
@@ -195,6 +231,7 @@ export function BucketMetricsTab({
                 { label: "AllRequests", color: CHART_COLORS[0], points: reqPoints.map((p) => ({ t: p.t, v: p.allRequests })) },
                 { label: "GetRequests", color: CHART_COLORS[1], points: reqPoints.map((p) => ({ t: p.t, v: p.getRequests })) },
                 { label: "PutRequests", color: CHART_COLORS[2], points: reqPoints.map((p) => ({ t: p.t, v: p.putRequests })) },
+                { label: "PostRequests", color: "#545b64", points: reqPoints.map((p) => ({ t: p.t, v: p.postRequests })) },
                 { label: "DeleteRequests", color: CHART_COLORS[3], points: reqPoints.map((p) => ({ t: p.t, v: p.deleteRequests })) },
                 { label: "HeadRequests", color: CHART_COLORS[4], points: reqPoints.map((p) => ({ t: p.t, v: p.headRequests })) },
                 { label: "ListRequests", color: CHART_COLORS[5], points: reqPoints.map((p) => ({ t: p.t, v: p.listRequests })) },
@@ -267,15 +304,24 @@ export function BucketMetricsTab({
                         {cfg.filter.tags.map((t) => `${t.key}=${t.value}`).join(", ") || "–"}
                       </td>
                       <td className="py-2 pr-4 font-mono text-xs">{cfg.filter.accessPoint || "–"}</td>
-                      <td className="py-2 text-right">
-                        <button
-                          type="button"
-                          className={btn}
-                          onClick={() => deleteFilter(cfg.id)}
-                          aria-label={`Delete metrics filter ${cfg.id}`}
-                        >
-                          <Trash2 size={13} aria-hidden /> Delete
-                        </button>
+                      <td className="whitespace-nowrap py-2 text-right">
+                        <div className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            className={btn}
+                            onClick={() => setFilterModal({ open: true, initial: cfg })}
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            className={btn}
+                            onClick={() => deleteFilter(cfg.id)}
+                            aria-label={`Delete metrics filter ${cfg.id}`}
+                          >
+                            <Trash2 size={13} aria-hidden /> Delete
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -286,33 +332,65 @@ export function BucketMetricsTab({
         )}
       </Panel>
 
-      {/* Replication metrics note */}
-      <Panel title="Replication metrics">
-        <div
-          role="note"
-          className="mt-1 flex items-start gap-2.5 rounded-lg border-l-4 border-link bg-[#f0f7ff] px-3.5 py-2.5 text-xs text-[#0f141a]"
-        >
-          <Info size={15} className="mt-0.5 shrink-0 text-link" aria-hidden />
-          <div>
-            <p className="font-bold">S3 Replication Time Control (RTC) and replication metrics</p>
-            <p className="mt-0.5 leading-relaxed text-[#414d5c]">
-              {rtcRules.length > 0
-                ? `${rtcRules.length} enabled replication rule${rtcRules.length === 1 ? "" : "s"} on this bucket (${rtcRules
-                    .map((r) => r.id)
-                    .join(
-                      ", ",
-                    )}) have RTC metrics turned on. Replication latency, bytes pending, and operations pending are tracked per rule when new objects replicate.`
-                : "No enabled replication rules have Replication Time Control (RTC) turned on. Enable RTC on a replication rule in the Management tab to track replication metrics."}
-            </p>
+      {/* Replication metrics (RTC) */}
+      <Panel title="Replication metrics" count={rtcMetrics.length > 0 ? `(${rtcMetrics.length})` : undefined}>
+        {rtcMetrics.length > 0 ? (
+          <div className="mt-2 overflow-x-auto">
+            <table className="w-full min-w-[640px] text-sm">
+              <thead>
+                <tr className="border-b border-[#c6c6cd] text-left">
+                  <th className="py-2 pr-4 font-bold">Replication rule ID</th>
+                  <th className="py-2 pr-4 font-bold">Completed operations</th>
+                  <th className="py-2 pr-4 font-bold">Operations pending</th>
+                  <th className="py-2 pr-4 font-bold">Bytes pending</th>
+                  <th className="py-2 pr-4 font-bold">Failed operations</th>
+                  <th className="py-2 font-bold">Max replication latency</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rtcMetrics.map((m) => (
+                  <tr key={m.ruleId} className="border-b border-line last:border-0">
+                    <td className="py-2 pr-4 font-semibold">{m.ruleId}</td>
+                    <td className="py-2 pr-4 font-medium text-[#00802f]">{formatNumber(m.completedOperations)}</td>
+                    <td className="py-2 pr-4">{formatNumber(m.operationsPending)}</td>
+                    <td className="py-2 pr-4">{formatBytes(m.bytesPending)}</td>
+                    <td className={`py-2 pr-4 ${m.failedOperations > 0 ? "font-bold text-[#b80000]" : ""}`}>
+                      {formatNumber(m.failedOperations)}
+                    </td>
+                    <td className="py-2 font-mono text-xs">{formatNumber(m.maxLatencyMs)} ms</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
-        </div>
+        ) : (
+          <div
+            role="note"
+            className="mt-1 flex items-start gap-2.5 rounded-lg border-l-4 border-link bg-[#f0f7ff] px-3.5 py-2.5 text-xs text-[#0f141a]"
+          >
+            <Info size={15} className="mt-0.5 shrink-0 text-link" aria-hidden />
+            <div>
+              <p className="font-bold">S3 Replication Time Control (RTC) and replication metrics</p>
+              <p className="mt-0.5 leading-relaxed text-[#414d5c]">
+                {rtcRules.length > 0
+                  ? `${rtcRules.length} enabled replication rule${rtcRules.length === 1 ? "" : "s"} on this bucket (${rtcRules
+                      .map((r) => r.id)
+                      .join(
+                        ", ",
+                      )}) have RTC metrics turned on. Replication latency, bytes pending, and operations pending will appear once objects replicate.`
+                  : "No enabled replication rules have Replication Time Control (RTC) turned on. Enable RTC on a replication rule in the Management tab to track replication metrics."}
+              </p>
+            </div>
+          </div>
+        )}
       </Panel>
 
       {filterModal && (
-        <CreateMetricsFilterModal
+        <MetricsFilterModal
           bucket={bucket}
-          onClose={() => setFilterModal(false)}
-          onCreated={(id) => {
+          initial={filterModal.initial}
+          onClose={() => setFilterModal(null)}
+          onSaved={(id) => {
             setFilterId(id);
             router.refresh();
           }}
@@ -322,19 +400,21 @@ export function BucketMetricsTab({
   );
 }
 
-function CreateMetricsFilterModal({
+function MetricsFilterModal({
   bucket,
+  initial,
   onClose,
-  onCreated,
+  onSaved,
 }: {
   bucket: BucketView;
+  initial: MetricsConfig | null;
   onClose: () => void;
-  onCreated: (id: string) => void;
+  onSaved: (id: string) => void;
 }) {
-  const [id, setId] = useState("");
-  const [prefix, setPrefix] = useState("");
-  const [tags, setTags] = useState<Tag[]>([]);
-  const [accessPoint, setAccessPoint] = useState("");
+  const [id, setId] = useState(initial?.id ?? "");
+  const [prefix, setPrefix] = useState(initial?.filter.prefix ?? "");
+  const [tags, setTags] = useState<Tag[]>(initial?.filter.tags.map((t) => ({ ...t })) ?? []);
+  const [accessPoint, setAccessPoint] = useState(initial?.filter.accessPoint ?? "");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -345,7 +425,7 @@ function CreateMetricsFilterModal({
       setError("Enter a filter name.");
       return;
     }
-    if (bucket.metricsConfigs.some((c) => c.id === trimmedId)) {
+    if (bucket.metricsConfigs.some((c) => c.id === trimmedId && c.id !== initial?.id)) {
       setError(`Filter "${trimmedId}" already exists.`);
       return;
     }
@@ -357,23 +437,26 @@ function CreateMetricsFilterModal({
         accessPoint: accessPoint.trim() || null,
       },
     };
+    const nextConfigs = initial
+      ? bucket.metricsConfigs.map((c) => (c.id === initial.id ? nextCfg : c))
+      : [...bucket.metricsConfigs, nextCfg];
     setBusy(true);
     const res = await send(`/api/s3/buckets/${encodeURIComponent(bucket.name)}`, "PATCH", {
       op: "metrics",
-      configs: [...bucket.metricsConfigs, nextCfg],
+      configs: nextConfigs,
     } satisfies BucketOp);
     setBusy(false);
     if (!res.ok) {
-      setError(res.error ?? "Couldn't create metrics filter.");
+      setError(res.error ?? "Couldn't save metrics filter.");
       return;
     }
-    onCreated(trimmedId);
+    onSaved(trimmedId);
     onClose();
   }
 
   return (
     <Modal
-      title="Create request metrics filter"
+      title={initial ? `Edit request metrics filter: ${initial.id}` : "Create request metrics filter"}
       onClose={onClose}
       wide
       footer={
@@ -382,7 +465,7 @@ function CreateMetricsFilterModal({
             Cancel
           </button>
           <button type="button" className={btnPrimary} disabled={busy} onClick={save}>
-            {busy ? "Saving…" : "Create filter"}
+            {busy ? "Saving…" : initial ? "Save changes" : "Create filter"}
           </button>
         </>
       }

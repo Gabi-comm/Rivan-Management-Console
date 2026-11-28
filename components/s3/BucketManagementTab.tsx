@@ -2,13 +2,14 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
-import { AlertTriangle, CheckCircle2, Info, MinusCircle, Plus, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { AlertTriangle, CheckCircle2, Info, MinusCircle, Plus, RotateCw, Trash2, XCircle } from "lucide-react";
 import type {
   BucketOp,
   BucketView,
   InventoryConfig,
   LifecycleRule,
+  MultipartUploadView,
   ReplicationRule,
 } from "@/lib/s3-types";
 import { ErrorAlert, Modal, Panel, send } from "@/components/vpc/ui";
@@ -44,6 +45,64 @@ export function BucketManagementTab({
     null,
   );
   const [invDeleting, setInvDeleting] = useState<InventoryConfig | null>(null);
+
+  // Incomplete multipart uploads state
+  const [mpus, setMpus] = useState<MultipartUploadView[]>([]);
+  const [mpuLoading, setMpuLoading] = useState(true);
+  const [mpuReloadKey, setMpuReloadKey] = useState(0);
+  const [mpuError, setMpuError] = useState<string | null>(null);
+  const [mpuAborting, setMpuAborting] = useState<MultipartUploadView | "all" | null>(null);
+
+  const loadMpus = useCallback(() => {
+    setMpuLoading(true);
+    setMpuReloadKey((k) => k + 1);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const res = await fetch(`/api/s3/buckets/${encodeURIComponent(bucket.name)}/multipart`, {
+          cache: "no-store",
+        });
+        const data = (await res.json().catch(() => null)) as MultipartUploadView[] | { error?: string } | null;
+        if (!active) return;
+        if (!res.ok) {
+          setMpuError((data && !Array.isArray(data) && data.error) || "Couldn't load incomplete multipart uploads.");
+          return;
+        }
+        setMpuError(null);
+        setMpus(Array.isArray(data) ? data : []);
+      } catch {
+        if (active) setMpuError("Network error while loading incomplete multipart uploads.");
+      } finally {
+        if (active) setMpuLoading(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [bucket.name, mpuReloadKey]);
+
+  async function abortMpu(target: MultipartUploadView | "all") {
+    setBusy(true);
+    setMpuError(null);
+    const list = target === "all" ? mpus : [target];
+    for (const u of list) {
+      const res = await send(
+        `/api/s3/buckets/${encodeURIComponent(bucket.name)}/multipart?uploadId=${encodeURIComponent(u.uploadId)}`,
+        "DELETE",
+      );
+      if (!res.ok) {
+        setMpuError(res.error ?? `Couldn't abort multipart upload ${u.uploadId}.`);
+        break;
+      }
+    }
+    setBusy(false);
+    setMpuAborting(null);
+    loadMpus();
+    router.refresh();
+  }
 
   async function patchBucket(body: BucketOp, fallbackErr: string): Promise<string | null> {
     setBusy(true);
@@ -331,6 +390,84 @@ export function BucketManagementTab({
         </div>
       </Panel>
 
+      {/* 4. Incomplete multipart uploads */}
+      <Panel
+        title="Incomplete multipart uploads"
+        count={`(${mpus.length})`}
+        actions={
+          <>
+            <button type="button" className={btn} disabled={mpuLoading} onClick={loadMpus}>
+              <RotateCw size={14} className={mpuLoading ? "animate-spin" : ""} aria-hidden /> Refresh
+            </button>
+            {mpus.length > 0 && (
+              <button type="button" className={btn} disabled={busy} onClick={() => setMpuAborting("all")}>
+                <XCircle size={14} aria-hidden /> Abort all
+              </button>
+            )}
+          </>
+        }
+      >
+        <p className="text-xs text-[#414d5c]">
+          In-progress multipart uploads count toward your account storage quota and prevent deleting the bucket until
+          completed or aborted. You can also abort them automatically with a lifecycle rule above.
+        </p>
+
+        <div className="mt-3">
+          <ErrorAlert message={mpuError} />
+        </div>
+
+        <div className="mt-2 overflow-x-auto">
+          <table className="w-full min-w-[700px] text-sm">
+            <thead>
+              <tr className="border-b border-[#c6c6cd] text-left">
+                <th className="py-2 pr-4 font-bold">Object key</th>
+                <th className="py-2 pr-4 font-bold">Upload ID</th>
+                <th className="py-2 pr-4 font-bold">Initiated</th>
+                <th className="py-2 pr-4 font-bold">Storage class</th>
+                <th className="py-2 pr-4 font-bold">Parts / Size</th>
+                <th className="py-2 text-right font-bold">Manage</th>
+              </tr>
+            </thead>
+            <tbody>
+              {mpus.map((u) => {
+                const totalBytes = u.parts.reduce((sum, p) => sum + p.sizeBytes, 0);
+                return (
+                  <tr key={u.uploadId} className="border-b border-line last:border-0">
+                    <td className="break-all py-2.5 pr-4 font-mono text-xs font-semibold">{u.key}</td>
+                    <td className="whitespace-nowrap py-2.5 pr-4 font-mono text-xs text-muted">
+                      {u.uploadId.slice(0, 12)}…
+                    </td>
+                    <td className="whitespace-nowrap py-2.5 pr-4 text-xs text-muted">{when(u.initiatedAt)}</td>
+                    <td className="whitespace-nowrap py-2.5 pr-4 text-xs">{storageClassLabel(u.storageClass)}</td>
+                    <td className="whitespace-nowrap py-2.5 pr-4 text-xs">
+                      {u.parts.length} part{u.parts.length === 1 ? "" : "s"} · {formatBytes(totalBytes)}
+                    </td>
+                    <td className="whitespace-nowrap py-2.5 text-right">
+                      <button
+                        type="button"
+                        className={btn}
+                        disabled={busy}
+                        onClick={() => setMpuAborting(u)}
+                        aria-label={`Abort multipart upload ${u.key}`}
+                      >
+                        <XCircle size={14} aria-hidden /> Abort
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+
+          {mpus.length === 0 && !mpuLoading && (
+            <div className="py-6 text-center text-sm">
+              <p className="font-bold">No incomplete multipart uploads</p>
+              <p className="mt-1 text-muted">All multipart uploads in this bucket have completed or been aborted.</p>
+            </div>
+          )}
+        </div>
+      </Panel>
+
       {/* Modals */}
       {lcEditing && (
         <LifecycleRuleModal
@@ -466,6 +603,24 @@ export function BucketManagementTab({
             );
             if (!err) setInvDeleting(null);
           }}
+        />
+      )}
+
+      {mpuAborting && (
+        <ConfirmDeleteModal
+          title={
+            mpuAborting === "all"
+              ? `Abort all incomplete multipart uploads (${mpus.length})`
+              : `Abort multipart upload: ${mpuAborting.key}`
+          }
+          body={
+            mpuAborting === "all"
+              ? `Abort all ${mpus.length} incomplete multipart upload${mpus.length === 1 ? "" : "s"} in ${bucket.name} and delete their uploaded parts? This cannot be undone.`
+              : `Abort multipart upload ${mpuAborting.uploadId} for "${mpuAborting.key}" and free its uploaded parts?`
+          }
+          busy={busy}
+          onClose={() => setMpuAborting(null)}
+          onConfirm={() => abortMpu(mpuAborting)}
         />
       )}
     </div>

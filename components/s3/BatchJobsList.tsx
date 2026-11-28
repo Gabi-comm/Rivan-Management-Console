@@ -5,7 +5,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Play, Plus, RotateCw, XCircle } from "lucide-react";
 import type { BatchJobView } from "@/lib/s3-types";
 import { FilterBar } from "@/components/vpc/VpcDetails";
-import { ErrorAlert, send } from "@/components/vpc/ui";
+import { ErrorAlert, Modal, send } from "@/components/vpc/ui";
 import { btn, btnPrimary } from "@/components/vpc/styles";
 import { batchStatusTone, regionLabel, when } from "./format";
 
@@ -35,6 +35,7 @@ export function BatchJobsList() {
   const [loading, setLoading] = useState(true);
   const [reloadKey, setReloadKey] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(() => {
@@ -84,6 +85,7 @@ export function BatchJobsList() {
       setError(res.error ?? "Couldn't update job.");
       return;
     }
+    setConfirming(false);
     load();
   }
 
@@ -110,7 +112,7 @@ export function BatchJobsList() {
               type="button"
               className={btn}
               disabled={busy || !selected || selected.status !== "Suspended"}
-              onClick={() => patchSelected({ action: "confirm" })}
+              onClick={() => setConfirming(true)}
             >
               <Play size={14} aria-hidden /> Confirm and run
             </button>
@@ -226,6 +228,37 @@ export function BatchJobsList() {
           )}
         </div>
       </section>
+
+      {confirming && selected && (
+        <Modal
+          title="Confirm and run job"
+          onClose={() => setConfirming(false)}
+          footer={
+            <>
+              <button type="button" className={btn} onClick={() => setConfirming(false)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className={btnPrimary}
+                disabled={busy}
+                onClick={() => patchSelected({ action: "confirm" })}
+              >
+                {busy ? "Starting…" : "Run job"}
+              </button>
+            </>
+          }
+        >
+          <p className="text-sm text-[#414d5c]">
+            Confirm and run Batch Operations job <code className="font-mono">{selected.id}</code> (
+            <b>{selected.operation.type}</b>) against{" "}
+            {selected.manifest.type === "CSV"
+              ? `CSV manifest s3://${selected.manifest.bucket}/${selected.manifest.key}`
+              : `bucket ${selected.manifest.bucket}`}
+            ?
+          </p>
+        </Modal>
+      )}
     </div>
   );
 }

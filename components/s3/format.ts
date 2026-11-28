@@ -382,8 +382,13 @@ export function bucketNameRules(name: string): { id: string; label: string; ok: 
     },
     {
       id: "format",
-      label: "No adjacent periods (..), not an IPv4 address, and must not end with -s3alias",
-      ok: name.length > 0 && !name.includes("..") && !isIp && !name.endsWith("-s3alias"),
+      label: "No adjacent periods (..), not an IPv4 address, must not start with xn-- or end with -s3alias",
+      ok:
+        name.length > 0 &&
+        !name.includes("..") &&
+        !isIp &&
+        !name.startsWith("xn--") &&
+        !name.endsWith("-s3alias"),
     },
   ];
 }

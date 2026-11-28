@@ -35,9 +35,10 @@ export function ReplicationRuleModal({
   const ownBuckets = buckets.filter((b) => b.name !== sourceBucket);
   const initialCrossAccount = initial ? initial.destinationAccountId !== sourceAccountId && initial.destinationAccountId !== "" : false;
 
+  const nextDefaultPriority = Math.max(0, ...existingRules.map((r) => r.priority)) + 1;
   const [id, setId] = useState(initial?.id ?? "");
   const [enabled, setEnabled] = useState(initial?.enabled ?? true);
-  const [priority, setPriority] = useState(String(initial?.priority ?? existingRules.length + 1));
+  const [priority, setPriority] = useState(String(initial?.priority ?? nextDefaultPriority));
   const [scope, setScope] = useState<"all" | "filter">(
     initial && (initial.filter.prefix || initial.filter.tags.length > 0) ? "filter" : "all",
   );
@@ -72,6 +73,10 @@ export function ReplicationRuleModal({
     const prio = Number(priority);
     if (!Number.isInteger(prio) || prio < 1) {
       setLocalError("Priority must be a positive integer.");
+      return;
+    }
+    if (existingRules.some((r) => r.priority === prio && r.id !== initial?.id)) {
+      setLocalError(`Another replication rule already uses priority ${prio}. Priorities must be unique.`);
       return;
     }
     const destinationBucket = (destMode === "same" ? destBucketOwn : destBucketOther).trim();
@@ -406,7 +411,7 @@ export function InventoryConfigModal({
             Cancel
           </button>
           <button type="button" className={btnPrimary} disabled={busy} onClick={handleSave}>
-            {busy ? "Saving…" : "Create"}
+            {busy ? "Saving…" : initial ? "Save changes" : "Create"}
           </button>
         </>
       }

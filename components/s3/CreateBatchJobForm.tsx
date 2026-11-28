@@ -225,6 +225,19 @@ export function CreateBatchJobForm({
 
       <ErrorAlert message={error} />
 
+      {buckets.length === 0 && (
+        <div
+          role="note"
+          className="rounded-xl border border-[#d4a017] bg-[#fffce9] px-4 py-3 text-sm text-[#664900]"
+        >
+          You don&apos;t have any buckets yet.{" "}
+          <Link href="/console/s3/buckets/create" className="font-bold text-link underline">
+            Create a bucket
+          </Link>{" "}
+          before creating a Batch Operations job.
+        </div>
+      )}
+
       {/* 1. Region & Manifest */}
       <Section title="1. Region and manifest">
         <label className="block text-sm font-bold">
@@ -477,30 +490,35 @@ export function CreateBatchJobForm({
             </label>
           )}
           {opType === "Restore" && (
-            <div className="flex flex-wrap gap-4">
-              <label className="w-40 text-xs font-bold">
-                Days available
-                <input
-                  type="number"
-                  min={1}
-                  max={365}
-                  className={`${field} mt-1 font-normal`}
-                  value={restoreDays}
-                  onChange={(e) => setRestoreDays(e.target.value)}
-                />
-              </label>
-              <label className="w-48 text-xs font-bold">
-                Retrieval tier
-                <select
-                  className={`${field} mt-1 font-normal`}
-                  value={restoreTier}
-                  onChange={(e) => setRestoreTier(e.target.value as RestoreTier)}
-                >
-                  <option value="Expedited">Expedited</option>
-                  <option value="Standard">Standard</option>
-                  <option value="Bulk">Bulk</option>
-                </select>
-              </label>
+            <div className="space-y-2">
+              <div className="flex flex-wrap gap-4">
+                <label className="w-40 text-xs font-bold">
+                  Days available
+                  <input
+                    type="number"
+                    min={1}
+                    max={365}
+                    className={`${field} mt-1 font-normal`}
+                    value={restoreDays}
+                    onChange={(e) => setRestoreDays(e.target.value)}
+                  />
+                </label>
+                <label className="w-48 text-xs font-bold">
+                  Retrieval tier
+                  <select
+                    className={`${field} mt-1 font-normal`}
+                    value={restoreTier}
+                    onChange={(e) => setRestoreTier(e.target.value as RestoreTier)}
+                  >
+                    <option value="Expedited">Expedited (Glacier Flexible only)</option>
+                    <option value="Standard">Standard</option>
+                    <option value="Bulk">Bulk</option>
+                  </select>
+                </label>
+              </div>
+              <p className="text-[11px] text-muted">
+                Note: Glacier Deep Archive supports only Standard and Bulk retrieval tiers.
+              </p>
             </div>
           )}
           {opType === "ObjectLockRetention" && (

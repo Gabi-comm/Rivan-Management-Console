@@ -196,17 +196,18 @@ export function AclEditor({
       setAddError("Must be a 12-digit account ID or a 64-character hex canonical user ID.");
       return;
     }
-    if (trimmed === value.ownerId) {
+    const normalized = /^\d{12}$/.test(trimmed) ? trimmed : trimmed.toLowerCase();
+    if (normalized === value.ownerId) {
       setAddError("The owner is already listed above.");
       return;
     }
-    if (rows.some((r) => r.key === `user:${trimmed}`)) {
+    if (rows.some((r) => r.key === `user:${normalized}`)) {
       setAddError("This grantee is already listed.");
       return;
     }
     setExtraUsers((prev) => [
       ...prev,
-      { id: trimmed, displayName: /^\d{12}$/.test(trimmed) ? `Account ${trimmed}` : "External account" },
+      { id: normalized, displayName: /^\d{12}$/.test(normalized) ? `Account ${normalized}` : "External account" },
     ]);
     setNewGranteeId("");
   }

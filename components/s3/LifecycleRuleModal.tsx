@@ -28,11 +28,11 @@ type NoncurrentTransitionDraft = {
 const CLASS_ORDER: Record<StorageClass, number> = {
   STANDARD: 0,
   INTELLIGENT_TIERING: 1,
-  STANDARD_IA: 1,
-  ONEZONE_IA: 2,
-  GLACIER_IR: 2,
-  GLACIER: 3,
-  DEEP_ARCHIVE: 4,
+  STANDARD_IA: 2,
+  ONEZONE_IA: 3,
+  GLACIER_IR: 4,
+  GLACIER: 5,
+  DEEP_ARCHIVE: 6,
 };
 
 export function LifecycleRuleModal({
@@ -197,7 +197,11 @@ export function LifecycleRuleModal({
       }
       parsedTransitions.sort((a, b) => a.days - b.days);
       for (let i = 1; i < parsedTransitions.length; i++) {
-        if (CLASS_ORDER[parsedTransitions[i].storageClass] < CLASS_ORDER[parsedTransitions[i - 1].storageClass]) {
+        if (parsedTransitions[i].days <= parsedTransitions[i - 1].days) {
+          setLocalError("Each current-version transition must have a strictly greater number of days than the previous one.");
+          return;
+        }
+        if (CLASS_ORDER[parsedTransitions[i].storageClass] <= CLASS_ORDER[parsedTransitions[i - 1].storageClass]) {
           setLocalError("Transition order must move from warmer storage classes toward colder archive classes.");
           return;
         }
@@ -210,7 +214,13 @@ export function LifecycleRuleModal({
         setLocalError("Add at least one noncurrent-version transition or uncheck that action.");
         return;
       }
+      const seenNcClasses = new Set<StorageClass>();
       for (const row of noncurrentTransitions) {
+        if (seenNcClasses.has(row.storageClass)) {
+          setLocalError(`Duplicate noncurrent transition storage class: ${storageClassLabel(row.storageClass)}.`);
+          return;
+        }
+        seenNcClasses.add(row.storageClass);
         const minDays = row.storageClass === "STANDARD_IA" || row.storageClass === "ONEZONE_IA" ? 30 : 0;
         const ncDays = parseIntRange(
           row.noncurrentDays,
@@ -230,6 +240,20 @@ export function LifecycleRuleModal({
         });
       }
       parsedNcTransitions.sort((a, b) => a.noncurrentDays - b.noncurrentDays);
+      for (let i = 1; i < parsedNcTransitions.length; i++) {
+        if (parsedNcTransitions[i].noncurrentDays <= parsedNcTransitions[i - 1].noncurrentDays) {
+          setLocalError("Each noncurrent transition must have a strictly greater number of days than the previous one.");
+          return;
+        }
+        if (
+          CLASS_ORDER[parsedNcTransitions[i].storageClass] <= CLASS_ORDER[parsedNcTransitions[i - 1].storageClass]
+        ) {
+          setLocalError(
+            "Noncurrent transition order must move from warmer storage classes toward colder archive classes.",
+          );
+          return;
+        }
+      }
     }
 
     let parsedExpDays: number | null = null;

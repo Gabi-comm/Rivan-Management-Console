@@ -221,8 +221,9 @@ export function EditNotificationModal({
 
 export function EditTransferAccelModal({ bucket, onClose }: { bucket: BucketView; onClose: () => void }) {
   const router = useRouter();
+  const hasDots = bucket.name.includes(".");
   const [status, setStatus] = useState<"Enabled" | "Suspended">(
-    bucket.transferAcceleration === "Enabled" ? "Enabled" : "Suspended",
+    bucket.transferAcceleration === "Enabled" && !hasDots ? "Enabled" : "Suspended",
   );
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -262,10 +263,24 @@ export function EditTransferAccelModal({ bucket, onClose }: { bucket: BucketView
       <p className="text-sm text-[#414d5c]">
         Use an accelerated endpoint for faster long-distance transfers of objects into and out of your bucket.
       </p>
+      {hasDots && (
+        <div
+          role="note"
+          className="mt-3 rounded-lg border border-[#d4a017] bg-[#fffce9] p-3 text-xs text-[#664900]"
+        >
+          Transfer acceleration cannot be enabled on buckets with periods (<code>.</code>) in their names.
+        </div>
+      )}
       <fieldset className="mt-4 flex gap-6 text-sm">
         <legend className="sr-only">Transfer acceleration status</legend>
-        <label className="flex cursor-pointer items-center gap-2">
-          <input type="radio" name="ta-status" checked={status === "Enabled"} onChange={() => setStatus("Enabled")} />
+        <label className={`flex items-center gap-2 ${hasDots ? "text-muted" : "cursor-pointer"}`}>
+          <input
+            type="radio"
+            name="ta-status"
+            disabled={hasDots}
+            checked={status === "Enabled"}
+            onChange={() => setStatus("Enabled")}
+          />
           Enable
         </label>
         <label className="flex cursor-pointer items-center gap-2">
