@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Database, Hexagon, Maximize2, RotateCw, Search, Settings, X } from "lucide-react";
+import { AlertTriangle, CalendarDays, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Database, Hexagon, Maximize2, RotateCw, Search, Settings, X } from "lucide-react";
 import { LineChart } from "@/components/charts/LineChart";
 import { useDismiss } from "@/components/console/useDismiss";
 import { Modal } from "@/components/vpc/ui";
@@ -108,19 +108,18 @@ export function DatabaseInsights() {
     <div ref={rootRef} className="min-h-[calc(100vh-56px)] bg-[#f9f9fa]">
       {/* Header */}
       <div className="flex flex-wrap items-center gap-3 border-b border-line bg-white px-4 py-3 sm:px-6">
-        <nav className="w-full text-sm"><Link href="/console/cloudwatch" className="underline hover:text-link">CloudWatch</Link> <span className="text-black/40">/</span> Database Insights</nav>
         <h1 className="text-xl font-semibold">Database Insights</h1>
         <div className="ml-auto flex flex-wrap items-center gap-2">
-          <div className="flex overflow-visible rounded-lg border border-[#8c8c94] text-sm">
+          <div className="flex h-8 items-stretch rounded-lg border border-[#8c8c94] text-sm">
             {RANGES.map(([l, m]) => (
-              <button key={l} onClick={() => setMinutes(m)} className={`px-4 py-1 ${minutes === m ? "font-bold" : "text-[#414d5c] hover:text-black"}`} aria-pressed={minutes === m}>{l}</button>
+              <button key={l} onClick={() => setMinutes(m)} className={`px-5 ${minutes === m ? "font-bold" : "text-[#414d5c] hover:text-black"}`} aria-pressed={minutes === m}>{l}</button>
             ))}
-            <div ref={customRef} className="relative">
-              <button onClick={() => setCustomOpen((o) => !o)} className={`px-4 py-1 ${CUSTOM.some(([, m]) => m === minutes) ? "font-bold" : "text-[#414d5c]"}`}>
-                {CUSTOM.find(([, m]) => m === minutes)?.[0] ?? "Custom"}
+            <div ref={customRef} className="relative flex">
+              <button onClick={() => setCustomOpen((o) => !o)} className={`inline-flex items-center gap-1.5 px-4 ${CUSTOM.some(([, m]) => m === minutes) ? "font-bold" : "text-[#414d5c] hover:text-black"}`}>
+                {CUSTOM.find(([, m]) => m === minutes)?.[0] ?? "Custom"} <CalendarDays size={15} />
               </button>
               {customOpen && (
-                <div className="absolute right-0 z-30 mt-1 w-40 rounded-lg border border-line bg-white py-1 shadow-lg">
+                <div className="absolute right-0 top-full z-30 mt-1 w-40 rounded-lg border border-line bg-white py-1 shadow-lg">
                   {CUSTOM.map(([l, m]) => (
                     <button key={l} onClick={() => { setMinutes(m); setCustomOpen(false); }} className="block w-full px-3 py-1.5 text-left text-sm hover:bg-[#f3f3f7]">Last {l}</button>
                   ))}
@@ -128,13 +127,16 @@ export function DatabaseInsights() {
               )}
             </div>
           </div>
-          <select className={`${field} w-auto`} value={utc ? "utc" : "local"} onChange={(e) => setUtc(e.target.value === "utc")} aria-label="Time zone">
-            <option value="local">Local timezone</option>
-            <option value="utc">UTC timezone</option>
-          </select>
+          <div className="relative">
+            <select className="h-8 appearance-none rounded-lg border border-[#8c8c94] bg-white pl-3 pr-9 text-sm outline-none focus:border-link focus:ring-1 focus:ring-link" value={utc ? "utc" : "local"} onChange={(e) => setUtc(e.target.value === "utc")} aria-label="Time zone">
+              <option value="local">Local timezone</option>
+              <option value="utc">UTC timezone</option>
+            </select>
+            <ChevronDown size={15} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2" />
+          </div>
           <div ref={refreshRef} className="relative flex">
-            <button className={`${btn} rounded-r-none px-2`} onClick={load} aria-label="Refresh"><RotateCw size={15} className={loading ? "animate-spin" : ""} /></button>
-            <button className={`${btn} rounded-l-none border-l-0 px-1.5`} onClick={() => setRefreshMenu((o) => !o)} aria-label="Auto refresh"><ChevronDown size={15} /></button>
+            <button className={`${btn} h-8 rounded-r-none px-2`} onClick={load} aria-label="Refresh"><RotateCw size={15} className={loading ? "animate-spin" : ""} /></button>
+            <button className={`${btn} h-8 rounded-l-none border-l-0 px-1.5`} onClick={() => setRefreshMenu((o) => !o)} aria-label="Auto refresh"><ChevronDown size={15} /></button>
             {refreshMenu && (
               <div className="absolute right-0 top-9 z-30 w-44 rounded-lg border border-line bg-white py-1 shadow-lg">
                 <p className="px-3 py-1 text-xs font-bold text-muted">Auto refresh</p>
@@ -146,7 +148,7 @@ export function DatabaseInsights() {
               </div>
             )}
           </div>
-          <button className={`${btn} px-2`} aria-label="Full screen" onClick={() => rootRef.current?.requestFullscreen?.().catch(() => {})}><Maximize2 size={15} /></button>
+          <button className={`${btn} h-8 px-2`} aria-label="Full screen" onClick={() => rootRef.current?.requestFullscreen?.().catch(() => {})}><Maximize2 size={15} /></button>
         </div>
       </div>
 
