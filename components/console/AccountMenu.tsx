@@ -2,7 +2,8 @@
 
 import { useCallback, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Check, ChevronDown, Copy, LogOut, UserRound } from "lucide-react";
+import Link from "next/link";
+import { Check, ChevronDown, Copy, KeyRound, LogOut, UserRound } from "lucide-react";
 import { useDismiss } from "./useDismiss";
 import { copyText } from "@/lib/clipboard";
 
@@ -71,6 +72,15 @@ export function AccountMenu({ account }: { account: ConsoleAccount }) {
               <p className="text-xs text-muted">Root user email</p>
               <p className="truncate">{account.email}</p>
             </div>
+          </div>
+          <div className="border-t border-line py-1 text-sm">
+            <Link
+              href="/console/security-credentials"
+              onClick={close}
+              className="flex items-center gap-2 px-4 py-2 hover:bg-black/[0.04]"
+            >
+              <KeyRound size={15} /> Security credentials
+            </Link>
           </div>
           <div className="border-t border-line p-3">
             <button

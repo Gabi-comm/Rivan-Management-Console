@@ -23,6 +23,9 @@ const IMAGE = process.env.SHELL_IMAGE || "rivan/shell:ubuntu";
 const NETWORK = process.env.SHELL_NETWORK || "rivanshell-net";
 const IDLE_MINUTES = Number(process.env.SHELL_IDLE_MINUTES || 15);
 const MAX_SESSIONS_PER_ACCOUNT = 3;
+// Rivan S3 REST endpoint as seen from shell containers (nginx :9000 on the Docker host).
+const S3_ENDPOINT = process.env.SHELL_S3_ENDPOINT || "http://s3.rivan.internal:9000";
+const S3_HOST = process.env.SHELL_S3_HOST || "s3.rivan.internal";
 
 const secretValue = process.env.SESSION_SECRET;
 if (!secretValue || secretValue.length < 16) {
@@ -81,7 +84,12 @@ async function ensureContainer(accountId, accountName, otherTabsOpen) {
       User: "rivan",
       WorkingDir: "/home/rivan",
       Cmd: ["sleep", "infinity"],
-      Env: [`RIVAN_ACCOUNT_ID=${accountId}`, `RIVAN_ACCOUNT_NAME=${accountName}`, "TERM=xterm-256color"],
+      Env: [
+        `RIVAN_ACCOUNT_ID=${accountId}`,
+        `RIVAN_ACCOUNT_NAME=${accountName}`,
+        "TERM=xterm-256color",
+        `AWS_ENDPOINT_URL_S3=${S3_ENDPOINT}`,
+      ],
       Labels: { "rivan.role": "shell", "rivan.account": accountId },
       HostConfig: {
         Memory: 256 * 1024 * 1024,
@@ -94,6 +102,8 @@ async function ensureContainer(accountId, accountName, otherTabsOpen) {
         NetworkMode: NETWORK,
         Binds: [`rivanshell-home-${accountId}:/home/rivan`],
         RestartPolicy: { Name: "no" },
+        // The S3 endpoint is nginx's published :9000 on the Docker host.
+        ExtraHosts: [`${S3_HOST}:host-gateway`],
         // Unprivileged ICMP so `ping` works without NET_RAW.
         Sysctls: { "net.ipv4.ping_group_range": "0 2147483647" },
       },
@@ -120,6 +130,7 @@ async function attach(ws, claims) {
   activity.set(accountId, entry);
   entry.sockets.add(ws);
 
+  const region = /^[a-z]{2}(-[a-z]+)+-\d$/.test(String(claims.region || "")) ? claims.region : "ap-southeast-1";
   const container = await ensureContainer(accountId, String(claims.accountName || "rivan"), entry.sockets.size > 1);
   const exec = await container.exec({
     Cmd: ["/bin/bash", "-l"],
@@ -129,7 +140,7 @@ async function attach(ws, claims) {
     Tty: true,
     User: "rivan",
     WorkingDir: "/home/rivan",
-    Env: ["TERM=xterm-256color"],
+    Env: ["TERM=xterm-256color", `RIVAN_REGION=${region}`],
   });
   const stream = await exec.start({ hijack: true, stdin: true, Tty: true });
 
