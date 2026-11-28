@@ -4,7 +4,7 @@ import { MANAGED_DOMAIN_LISTS, NETWORK_SPECS, managedListId, type DnsRule, type 
 import { DnsFirewallLanding } from "./DnsFirewallLanding";
 import { StaticTable, type StaticRow } from "./StaticTable";
 import { requireAccount } from "@/lib/session";
-import { buildOptions } from "@/lib/vpc-network";
+import { buildOptions, resourceGroupMembers } from "@/lib/vpc-network";
 import { parentRegion } from "@/lib/vpc-plan";
 import { listResources, namesById, type VpcResource } from "@/lib/vpc-store";
 import { arnFor } from "@/lib/vpc-views";
@@ -22,7 +22,13 @@ const count = (v: unknown, noun: string) => {
 const when = (ms: number) => new Date(ms).toISOString().slice(0, 16).replace("T", " ") + " UTC";
 const cap = (s: string) => (s === dash ? s : s.charAt(0).toUpperCase() + s.slice(1));
 
-type Ctx = { names: Map<string, string>; owner: string; all: (t: string) => VpcResource[]; listNames: Map<string, string> };
+type Ctx = {
+  names: Map<string, string>;
+  owner: string;
+  all: (t: string) => VpcResource[];
+  listNames: Map<string, string>;
+  members: (group: VpcResource) => VpcResource[];
+};
 
 const vpcLink = (id: unknown, ctx: Ctx): ReactNode =>
   typeof id === "string" && id ? (
@@ -174,8 +180,12 @@ const MORE_VIEWS: Record<string, View> = {
   firewall: {
     columns: ["Name", "Status", "Configuration sync state", "VPC", "Firewall policy", "Endpoints", "Delete protection"],
     cells: (r, c) => [r.name, status(r), d(r, "syncState"), vpcLink(r.vpcId, c), d(r, "policyId"), String(((r.data.endpoints as unknown[]) ?? []).length), r.data.deleteProtection ? "On" : "Off"],
-    details: (r) => [
+    details: (r, c) => [
       ["Description", d(r, "description")],
+      [
+        "Endpoint associations (other VPCs)",
+        c.all("vpc-endpoint-association").filter((a) => a.data.firewallId === r.id).map((a) => `${String(a.vpcId)}, ${String(a.data.az)}: ${String(a.data.endpointId)}`).join("\n") || "None",
+      ],
       ["Firewall endpoints", ((r.data.endpoints as { az: string; subnetId: string; endpointId: string }[]) ?? []).map((e) => `${e.az}: ${e.endpointId} in ${e.subnetId}`).join("\n") || dash],
       ["Next step", "Point your route tables at the firewall endpoints so traffic passes through the firewall."],
     ],
@@ -211,6 +221,29 @@ const MORE_VIEWS: Record<string, View> = {
         ? ([["Inspects", [r.data.inspectHttp && "HTTP host header", r.data.inspectTls && "TLS SNI"].filter(Boolean).join(", ") || dash]] as [string, string][])
         : []),
     ],
+  },
+  "nfw-resource-group": {
+    columns: ["Name", "Members", "Tag filters", "Resource types", "Created"],
+    cells: (r, c) => [
+      r.name,
+      String(c.members(r).length),
+      ((r.data.tagFilters as { key: string; value: string }[]) ?? []).map((t) => `${t.key}=${t.value}`).join(", ") || dash,
+      kindsText(r),
+      when(r.createdAt),
+    ],
+    details: (r, c) => [
+      ["Description", d(r, "description")],
+      ["Members", c.members(r).map((m) => `${m.id}${m.name ? ` (${m.name})` : ""}`).join("\n") || "No resources match yet. Resources join as soon as they carry every tag."],
+      ["Resource types", kindsText(r)],
+    ],
+  },
+  "vpc-endpoint-association": {
+    columns: ["Endpoint association ID", "Firewall", "VPC", "Subnet", "Availability Zone", "Firewall endpoint ID", "Status", "Description"],
+    cells: (r, c) => [
+      r.id, `${d(r, "firewallId")}${c.names.get(String(r.data.firewallId)) ? ` | ${c.names.get(String(r.data.firewallId))}` : ""}`,
+      vpcLink(r.vpcId, c), d(r, "subnetId"), d(r, "az"), d(r, "endpointId"), status(r), d(r, "description"),
+    ],
+    details: () => [["Next step", "Point the VPC's route tables at the firewall endpoint so its traffic is inspected."]],
   },
   "tls-inspection": {
     columns: ["Name", "Status", "Certificates", "Scope", "Associated policies", "Created"],
@@ -271,6 +304,11 @@ const MORE_VIEWS: Record<string, View> = {
   },
 };
 
+const kindsText = (r: VpcResource) =>
+  [r.data.includeInstances && "EC2 instances", r.data.includeSubnets && "Subnets", r.data.includeEndpoints && "VPC endpoints"]
+    .filter(Boolean)
+    .join(", ") || dash;
+
 function subnetsUsing(r: VpcResource, c: Ctx) {
   return c.all("subnet").filter((s) => s.data.networkAclId === r.id).map((s) => s.id);
 }
@@ -299,7 +337,13 @@ export async function NetworkResourcePage({
     ...MANAGED_DOMAIN_LISTS.map((m) => [managedListId(region, m.key), m.name] as [string, string]),
     ...all("dns-domain-list").map((l) => [l.id, l.name] as [string, string]),
   ]);
-  const ctx: Ctx = { names: namesById(account.id), owner: account.accountId, all, listNames };
+  const ctx: Ctx = {
+    names: namesById(account.id),
+    owner: account.accountId,
+    all,
+    listNames,
+    members: (g) => resourceGroupMembers(account.id, region, g),
+  };
 
   if (type === "dns-rule-group" && !showList && all(type).length === 0) {
     return (
@@ -320,6 +364,9 @@ export async function NetworkResourcePage({
       const data = { ...r.data };
       if (type === "nacl") data.subnetIds = subnetsUsing(r, ctx);
       if (type === "sg" && data.groupName === "default") data.default = true;
+      if (type === "nfw-resource-group") {
+        data.tagFilters = ((r.data.tagFilters as { key: string; value: string }[]) ?? []).map((t) => `${t.key}=${t.value}`).join("\n");
+      }
       return {
         id: r.id,
         name: r.name,
@@ -364,6 +411,8 @@ const BREADCRUMB: Partial<Record<NetworkType, string>> = {
   "container-association": "Network Firewall: Container associations",
   "nfw-rule-group": "Network Firewall: Rule groups",
   "tls-inspection": "Network Firewall: TLS inspection configurations",
+  "nfw-resource-group": "Network Firewall: Resource groups",
+  "vpc-endpoint-association": "Network Firewall: VPC endpoint associations",
   "vpn-concentrator": "VPN Concentrators",
 };
 

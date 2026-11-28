@@ -13,7 +13,8 @@ export type NetworkType =
   | "endpoint" | "endpoint-service" | "service-network" | "lattice-service"
   | "resource-config" | "resource-gateway" | "target-group" | "domain-verification"
   | "dns-rule-group" | "dns-domain-list" | "firewall" | "firewall-policy" | "container-association"
-  | "cgw" | "vgw" | "vpn-concentrator" | "vpn" | "client-vpn" | "nfw-rule-group" | "tls-inspection";
+  | "cgw" | "vgw" | "vpn-concentrator" | "vpn" | "client-vpn" | "nfw-rule-group" | "tls-inspection"
+  | "nfw-resource-group" | "vpc-endpoint-association";
 
 export type Source =
   | "vpcs" | "subnets" | "securityGroups" | "routeTables" | "prefixLists" | "freeEips"
@@ -833,6 +834,49 @@ const S: TypeSpec[] = [
       del({ deleteLabel: "Delete" }),
     ],
     toolbar: { copyArns: false },
+  },
+  {
+    type: "nfw-resource-group", slug: "network-firewall-resource-groups", label: "Network Firewall resource groups", noun: "resource group",
+    prefix: "nfw-res", arnType: "resource-group", createLabel: "Create resource group", deleteLabel: "Delete resource group",
+    description: "A resource group collects resources by tag, so firewall rules can follow them as they change.",
+    intro: "Resources join the group automatically when they carry every tag you list here.",
+    fields: [
+      requiredName("Name", "Up to 128 letters, numbers and hyphens. Can't be changed later."),
+      { key: "description", label: "Description", kind: "text" },
+      { key: "tagFilters", label: "Tag filters", kind: "textarea", required: true, placeholder: "Environment=prod\nTeam=payments\nOwner=*",
+        hint: "One per line as Key=Value. Use Key=* to match any value. A resource must match every filter." },
+      { key: "includeInstances", label: "EC2 instances", kind: "checkbox", default: true },
+      { key: "includeSubnets", label: "Subnets", kind: "checkbox", default: false },
+      { key: "includeEndpoints", label: "VPC endpoints (network interfaces)", kind: "checkbox", default: false },
+    ],
+    actions: [
+      { id: "filters", label: "Edit tag filters", kind: "form", fields: [
+        { key: "tagFilters", label: "Tag filters", kind: "textarea", required: true, hint: "One per line as Key=Value. Use Key=* to match any value." },
+        { key: "includeInstances", label: "EC2 instances", kind: "checkbox" },
+        { key: "includeSubnets", label: "Subnets", kind: "checkbox" },
+        { key: "includeEndpoints", label: "VPC endpoints (network interfaces)", kind: "checkbox" },
+      ] },
+      del({ deleteLabel: "Delete resource group" }),
+    ],
+    toolbar: { copyArns: false },
+  },
+  {
+    type: "vpc-endpoint-association", slug: "vpc-endpoint-associations", label: "VPC endpoint associations", noun: "VPC endpoint association",
+    prefix: "vpce-assoc", arnType: "vpc-endpoint-association", createLabel: "Create VPC endpoint association", deleteLabel: "Delete",
+    description: "Use one firewall in more VPCs. Each association adds a firewall endpoint to a subnet in another VPC.",
+    intro: "The firewall keeps its policy. Route the other VPC's traffic through the new endpoint to inspect it.",
+    fields: [
+      { key: "firewallId", label: "Firewall", kind: "select", source: "firewalls", required: true },
+      vpcField("A VPC other than the firewall's own."),
+      { key: "subnetId", label: "Subnet", kind: "select", source: "subnets", vpcField: "vpcId", required: true,
+        hint: "Use a subnet that holds only firewall endpoints." },
+      { key: "description", label: "Description", kind: "text" },
+    ],
+    actions: [
+      { id: "describe", label: "Edit description", kind: "form", fields: [{ key: "description", label: "Description", kind: "text" }] },
+      del({ deleteLabel: "Delete" }),
+    ],
+    vpcScoped: true,
   },
 ];
 

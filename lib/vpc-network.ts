@@ -327,7 +327,11 @@ function validateFields(fields: FieldDef[], input: Values, ctx: Ctx, base: Value
           if (f.required) errors[f.key] = `Choose ${f.label.toLowerCase().replace(/^vpc id.*/, "a VPC")}.`;
           out[f.key] = "";
         } else if (f.options && !f.options.some((o) => o.value === v)) errors[f.key] = "Choose one of the options.";
-        else if (f.source && !sourceOpts.some((o) => o.id === v && inVpc(o))) errors[f.key] = "That choice isn't available. Refresh and try again.";
+        else if (f.source && !sourceOpts.some((o) => o.id === v && inVpc(o))) {
+          errors[f.key] = sourceOpts.some((o) => o.id === v)
+            ? `Choose a ${lowerFirst(f.label)} in the selected VPC.`
+            : "That choice isn't available. Refresh and try again.";
+        }
         else out[f.key] = v;
         break;
       }
@@ -378,7 +382,9 @@ function parseEntries(text: string, family: "IPv4" | "IPv6", max: number) {
   });
 }
 
-const LATTICE_NAME = /^(?!-)[a-z0-9-]{3,40}(?<!-)$/;
+const lowerFirst = (s: string) => (/^[A-Z]{2}/.test(s) ? s : s.charAt(0).toLowerCase() + s.slice(1));
+
+const LATTICE_NAME =/^(?!-)[a-z0-9-]{3,40}(?<!-)$/;
 function latticeName(name: unknown, max = 40) {
   const n = String(name ?? "");
   if (!LATTICE_NAME.test(n) || n.length > max) throw new VpcInputError({ name: `Use 3–${max} lowercase letters, numbers and hyphens.` });
@@ -592,6 +598,26 @@ export function createNetworkResource(account: Account, region: string, type: Ne
         fwName(name);
         const shape = { ruleGroupType: v.ruleGroupType, capacity: v.capacity, format: v.ruleGroupType === "STATELESS" ? "stateless" : v.format };
         add({ id, name, vpcId: null, state: "active", data: { ...base, ...shape, description: v.description, ...nfwRules(shape, v) } });
+        break;
+      }
+      case "nfw-resource-group":
+        fwName(name);
+        add({ id, name, vpcId: null, state: "active", data: { ...base, description: v.description, ...resourceGroupSettings(v) } });
+        break;
+      case "vpc-endpoint-association": {
+        const fw = getResource(account.id, String(v.firewallId))!;
+        if (fw.vpcId === v.vpcId) {
+          throw new VpcInputError({ vpcId: "That's the firewall's own VPC, which already has its endpoints. Choose another VPC." });
+        }
+        const subnet = getResource(account.id, String(v.subnetId))!;
+        const clash = list(region, account.id, "vpc-endpoint-association").find(
+          (a) => a.data.firewallId === fw.id && a.vpcId === v.vpcId && a.data.az === subnet.data.az,
+        );
+        if (clash) throw new VpcInputError({ subnetId: `${label(fw)} already has an endpoint in ${String(subnet.data.az)} of this VPC (${clash.id}).` });
+        add({ id, name: "", vpcId: String(v.vpcId), state: "active", data: {
+          ...base, firewallId: fw.id, subnetId: subnet.id, az: subnet.data.az, endpointId: `vpce-${hex(17)}`, description: v.description,
+        } });
+        meter(account.id, id, "Network Firewall endpoint", `${fw.name} in ${String(v.vpcId)}`, region, 0.395);
         break;
       }
       case "tls-inspection":
@@ -833,6 +859,56 @@ function testTraffic(r: VpcResource, v: Values): string {
     return hit ? `${host} matches ${hit} on the deny list. The connection is dropped.` : `${host} isn't on the deny list. Other rules decide.`;
   }
   return "Suricata rules can't be tested here.";
+}
+
+// ---------------- Resource groups ----------------
+
+type TagFilter = { key: string; value: string };
+
+function resourceGroupSettings(v: Values) {
+  const lines = ruleLines(String(v.tagFilters ?? ""));
+  if (!lines.length) throw new VpcInputError({ tagFilters: "Add at least one tag filter." });
+  if (lines.length > 10) throw new VpcInputError({ tagFilters: "You can use up to 10 tag filters." });
+  const seen = new Set<string>();
+  const tagFilters: TagFilter[] = lines.map((line, i) => {
+    const eq = line.indexOf("=");
+    const key = (eq < 0 ? line : line.slice(0, eq)).trim();
+    const value = eq < 0 ? "*" : line.slice(eq + 1).trim() || "*";
+    if (!key || key.length > 128) throw new VpcInputError({ tagFilters: `Line ${i + 1}: tag keys are 1 to 128 characters.` });
+    if (value.length > 256) throw new VpcInputError({ tagFilters: `Line ${i + 1}: tag values are up to 256 characters.` });
+    if (seen.has(key)) throw new VpcInputError({ tagFilters: `Line ${i + 1}: ${key} is listed twice.` });
+    seen.add(key);
+    return { key, value };
+  });
+  const types = { includeInstances: !!v.includeInstances, includeSubnets: !!v.includeSubnets, includeEndpoints: !!v.includeEndpoints };
+  if (!types.includeInstances && !types.includeSubnets && !types.includeEndpoints) {
+    throw new VpcInputError({ tagFilters: "Choose at least one kind of resource to include." });
+  }
+  return { tagFilters, ...types };
+}
+
+function tagsOf(r: VpcResource): TagFilter[] {
+  const tags = ((r.data.tags as TagFilter[]) ?? []).filter((t) => t && typeof t.key === "string");
+  return r.name && !tags.some((t) => t.key === "Name") ? [{ key: "Name", value: r.name }, ...tags] : tags;
+}
+
+/**
+ * Resources that currently belong to a resource group: every tag filter must match.
+ * EC2 can call this to put new instances into firewall rules automatically.
+ */
+export function resourceGroupMembers(accountUuid: string, region: string, group: VpcResource) {
+  const filters = (group.data.tagFilters as TagFilter[]) ?? [];
+  const kinds = [
+    group.data.includeInstances && "instance",
+    group.data.includeSubnets && "subnet",
+    group.data.includeEndpoints && "endpoint",
+  ].filter(Boolean) as string[];
+  return kinds
+    .flatMap((k) => list(region, accountUuid, k))
+    .filter((r) => {
+      const tags = tagsOf(r);
+      return filters.every((f) => tags.some((t) => t.key === f.key && (f.value === "*" || t.value === f.value)));
+    });
 }
 
 function parseTlsScope(v: Values) {
@@ -1127,6 +1203,12 @@ export async function runNetworkAction(account: Account, id: string, actionId: s
       return;
     case "nfw-rule-group:test":
       return testTraffic(r, v);
+    case "nfw-resource-group:filters":
+      update({ data: resourceGroupSettings(v) });
+      return;
+    case "vpc-endpoint-association:describe":
+      update({ data: { description: v.description } });
+      return;
     case "tls-inspection:scope":
       update({ data: parseTlsScope(v) });
       return;
