@@ -5,8 +5,8 @@ import { addNotification } from "./console-data";
 import { formatCidr, ipToNumber, isNetworkAddress, overlaps, parseCidr } from "./cidr";
 import { db } from "./db";
 import {
-  NETWORK_SPECS, NETWORK_TYPES, RIVAN_SERVICES, RULE_PROTOCOLS, isGatewayEndpoint,
-  type FieldDef, type NetworkType, type Option, type Options, type Rule, type TypeSpec, type Values,
+  MANAGED_DOMAIN_LISTS, NETWORK_SPECS, NETWORK_TYPES, RIVAN_SERVICES, RULE_PROTOCOLS, domainMatches, isGatewayEndpoint, managedListId,
+  type DnsRule, type FieldDef, type NetworkType, type Option, type Options, type Rule, type TypeSpec, type Values,
 } from "./network-specs";
 import { hourlyRate } from "./pricing";
 import type { VpcType } from "./vpc-catalog";
@@ -89,7 +89,7 @@ function assertUnused(accountUuid: string, r: VpcResource, ignoreTypes: string[]
   if (users.length) {
     const u = users[0];
     throw new VpcInputError({
-      op: `${TYPE_LABEL[u.type] ?? u.type} ${label(u)} still uses this ${TYPE_LABEL[r.type]?.toLowerCase() ?? "resource"}. Remove it there first.`,
+      op: `${TYPE_LABEL[u.type] ?? u.type} ${label(u)} still uses this ${NETWORK_SPECS[r.type as NetworkType]?.noun ?? "resource"}. Remove it there first.`,
     });
   }
 }
@@ -128,7 +128,70 @@ export function buildOptions(account: Account, region: string): Options {
     targetGroups: list(region, account.id, "target-group").map((t) => ({ id: t.id, label: named(t), vpcId: t.vpcId })),
     resourceGateways: list(region, account.id, "resource-gateway").map((g) => ({ id: g.id, label: named(g), vpcId: g.vpcId })),
     resourceConfigs: list(region, account.id, "resource-config").map((c) => ({ id: c.id, label: named(c), vpcId: c.vpcId })),
+    domainLists: [
+      ...list(region, account.id, "dns-domain-list").map((l) => ({ id: l.id, label: named(l), hint: "Owned" })),
+      ...MANAGED_DOMAIN_LISTS.map((m) => ({ id: managedListId(region, m.key), label: `${m.name} (Rivan managed)`, hint: "Managed" })),
+    ],
+    firewallPolicies: list(region, account.id, "firewall-policy").map((p) => ({ id: p.id, label: named(p) })),
+    firewalls: list(region, account.id, "firewall").map((f) => ({ id: f.id, label: named(f), vpcId: f.vpcId })),
+    customerGateways: list(region, account.id, "cgw").map((c) => ({ id: c.id, label: named(c, ` (${String(c.data.ipAddress)})`) })),
+    vpnGateways: list(region, account.id, "vgw").map((g) => ({
+      id: g.id, label: named(g, g.vpcId ? ` (attached to ${g.vpcId})` : " (detached)"), vpcId: g.vpcId,
+    })),
+    vpnConcentrators: list(region, account.id, "vpn-concentrator").map((c) => ({ id: c.id, label: named(c) })),
   };
+}
+
+/** Owned and Rivan managed domain lists, with their domains, for rule evaluation. */
+function domainListsById(accountUuid: string, region: string) {
+  const out = new Map<string, { name: string; domains: string[] }>();
+  for (const m of MANAGED_DOMAIN_LISTS) out.set(managedListId(region, m.key), { name: m.name, domains: m.domains });
+  for (const l of list(region, accountUuid, "dns-domain-list")) out.set(l.id, { name: l.name, domains: (l.data.domains as string[]) ?? [] });
+  return out;
+}
+
+const DNS_ACTIONS = ["ALLOW", "ALERT", "BLOCK", "AUTO_ALLOWLIST"];
+function validateDnsRules(field: FieldDef, raw: unknown, ctx: Ctx, errors: Errors, previous: DnsRule[] = []): DnsRule[] {
+  const rows = Array.isArray(raw) ? raw : [];
+  if (rows.length > 100) {
+    errors[field.key] = "A rule group can have up to 100 rules.";
+    return [];
+  }
+  const seen = new Set<number>();
+  const out: DnsRule[] = [];
+  rows.forEach((r: Record<string, unknown>, i) => {
+    const at = `Rule ${i + 1}: `;
+    const priority = Number(r?.priority);
+    const name = String(r?.name ?? "").trim();
+    const action = String(r?.action ?? "") as DnsRule["action"];
+    if (!Number.isInteger(priority) || priority < 1 || priority > 10000) return (errors[field.key] ??= `${at}priority goes from 1 to 10000.`);
+    if (seen.has(priority)) return (errors[field.key] ??= `${at}priority ${priority} is used twice.`);
+    if (!name || !/^[A-Za-z0-9_-]{1,64}$/.test(name)) return (errors[field.key] ??= `${at}name it with up to 64 letters, numbers, hyphens or underscores.`);
+    if (!DNS_ACTIONS.includes(action)) return (errors[field.key] ??= `${at}choose an action.`);
+    const rule: DnsRule = { priority, name, action, domainListId: "" };
+    if (action !== "AUTO_ALLOWLIST") {
+      const listId = String(r?.domainListId ?? "");
+      if (!ctx.options.domainLists.some((l) => l.id === listId)) return (errors[field.key] ??= `${at}choose a domain list.`);
+      rule.domainListId = listId;
+    }
+    if (action === "BLOCK") {
+      const resp = String(r?.blockResponse ?? "NODATA") as DnsRule["blockResponse"];
+      if (!["NODATA", "NXDOMAIN", "OVERRIDE"].includes(String(resp))) return (errors[field.key] ??= `${at}choose a block response.`);
+      rule.blockResponse = resp;
+      if (resp === "OVERRIDE") {
+        const o = String(r?.overrideDomain ?? "").trim();
+        if (!DOMAIN.test(o)) return (errors[field.key] ??= `${at}enter the domain to answer with, like blocked.example.com.`);
+        rule.overrideDomain = o;
+      }
+    }
+    if (action === "AUTO_ALLOWLIST") {
+      const prev = previous.find((p) => p.name === name) as (DnsRule & { autoAllowlist?: unknown }) | undefined;
+      (rule as DnsRule & { autoAllowlist: unknown }).autoAllowlist = prev?.autoAllowlist ?? { id: `rslvr-fdl-${hex(17)}`, domains: [] };
+    }
+    seen.add(priority);
+    out.push(rule);
+  });
+  return out.sort((a, b) => a.priority - b.priority);
 }
 
 // ---------------- Validation ----------------
@@ -230,6 +293,7 @@ function validateFields(fields: FieldDef[], input: Values, ctx: Ctx, base: Value
           const ips = v.split(",").map((s) => s.trim()).filter(Boolean);
           if (ips.length > 4 || ips.some((s) => !IPV4(s))) errors[f.key] = "Enter up to 4 IPv4 addresses, separated by commas.";
         } else if (v && f.validate === "group-name" && !/^[\x20-\x7E]+$/.test(v)) errors[f.key] = "Use plain letters, numbers and symbols.";
+        else if (v && f.validate === "ip" && !IPV4(v)) errors[f.key] = "Enter an IPv4 address like 203.0.113.12.";
         out[f.key] = v;
         break;
       }
@@ -279,6 +343,9 @@ function validateFields(fields: FieldDef[], input: Values, ctx: Ctx, base: Value
       case "rules":
         out[f.key] = validateRules(f, raw, merged, ctx, errors);
         break;
+      case "dns-rules":
+        out[f.key] = validateDnsRules(f, raw, ctx, errors, (base.rules as DnsRule[]) ?? []);
+        break;
     }
   }
   if (Object.keys(errors).length) throw new VpcInputError(errors);
@@ -287,7 +354,9 @@ function validateFields(fields: FieldDef[], input: Values, ctx: Ctx, base: Value
 
 function parseEntries(text: string, family: "IPv4" | "IPv6", max: number) {
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  if (lines.length > max) throw new VpcInputError({ entries: `This list allows ${max} entries. Raise Max entries or remove some.` });
+  if (lines.length > max) {
+    throw new VpcInputError({ entries: `This list allows ${max} ${max === 1 ? "entry" : "entries"}. Raise Max entries or remove some.` });
+  }
   const seen = new Set<string>();
   return lines.map((line, i) => {
     const [cidr, ...rest] = line.split(",");
@@ -480,10 +549,133 @@ export function createNetworkResource(account: Account, region: string, type: Ne
         } });
         break;
       }
+      case "dns-rule-group":
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) throw new VpcInputError({ name: "Use up to 64 letters, numbers, hyphens and underscores." });
+        add({ id, name, vpcId: null, state: "complete", data: { ...base, description: v.description, rules: v.rules, vpcIds: v.vpcIds } });
+        break;
+      case "dns-domain-list": {
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) throw new VpcInputError({ name: "Use up to 64 letters, numbers, hyphens and underscores." });
+        add({ id, name, vpcId: null, state: "complete", data: { ...base, domains: parseDomains(String(v.domains)) } });
+        break;
+      }
+      case "firewall": {
+        fwName(name);
+        const subnets = (v.subnetIds as string[]).map((s) => getResource(account.id, s)!);
+        const azs = subnets.map((s) => String(s.data.az));
+        if (new Set(azs).size !== azs.length) throw new VpcInputError({ subnetIds: "Choose at most one subnet per Availability Zone." });
+        const endpoints = subnets.map((s) => ({ az: String(s.data.az), subnetId: s.id, endpointId: `vpce-${hex(17)}` }));
+        add({ id, name, vpcId: String(v.vpcId), state: "ready", data: {
+          ...base, description: v.description, subnetIds: v.subnetIds, policyId: v.policyId, deleteProtection: v.deleteProtection,
+          syncState: "In sync", endpoints,
+        } });
+        meter(account.id, id, "Network Firewall endpoint", name, region, 0.395 * endpoints.length);
+        break;
+      }
+      case "firewall-policy":
+        fwName(name);
+        add({ id, name, vpcId: null, state: "active", data: {
+          ...base, description: v.description, statelessDefault: v.statelessDefault, ruleOrder: v.ruleOrder,
+          statefulDefault: v.ruleOrder === "strict" ? v.statefulDefault : "none", version: 1,
+        } });
+        break;
+      case "container-association": {
+        fwName(name);
+        const cidrs = String(v.cidrs).split(",").map((s) => s.trim()).filter(Boolean);
+        const bad = cidrs.find((c) => cidrError(c, "IPv4"));
+        if (!cidrs.length || bad) throw new VpcInputError({ cidrs: bad ? `${bad}: ${cidrError(bad, "IPv4")}` : "Enter at least one CIDR block." });
+        add({ id, name, vpcId: null, state: "active", data: {
+          ...base, clusterType: v.clusterType, clusterName: v.clusterName, cidrs, firewallId: v.firewallId || null, description: v.description,
+        } });
+        break;
+      }
+      case "cgw": {
+        const dup = list(region, account.id, "cgw").find((c) => c.data.ipAddress === v.ipAddress && c.data.bgpAsn === v.bgpAsn);
+        if (dup) throw new VpcInputError({ ipAddress: `Customer gateway ${dup.id} already uses this IP address and ASN.` });
+        add({ id, name, vpcId: null, state: "available", data: {
+          ...base, bgpAsn: v.bgpAsn, ipAddress: v.ipAddress, certificateArn: v.certificateArn, deviceName: v.deviceName, gatewayType: "ipsec.1",
+        } });
+        break;
+      }
+      case "vgw":
+        add({ id, name, vpcId: null, state: "available", data: {
+          ...base, asn: v.asnType === "custom" ? v.asn : 64512, attachment: "detached", gatewayType: "ipsec.1",
+        } });
+        break;
+      case "vpn-concentrator": {
+        const tgw = String(v.transitGatewayId ?? "");
+        if (tgw && !/^tgw-[0-9a-f]{8,17}$/.test(tgw)) throw new VpcInputError({ transitGatewayId: "Use a transit gateway ID like tgw-0123456789abcdef0." });
+        add({ id, name, vpcId: null, state: "available", data: {
+          ...base, transitGatewayId: tgw || null, attachmentId: tgw ? `tgw-attach-${hex(17)}` : null, concentratorType: v.concentratorType,
+        } });
+        break;
+      }
+      case "vpn":
+        createVpn(account, region, id, name, v, base);
+        break;
+      case "client-vpn": {
+        const c = parseCidr(String(v.clientCidr));
+        if (!c || cidrError(String(v.clientCidr), "IPv4")) throw new VpcInputError({ clientCidr: cidrError(String(v.clientCidr), "IPv4") ?? "Enter a CIDR block." });
+        if (c.prefix < 12 || c.prefix > 22) throw new VpcInputError({ clientCidr: "The client CIDR must be between /12 and /22." });
+        const vpc = vpcOf(account.id, v.vpcId);
+        if (vpcCidrs(vpc).some((x) => overlaps(x, c))) throw new VpcInputError({ clientCidr: "The client CIDR can't overlap the VPC's CIDR blocks." });
+        let sgs = (v.securityGroupIds as string[]) ?? [];
+        if (!sgs.length && vpc.data.defaultSecurityGroupId) sgs = [String(vpc.data.defaultSecurityGroupId)];
+        add({ id, name, vpcId: vpc.id, state: "pending-associate", data: {
+          ...base, description: v.description, clientCidr: v.clientCidr, serverCertificateArn: v.serverCertificateArn, authType: v.authType,
+          securityGroupIds: sgs, transport: v.transport, vpnPort: Number(v.vpnPort), splitTunnel: v.splitTunnel, dnsServers: v.dnsServers,
+          dnsName: `*.${id}.prod.clientvpn.${region}.rivan.internal`, associations: [], authorizationRules: [],
+        } });
+        break;
+      }
     }
     addNotification(account.id, "vpc", `Created ${spec.noun} ${name || id} in ${region}.`);
   });
   return { id };
+}
+
+function fwName(name: string) {
+  if (!/^[A-Za-z0-9-]{1,128}$/.test(name)) throw new VpcInputError({ name: "Use up to 128 letters, numbers and hyphens." });
+}
+
+function parseDomains(text: string): string[] {
+  const lines = [...new Set(text.split(/\r?\n/).map((l) => l.trim().toLowerCase()).filter(Boolean))];
+  if (!lines.length) throw new VpcInputError({ domains: "Add at least one domain." });
+  if (lines.length > 1000) throw new VpcInputError({ domains: "A domain list here can hold up to 1000 domains." });
+  lines.forEach((l, i) => {
+    const bare = l.replace(/^\*\./, "").replace(/\.$/, "");
+    if (l !== "*" && !DOMAIN.test(bare)) throw new VpcInputError({ domains: `Line ${i + 1}: "${l}" isn't a domain name.` });
+  });
+  return lines;
+}
+
+function createVpn(account: Account, region: string, id: string, name: string, v: Values, base: object) {
+  const cgw = getResource(account.id, String(v.cgwId))!;
+  const target = v.targetType === "concentrator" ? getResource(account.id, String(v.concentratorId))! : getResource(account.id, String(v.vgwId))!;
+  const routes = v.routing === "static" ? String(v.staticRoutes ?? "").split(",").map((s) => s.trim()).filter(Boolean) : [];
+  const bad = routes.find((r) => cidrError(r, "IPv4"));
+  if (bad) throw new VpcInputError({ staticRoutes: `${bad}: ${cidrError(bad, "IPv4")}` });
+  // Two tunnels, each with its own outside address, /30 inside range and pre-shared key.
+  const tunnels = [0, 1].map(() => {
+    const third = Math.floor(Math.random() * 256);
+    const fourth = Math.floor(Math.random() * 64) * 4;
+    return {
+      outsideIp: randomPublicIp(),
+      insideCidr: `169.254.${third}.${fourth}/30`,
+      rivanInsideIp: `169.254.${third}.${fourth + 1}`,
+      customerInsideIp: `169.254.${third}.${fourth + 2}`,
+      psk: randomBytes(24).toString("base64").replace(/[^A-Za-z0-9]/g, "").slice(0, 32),
+      status: "DOWN",
+    };
+  });
+  insert(account.id, region, {
+    id, type: "vpn", name, vpcId: target.type === "vgw" ? target.vpcId : null, state: "available",
+    data: {
+      ...base, targetType: v.targetType, vgwId: target.type === "vgw" ? target.id : null,
+      concentratorId: (target.type as string) === "vpn-concentrator" ? target.id : null, cgwId: cgw.id, customerIp: cgw.data.ipAddress,
+      customerAsn: cgw.data.bgpAsn, rivanAsn: target.data.asn ?? 64512, routing: v.routing, staticRoutes: routes, tunnels,
+    },
+  });
+  meter(account.id, id, "Site-to-Site VPN connection", name, region, hourlyRate("vpc:vpn-connection", region));
 }
 
 function createEndpoint(account: Account, region: string, id: string, name: string, v: Values, base: object) {
@@ -548,7 +740,8 @@ function createEndpoint(account: Account, region: string, id: string, name: stri
 
 // ---------------- Actions ----------------
 
-export async function runNetworkAction(account: Account, id: string, actionId: string, input: Values) {
+/** Runs an Actions-menu item. Returns a message for actions that report a result (e.g. the DNS query test). */
+export async function runNetworkAction(account: Account, id: string, actionId: string, input: Values): Promise<string | void> {
   const r = getResource(account.id, id);
   const spec = r && NETWORK_SPECS[r.type as NetworkType];
   if (!r || !spec) throw new VpcInputError({ resource: "Resource not found." });
@@ -683,9 +876,102 @@ export async function runNetworkAction(account: Account, id: string, actionId: s
       addNotification(account.id, "vpc", `Verified domain ${String(d.domainName)}.`);
       return;
     }
+    case "dns-rule-group:rules":
+      update({ data: { rules: v.rules } });
+      return;
+    case "dns-rule-group:vpcs":
+      update({ data: { vpcIds: v.vpcIds } });
+      return;
+    case "dns-rule-group:test":
+      return testDnsQuery(account.id, r, String(v.query));
+    case "dns-domain-list:domains":
+      update({ data: { domains: parseDomains(String(v.domains)) } });
+      return;
+    case "firewall:policy":
+      update({ data: { policyId: v.policyId } });
+      return;
+    case "firewall:subnets": {
+      const subnets = (v.subnetIds as string[]).map((s) => getResource(account.id, s)!);
+      const azs = subnets.map((s) => String(s.data.az));
+      if (new Set(azs).size !== azs.length) throw new VpcInputError({ subnetIds: "Choose at most one subnet per Availability Zone." });
+      const old = (d.endpoints as { subnetId: string; endpointId: string }[]) ?? [];
+      const endpoints = subnets.map((s) => ({
+        az: String(s.data.az), subnetId: s.id, endpointId: old.find((e) => e.subnetId === s.id)?.endpointId ?? `vpce-${hex(17)}`,
+      }));
+      update({ data: { subnetIds: v.subnetIds, endpoints } });
+      return;
+    }
+    case "firewall:protection":
+      update({ data: { deleteProtection: v.deleteProtection } });
+      return;
+    case "vgw:attach": {
+      const taken = list(r.region, account.id, "vgw").find((g) => g.vpcId === v.vpcId);
+      if (taken) throw new VpcInputError({ vpcId: `That VPC already has virtual private gateway ${taken.id}.` });
+      update({ vpcId: String(v.vpcId), data: { attachment: "attached" } });
+      for (const c of list(r.region, account.id, "vpn").filter((x) => x.data.vgwId === r.id)) save(account.id, { ...c, vpcId: String(v.vpcId) });
+      return;
+    }
+    case "vgw:detach":
+      assertUnused(account.id, r, ["vpn"]);
+      update({ vpcId: null, data: { attachment: "detached" } });
+      for (const c of list(r.region, account.id, "vpn").filter((x) => x.data.vgwId === r.id)) save(account.id, { ...c, vpcId: null });
+      return;
+    case "client-vpn:associate": {
+      const assoc = (d.associations as { subnetId: string }[]) ?? [];
+      const subnet = getResource(account.id, String(v.subnetId))!;
+      if (assoc.some((a) => a.subnetId === subnet.id)) throw new VpcInputError({ subnetId: "That subnet is already associated." });
+      const sameAz = assoc.find((a) => (a as { az?: string }).az === subnet.data.az);
+      if (sameAz) throw new VpcInputError({ subnetId: `There's already a subnet associated in ${String(subnet.data.az)}.` });
+      update({ state: "available", data: { associations: [...assoc, { id: `cvpn-assoc-${hex(17)}`, subnetId: subnet.id, az: subnet.data.az }] } });
+      return;
+    }
+    case "client-vpn:authorize": {
+      const dest = String(v.destination);
+      const err = cidrError(dest, "IPv4");
+      if (err) throw new VpcInputError({ destination: err });
+      const rules = (d.authorizationRules as { destination: string; group: string }[]) ?? [];
+      const group = v.group === "group" ? String(v.groupId) : "All users";
+      if (rules.some((x) => x.destination === dest && x.group === group)) throw new VpcInputError({ destination: "That rule already exists." });
+      update({ data: { authorizationRules: [...rules, { destination: dest, group }] } });
+      return;
+    }
     default:
       throw new VpcInputError({ op: "Unknown action." });
   }
+}
+
+/** Walk a rule group's rules for one query, like DNS Firewall would. */
+function testDnsQuery(accountUuid: string, r: VpcResource, query: string): string {
+  const lists = domainListsById(accountUuid, r.region);
+  const rules = [...((r.data.rules as (DnsRule & { autoAllowlist?: { id: string; domains: string[] } })[]) ?? [])].sort(
+    (a, b) => a.priority - b.priority,
+  );
+  const vpcNote = ((r.data.vpcIds as string[]) ?? []).length
+    ? ""
+    : " This rule group isn't associated with any VPC yet, so no real queries are filtered.";
+  for (const rule of rules) {
+    if (rule.action === "AUTO_ALLOWLIST") {
+      const al = rule.autoAllowlist ?? { id: `rslvr-fdl-${hex(17)}`, domains: [] };
+      if (!al.domains.includes(query.toLowerCase())) {
+        al.domains = [...al.domains, query.toLowerCase()].slice(-1000);
+        const next = rules.map((x) => (x.name === rule.name ? { ...x, autoAllowlist: al } : x));
+        save(accountUuid, { ...r, data: { ...r.data, rules: next } });
+      }
+      return `Rule ${rule.priority} "${rule.name}" (Automated Allowlist) matched. ${query} is allowed and added to the allowlist.${vpcNote}`;
+    }
+    const lst = lists.get(rule.domainListId);
+    const entry = lst?.domains.find((e) => domainMatches(e, query));
+    if (!entry) continue;
+    const where = `Rule ${rule.priority} "${rule.name}" matched ${entry} in ${lst!.name}.`;
+    if (rule.action === "ALLOW") return `${where} The query is allowed.${vpcNote}`;
+    if (rule.action === "ALERT") return `${where} The query is allowed and an alert is logged.${vpcNote}`;
+    const resp =
+      rule.blockResponse === "NXDOMAIN" ? "an NXDOMAIN answer (domain doesn't exist)"
+      : rule.blockResponse === "OVERRIDE" ? `the address of ${rule.overrideDomain}`
+      : "an empty NODATA answer";
+    return `${where} The query is blocked and the client gets ${resp}.${vpcNote}`;
+  }
+  return `No rule matched ${query}, so it's resolved normally.${vpcNote}`;
 }
 
 // ---------------- Delete ----------------
@@ -706,6 +992,18 @@ export function deleteNetworkResource(accountUuid: string, id: string) {
       break;
     case "route-server":
       if (r.vpcId) throw new VpcInputError({ op: "Disassociate the route server from its VPC first." });
+      break;
+    case "dns-rule-group": {
+      // VPCs deleted since don't count.
+      const live = ((r.data.vpcIds as string[]) ?? []).filter((v) => getResource(accountUuid, v)?.type === "vpc");
+      if (live.length) throw new VpcInputError({ op: "Remove this rule group's VPC associations first." });
+      break;
+    }
+    case "firewall":
+      if (r.data.deleteProtection) throw new VpcInputError({ op: "Turn off delete protection first." });
+      break;
+    case "vgw":
+      if (r.data.attachment === "attached") throw new VpcInputError({ op: "Detach the gateway from its VPC first." });
       break;
   }
   // The NAT gateway's own Elastic IP and the endpoint's own routes are cleaned up below.

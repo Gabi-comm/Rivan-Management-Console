@@ -157,7 +157,7 @@ export default function PrivateLinkGettingStarted() {
           </section>
         </div>
 
-        <aside className="space-y-6 lg:-mt-24">
+        <aside className="relative z-10 space-y-6 lg:-mt-24">
           <Card
             title={
               <Link href="/console/billing" className="inline-flex items-center gap-2 hover:text-link">
