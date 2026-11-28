@@ -11,7 +11,9 @@ import { VPC_NAV } from "@/lib/vpc-catalog";
 const CREATE_LINKS: Record<string, { href: string; label: string }> = {
   vpcs: { href: "/console/vpc/vpcs/create", label: "Create VPC" },
   ...Object.fromEntries(
-    Object.values(NETWORK_SPECS).map((s) => [s.slug, { href: `/console/vpc/${s.slug}?create=1`, label: s.createLabel }]),
+    Object.values(NETWORK_SPECS)
+      .filter((s) => s.service !== "rds")
+      .map((s) => [s.slug, { href: `/console/vpc/${s.slug}?create=1`, label: s.createLabel }]),
   ),
 };
 

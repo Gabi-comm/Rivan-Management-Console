@@ -10,6 +10,8 @@ import {
   type DnsRule, type FieldDef, type NetworkType, type Option, type Options, type Rule, type TypeSpec, type Values,
 } from "./network-specs";
 import { hourlyRate } from "./pricing";
+import { parseParameters } from "./rds";
+import { RDS_EVENT_CATEGORIES } from "./rds-catalog";
 import type { VpcType } from "./vpc-catalog";
 import { VpcInputError, getResource, listResources, type VpcResource } from "./vpc-store";
 
@@ -166,6 +168,11 @@ export function buildOptions(account: Account, region: string): Options {
       .map((e) => ({ id: e.id, label: named(e, ` (${String(e.data.serviceName)})`), vpcId: e.vpcId })),
     mirrorTargets: list(region, account.id, "mirror-target").map((t) => ({ id: t.id, label: named(t) })),
     mirrorFilters: list(region, account.id, "mirror-filter").map((t) => ({ id: t.id, label: named(t) })),
+    rdsInstances: list(region, account.id, "rds-instance").map((r) => ({
+      id: r.id, label: `${r.name} (${String(r.data.engine)} ${String(r.data.engineVersion)}, ${r.state})`, vpcId: r.vpcId,
+    })),
+    rdsSubnetGroups: list(region, account.id, "rds-subnet-group").map((g) => ({ id: g.id, label: `${g.name} (${String(g.vpcId)})`, vpcId: g.vpcId })),
+    rdsEventCategories: RDS_EVENT_CATEGORIES.map((c) => ({ id: c, label: c })),
   };
 }
 
@@ -321,6 +328,7 @@ function validateFields(fields: FieldDef[], input: Values, ctx: Ctx, base: Value
           if (ips.length > 4 || ips.some((s) => !IPV4(s))) errors[f.key] = "Enter up to 4 IPv4 addresses, separated by commas.";
         } else if (v && f.validate === "group-name" && !/^[\x20-\x7E]+$/.test(v)) errors[f.key] = "Use plain letters, numbers and symbols.";
         else if (v && f.validate === "ip" && !IPV4(v)) errors[f.key] = "Enter an IPv4 address like 203.0.113.12.";
+        else if (v && f.validate === "email" && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(v)) errors[f.key] = "Enter an email address like ops@example.com.";
         out[f.key] = v;
         break;
       }
@@ -720,6 +728,47 @@ export function createNetworkResource(account: Account, region: string, type: Ne
         } });
         break;
       }
+      case "rds-subnet-group": {
+        if (!/^[A-Za-z0-9 ._-]{1,255}$/.test(name)) throw new VpcInputError({ name: "Use letters, numbers, spaces, hyphens, underscores and periods." });
+        if (list(region, account.id, type).some((g) => g.name.toLowerCase() === name.toLowerCase())) throw new VpcInputError({ name: `${name} already exists.` });
+        add({ id, name, vpcId: String(v.vpcId), state: "complete", data: { ...base, description: v.description, subnetIds: twoAzSubnets(account.id, v.subnetIds as string[]) } });
+        break;
+      }
+      case "rds-param-group":
+        if (!/^[A-Za-z][A-Za-z0-9-]{0,254}$/.test(name)) throw new VpcInputError({ name: "Use letters, numbers and hyphens, starting with a letter." });
+        if (list(region, account.id, type).some((g) => g.name.toLowerCase() === name.toLowerCase())) throw new VpcInputError({ name: `${name} already exists.` });
+        add({ id, name, vpcId: null, state: "available", data: { ...base, description: v.description, family: v.family, groupType: "db", parameters: {} } });
+        break;
+      case "rds-option-group": {
+        if (!/^[A-Za-z][A-Za-z0-9-]{0,254}$/.test(name)) throw new VpcInputError({ name: "Use letters, numbers and hyphens, starting with a letter." });
+        const ok = v.engine === "mysql" ? ["8.4", "8.0"].includes(String(v.major)) : ["11.4", "10.11"].includes(String(v.major));
+        if (!ok) throw new VpcInputError({ major: v.engine === "mysql" ? "MySQL uses 8.4 or 8.0." : "MariaDB uses 11.4 or 10.11." });
+        if (list(region, account.id, type).some((g) => g.name.toLowerCase() === name.toLowerCase())) throw new VpcInputError({ name: `${name} already exists.` });
+        add({ id, name, vpcId: null, state: "available", data: { ...base, description: v.description, engine: v.engine, major: v.major, options: [], default: false } });
+        break;
+      }
+      case "rds-proxy": {
+        if (!/^[a-z][a-z0-9]*(-[a-z0-9]+)*$/.test(name) || name.length > 60) throw new VpcInputError({ name: "Use lowercase letters, numbers and single hyphens, starting with a letter." });
+        const target = getResource(account.id, String(v.targetInstanceId))!;
+        const family = target.data.engine === "postgres" ? "POSTGRESQL" : "MYSQL";
+        if (family !== v.engineFamily) throw new VpcInputError({ targetInstanceId: `${target.name} runs ${String(target.data.engine)}. Choose the matching engine family.` });
+        add({ id, name, vpcId: target.vpcId, state: "available", data: {
+          ...base, engineFamily: v.engineFamily, targetInstanceId: target.id, idleTimeout: v.idleTimeout, requireTls: v.requireTls, iamAuth: v.iamAuth,
+          endpoint: `${name}.proxy-${hex(12)}.${region}.rds.rivan.internal`,
+        } });
+        break;
+      }
+      case "rds-capacity":
+        add({ id, name, vpcId: null, state: "active", data: {
+          ...base, engine: v.engine, instanceClass: v.instanceClass, countPerAz: v.countPerAz, startsAt: Date.now(),
+          endsAt: Date.now() + Number(v.durationDays) * 86400_000,
+        } });
+        break;
+      case "rds-event-sub":
+        add({ id, name, vpcId: null, state: v.enabled ? "active" : "disabled", data: {
+          ...base, email: v.email, sourceType: v.sourceType, sourceIds: v.sourceIds, categories: v.categories, enabled: v.enabled,
+        } });
+        break;
       case "tls-inspection":
         fwName(name);
         add({ id, name, vpcId: null, state: "active", data: {
@@ -781,6 +830,13 @@ export function createNetworkResource(account: Account, region: string, type: Ne
     addNotification(account.id, "vpc", `Created ${spec.noun} ${name || id} in ${region}.`);
   });
   return { id };
+}
+
+/** DB subnet groups need subnets in at least two Availability Zones. */
+function twoAzSubnets(accountUuid: string, ids: string[]) {
+  const azs = new Set(ids.map((s) => String(getResource(accountUuid, s)?.data.az)));
+  if (azs.size < 2) throw new VpcInputError({ subnetIds: "Choose subnets in at least two Availability Zones." });
+  return ids;
 }
 
 function fwName(name: string) {
@@ -1381,6 +1437,36 @@ export async function runNetworkAction(account: Account, id: string, actionId: s
       return;
     case "nfw-rule-group:test":
       return testTraffic(r, v);
+    case "rds-subnet-group:edit":
+      update({ data: { description: v.description, subnetIds: twoAzSubnets(account.id, v.subnetIds as string[]) } });
+      return;
+    case "rds-param-group:parameters": {
+      update({ data: { parameters: parseParameters(String(v.parameters ?? ""), String(d.family)) } });
+      for (const inst of list(r.region, account.id, "rds-instance").filter((i) => i.data.paramGroupId === r.id)) {
+        save(account.id, { ...inst, data: { ...inst.data, paramStatus: "pending-reboot" } });
+      }
+      return;
+    }
+    case "rds-option-group:add-option": {
+      const opts = (d.options as { name: string }[]) ?? [];
+      const option = String(v.option);
+      if (option === "MEMCACHED" && !(d.engine === "mysql" && d.major === "8.0")) throw new VpcInputError({ option: "MEMCACHED is only for MySQL 8.0." });
+      if (opts.some((o) => o.name === option)) throw new VpcInputError({ option: `${option} is already in this group.` });
+      update({ data: { options: [...opts, { name: option, addedAt: Date.now() }] } });
+      return;
+    }
+    case "rds-option-group:delete-option": {
+      const opts = (d.options as { name: string }[]) ?? [];
+      if (!opts.some((o) => o.name === v.option)) throw new VpcInputError({ option: `${String(v.option)} isn't in this group.` });
+      update({ data: { options: opts.filter((o) => o.name !== v.option) } });
+      return;
+    }
+    case "rds-proxy:modify":
+      update({ data: { idleTimeout: v.idleTimeout, requireTls: v.requireTls } });
+      return;
+    case "rds-event-sub:modify":
+      update({ state: v.enabled ? "active" : "disabled", data: { email: v.email, categories: v.categories, enabled: v.enabled } });
+      return;
     case "va-instance:providers":
       update({ data: { trustProviderIds: v.trustProviderIds } });
       return;

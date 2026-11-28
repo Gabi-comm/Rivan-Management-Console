@@ -7,6 +7,8 @@
  * lib/vpc-network.ts: security groups, subnets, prefix lists, target groups, endpoints.
  */
 
+import { RDS_CLASSES, RDS_FAMILIES } from "./rds-catalog";
+
 export type NetworkType =
   | "igw" | "eigw" | "dhcp-options" | "eip" | "nat"
   | "prefix-list" | "pcx" | "route-server" | "nacl" | "sg"
@@ -17,7 +19,8 @@ export type NetworkType =
   | "nfw-resource-group" | "vpc-endpoint-association"
   | "va-instance" | "va-trust-provider" | "va-group" | "va-endpoint"
   | "tgw" | "tgw-attachment" | "tgw-policy-table" | "tgw-route-table" | "tgw-multicast" | "tgw-metering"
-  | "mirror-filter" | "mirror-target" | "mirror-session";
+  | "mirror-filter" | "mirror-target" | "mirror-session"
+  | "rds-snapshot" | "rds-subnet-group" | "rds-param-group" | "rds-option-group" | "rds-proxy" | "rds-capacity" | "rds-event-sub";
 
 export type Source =
   | "vpcs" | "subnets" | "securityGroups" | "routeTables" | "prefixLists" | "freeEips"
@@ -26,7 +29,8 @@ export type Source =
   | "domainLists" | "firewallPolicies" | "firewalls" | "customerGateways" | "vpnGateways" | "vpnConcentrators"
   | "nfwStatelessGroups" | "nfwStatefulGroups" | "tlsConfigs"
   | "trustProviders" | "vaInstances" | "vaGroups" | "transitGateways" | "tgwAttachments" | "interfaceEndpoints"
-  | "mirrorTargets" | "mirrorFilters";
+  | "mirrorTargets" | "mirrorFilters"
+  | "rdsInstances" | "rdsSubnetGroups" | "rdsEventCategories";
 
 /** A picker option. `vpcId` lets forms narrow subnets/groups to the chosen VPC. */
 export type Option = { id: string; label: string; vpcId?: string | null; hint?: string };
@@ -59,7 +63,7 @@ export type FieldDef = {
   extraOptions?: Option[];
   default?: unknown;
   showIf?: (v: Values) => boolean;
-  validate?: "cidr" | "cidr-any" | "ip" | "ip-list" | "domain" | "asn" | "port" | "entries" | "group-name";
+  validate?: "cidr" | "cidr-any" | "ip" | "ip-list" | "domain" | "asn" | "port" | "entries" | "group-name" | "email";
   min?: number;
   max?: number;
   ruleKind?: "sg" | "nacl";
@@ -84,6 +88,8 @@ export type ActionDef = {
 
 export type TypeSpec = {
   type: NetworkType;
+  /** Which console the list page lives in (default: VPC). */
+  service?: "vpc" | "rds";
   slug: string;
   label: string; // plural, as in the sidebar
   noun: string;
@@ -1108,6 +1114,155 @@ const S: TypeSpec[] = [
       { key: "packetLength", label: "Packet length", kind: "number", min: 1, max: 8947, hint: "Optional. Bytes to copy from each packet. Empty means the whole packet." },
     ],
     actions: [rename, del({ deleteLabel: "Delete traffic mirror session" })],
+  },
+  // ---------------- RDS ----------------
+  {
+    type: "rds-snapshot", service: "rds", slug: "snapshots", label: "Snapshots", noun: "snapshot", prefix: "rds-snap",
+    arnType: "snapshot", createLabel: "Take snapshot", deleteLabel: "Delete snapshot",
+    intro: "A snapshot is a full copy of a DB instance's databases. You can restore it to a new DB instance at any time.",
+    fields: [
+      { key: "instanceId", label: "DB instance", kind: "select", source: "rdsInstances", required: true },
+      requiredName("Snapshot name", "1 to 255 lowercase letters, numbers and hyphens, starting with a letter."),
+    ],
+    actions: [
+      { id: "restore", label: "Restore snapshot", kind: "form", description: "Creates a new DB instance with this snapshot's data.", fields: [
+        { key: "identifier", label: "DB instance identifier", kind: "text", required: true, placeholder: "restored-database" },
+        { key: "instanceClass", label: "DB instance class", kind: "select", default: "db.t3.micro",
+          options: RDS_CLASSES.map((c) => ({ value: c.id, label: `${c.id} (${c.vcpu} vCPUs, ${c.memGiB} GiB)` })) },
+        { key: "password", label: "Master password", kind: "text", required: true, hint: "The restored instance keeps the snapshot's master username. Set its new password here." },
+        { key: "subnetGroupId", label: "DB subnet group", kind: "select", source: "rdsSubnetGroups", required: true },
+        { key: "public", label: "Public access", kind: "checkbox", hint: "Reachable from outside the VPC on a port of the Rivan server." },
+      ] },
+      del({ deleteLabel: "Delete snapshot" }),
+    ],
+    toolbar: { copyArns: false },
+  },
+  {
+    type: "rds-subnet-group", service: "rds", slug: "subnet-groups", label: "Subnet groups", noun: "DB subnet group", prefix: "rds-sng",
+    arnType: "subgrp", createLabel: "Create DB subnet group", deleteLabel: "Delete",
+    intro: "A DB subnet group is the set of subnets RDS can place DB instances in. Cover at least two Availability Zones.",
+    fields: [
+      requiredName("Name", "Letters, numbers, spaces, hyphens, underscores and periods. Can't be changed later."),
+      { key: "description", label: "Description", kind: "text", required: true, default: "Created from the Rivan RDS console" },
+      vpcField(),
+      { ...subnetsField(), hint: "Choose subnets in at least two Availability Zones." },
+    ],
+    actions: [
+      { id: "edit", label: "Edit", kind: "form", fields: [
+        { key: "description", label: "Description", kind: "text", required: true },
+        { ...subnetsField(), hint: "Choose subnets in at least two Availability Zones." },
+      ] },
+      del({ deleteLabel: "Delete" }),
+    ],
+    toolbar: { copyArns: false, deleteButton: true },
+  },
+  {
+    type: "rds-param-group", service: "rds", slug: "parameter-groups", label: "Parameter groups", noun: "parameter group", prefix: "rds-pg",
+    arnType: "pg", createLabel: "Create parameter group", deleteLabel: "Delete",
+    intro: "Engine settings for DB instances. Changes apply after the instance reboots.",
+    fields: [
+      requiredName("Parameter group name", "Letters, numbers and hyphens, starting with a letter."),
+      { key: "description", label: "Description", kind: "text", required: true },
+      { key: "family", label: "Engine family", kind: "select", required: true, default: RDS_FAMILIES[0],
+        options: RDS_FAMILIES.map((f) => ({ value: f, label: f })) },
+      { key: "groupType", label: "Type", kind: "radio", default: "db", options: [{ value: "db", label: "DB Parameter Group" }] },
+    ],
+    actions: [
+      { id: "parameters", label: "Edit parameters", kind: "form",
+        description: "Instances using this group show Pending reboot until you reboot them.",
+        fields: [{ key: "parameters", label: "Parameters", kind: "textarea", hint: "One per line as name=value. Lines you remove go back to the default." }] },
+      del({ deleteLabel: "Delete" }),
+    ],
+    toolbar: { copyArns: false },
+  },
+  {
+    type: "rds-option-group", service: "rds", slug: "option-groups", label: "Option groups", noun: "option group", prefix: "rds-og",
+    arnType: "og", createLabel: "Create group", deleteLabel: "Delete option group",
+    intro: "Extra features for MySQL and MariaDB DB instances.",
+    fields: [
+      requiredName("Name", "Letters, numbers and hyphens, starting with a letter."),
+      { key: "description", label: "Description", kind: "text", required: true },
+      { key: "engine", label: "Engine", kind: "select", default: "mysql", options: [{ value: "mysql", label: "MySQL Community" }, { value: "mariadb", label: "MariaDB" }] },
+      { key: "major", label: "Major engine version", kind: "select", default: "8.4",
+        options: ["8.4", "8.0", "11.4", "10.11"].map((v) => ({ value: v, label: v })), hint: "8.4 and 8.0 are MySQL; 11.4 and 10.11 are MariaDB." },
+    ],
+    actions: [
+      { id: "add-option", label: "Add option", kind: "form", fields: [
+        { key: "option", label: "Option", kind: "select", required: true,
+          options: [{ value: "", label: "Choose an option" }, { value: "MARIADB_AUDIT_PLUGIN", label: "MARIADB_AUDIT_PLUGIN" }, { value: "MEMCACHED", label: "MEMCACHED" }] },
+      ] },
+      { id: "delete-option", label: "Delete option", kind: "form", when: (r) => ((r.data.options as unknown[]) ?? []).length > 0, fields: [
+        { key: "option", label: "Option", kind: "select", required: true,
+          options: [{ value: "", label: "Choose an option" }, { value: "MARIADB_AUDIT_PLUGIN", label: "MARIADB_AUDIT_PLUGIN" }, { value: "MEMCACHED", label: "MEMCACHED" }] },
+      ] },
+      del({ deleteLabel: "Delete option group" }, (r) => !r.data.default),
+    ],
+    toolbar: { copyArns: false },
+  },
+  {
+    type: "rds-proxy", service: "rds", slug: "proxies", label: "Proxies", noun: "proxy", prefix: "prx",
+    arnType: "db-proxy", createLabel: "Create proxy", deleteLabel: "Delete proxy",
+    intro: "A proxy pools and shares database connections, so apps that open many short connections don't overload the database.",
+    fields: [
+      requiredName("Proxy identifier", "Lowercase letters, numbers and hyphens, starting with a letter."),
+      { key: "engineFamily", label: "Engine family", kind: "radio", default: "MYSQL", options: [
+        { value: "MYSQL", label: "MariaDB and MySQL" }, { value: "POSTGRESQL", label: "PostgreSQL" },
+      ] },
+      { key: "targetInstanceId", label: "Database", kind: "select", source: "rdsInstances", required: true },
+      { key: "idleTimeout", label: "Idle client connection timeout (minutes)", kind: "number", default: 30, min: 1, max: 480, required: true },
+      { key: "requireTls", label: "Require Transport Layer Security", kind: "checkbox", default: true },
+      { key: "iamAuth", label: "Rivan IAM database authentication", kind: "checkbox", default: false },
+    ],
+    actions: [
+      { id: "modify", label: "Modify", kind: "form", fields: [
+        { key: "idleTimeout", label: "Idle client connection timeout (minutes)", kind: "number", min: 1, max: 480, required: true },
+        { key: "requireTls", label: "Require Transport Layer Security", kind: "checkbox" },
+      ] },
+      del({ deleteLabel: "Delete proxy" }),
+    ],
+    toolbar: { copyArns: false },
+  },
+  {
+    type: "rds-capacity", service: "rds", slug: "capacity-reservations", label: "Capacity reservations", noun: "capacity reservation",
+    prefix: "rds-cr", arnType: "capacity-reservation", createLabel: "Create capacity reservation", deleteLabel: "Cancel reservation",
+    deleteWord: "cancel",
+    description: "Reserved capacity holds DB instance capacity for a set time, for an engine and instance class you choose.",
+    fields: [
+      requiredName("Name", "A name to recognize the reservation by."),
+      { key: "engine", label: "Engine", kind: "select", default: "mysql", options: [
+        { value: "mysql", label: "MySQL Community" }, { value: "mariadb", label: "MariaDB" }, { value: "postgres", label: "PostgreSQL" },
+      ] },
+      { key: "instanceClass", label: "DB instance class", kind: "select", default: "db.t3.micro", options: RDS_CLASSES.map((c) => ({ value: c.id, label: c.id })) },
+      { key: "countPerAz", label: "Reserved capacity per AZ", kind: "number", default: 1, min: 1, max: 10, required: true },
+      { key: "durationDays", label: "Duration (days)", kind: "number", default: 30, min: 1, max: 1095, required: true },
+    ],
+    actions: [del({ deleteLabel: "Cancel reservation" }, (r) => r.state === "active")],
+    toolbar: { copyArns: false },
+  },
+  {
+    type: "rds-event-sub", service: "rds", slug: "event-subscriptions", label: "Event subscriptions", noun: "event subscription", prefix: "rds-es",
+    arnType: "es", createLabel: "Create event subscription", deleteLabel: "Delete",
+    intro: "Get an email when something happens to your databases, like a failure or a finished backup.",
+    fields: [
+      requiredName("Name", "Letters, numbers and hyphens."),
+      { key: "email", label: "Email address", kind: "text", required: true, validate: "email", placeholder: "ops@example.com",
+        hint: "In the lab, emails arrive in the Rivan Mail inbox." },
+      { key: "sourceType", label: "Source type", kind: "select", default: "all", options: [
+        { value: "all", label: "All sources" }, { value: "db-instance", label: "Instances" }, { value: "db-snapshot", label: "Snapshots" },
+      ] },
+      { key: "sourceIds", label: "Specific sources", kind: "text", hint: "Optional. DB instance identifiers, separated by commas. Empty means all." },
+      { key: "categories", label: "Event categories", kind: "multiselect", source: "rdsEventCategories", hint: "Leave all unchecked to get every category." },
+      { key: "enabled", label: "Enabled", kind: "checkbox", default: true },
+    ],
+    actions: [
+      { id: "modify", label: "Edit", kind: "form", fields: [
+        { key: "email", label: "Email address", kind: "text", required: true, validate: "email" },
+        { key: "categories", label: "Event categories", kind: "multiselect", source: "rdsEventCategories" },
+        { key: "enabled", label: "Enabled", kind: "checkbox" },
+      ] },
+      del({ deleteLabel: "Delete" }),
+    ],
+    toolbar: { copyArns: false },
   },
 ];
 

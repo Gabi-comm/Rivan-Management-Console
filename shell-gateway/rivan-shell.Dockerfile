@@ -5,6 +5,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       bash-completion ca-certificates curl wget dnsutils iproute2 iputils-ping \
       traceroute net-tools netcat-openbsd nano vim less htop jq git unzip \
+      mariadb-client postgresql-client \
     && rm -rf /var/lib/apt/lists/*
 
 RUN useradd --create-home --uid 1001 --shell /bin/bash rivan

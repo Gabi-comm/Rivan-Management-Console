@@ -43,6 +43,19 @@ export async function sendVerificationCode(to: string, accountName: string, code
   }
 }
 
+/** Plain-text notification, e.g. an RDS event subscription. */
+export async function sendNotificationEmail(to: string, subject: string, text: string) {
+  try {
+    await transport.sendMail({ from: process.env.MAIL_FROM || "Rivan Console <no-reply@rivan.local>", to, subject, text });
+  } catch (err) {
+    if (process.env.NODE_ENV !== "production") {
+      console.warn(`[rivan-mail] SMTP unavailable (${(err as Error).message}). Notification for ${to}: ${subject}`);
+      return;
+    }
+    throw err;
+  }
+}
+
 function escapeHtml(s: string) {
   return s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 }

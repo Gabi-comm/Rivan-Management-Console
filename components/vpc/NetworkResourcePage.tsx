@@ -1,6 +1,7 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { MANAGED_DOMAIN_LISTS, NETWORK_SPECS, managedListId, type DnsRule, type NetworkType, type Rule } from "@/lib/network-specs";
+import { RDS_FAMILIES, RDS_PARAMETERS, engineOfFamily } from "@/lib/rds-catalog";
 import { DnsFirewallLanding } from "./DnsFirewallLanding";
 import { StaticTable, type StaticRow } from "./StaticTable";
 import { requireAccount } from "@/lib/session";
@@ -406,6 +407,58 @@ const mirrorLines = (v: unknown) =>
   ((v as MirrorRule[]) ?? []).map((x) => `${x.rule} ${x.action} ${x.protocol} ${x.source} ${x.destination}${x.port && x.port !== "ANY" ? ` ${x.port}` : ""}`);
 const mirrorText = (v: unknown) => mirrorLines(v).join("\n") || "No rules";
 
+const bytes = (n: unknown) => {
+  const b = Number(n ?? 0);
+  if (!b) return dash;
+  return b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1)} KiB` : `${(b / 1048576).toFixed(1)} MiB`;
+};
+const local = (ms: number) => new Date(ms).toLocaleString("en-US", { dateStyle: "long", timeStyle: "short", timeZone: "UTC" }) + " (UTC)";
+
+const RDS_VIEWS: Record<string, View> = {
+  "rds-snapshot": {
+    columns: ["Snapshot name", "Engine version", "DB instance or cluster", "Snapshot creation time", "DB Instance created time", "Status", "Size"],
+    cells: (r) => [r.name, d(r, "engineVersion"), d(r, "instanceName"), local(r.createdAt), r.data.instanceCreatedAt ? local(Number(r.data.instanceCreatedAt)) : dash, status(r), r.data.simulated ? "Simulated" : bytes(r.data.sizeBytes)],
+    details: (r) => [
+      ["Engine", `${d(r, "engine")} ${d(r, "engineVersion")}`], ["Master username", d(r, "masterUsername")],
+      ["Allocated storage", `${d(r, "storageGb")} GiB`], ["Type", r.data.kind === "system" ? "System (automated)" : "Manual"],
+    ],
+  },
+  "rds-subnet-group": {
+    columns: ["Name", "Description", "Status", "VPC"],
+    cells: (r, c) => [r.name, d(r, "description"), status(r), vpcLink(r.vpcId, c)],
+    details: (r, c) => [
+      ["Subnets", ((r.data.subnetIds as string[]) ?? []).map((s) => { const sub = c.all("subnet").find((x) => x.id === s); return `${s} (${String(sub?.data.az ?? "?")}, ${String(sub?.data.cidr ?? "?")})`; }).join("\n") || dash],
+      ["Used by", c.all("rds-instance").filter((i) => i.data.subnetGroupId === r.id).map((i) => i.name).join(", ") || "No DB instances"],
+    ],
+  },
+  "rds-param-group": {
+    columns: ["Name", "Family", "Type", "Description", "Changed parameters", "Used by"],
+    cells: (r, c) => [
+      r.name, d(r, "family"), "DB Parameter Group", d(r, "description"), String(Object.keys((r.data.parameters as object) ?? {}).length),
+      count(c.all("rds-instance").filter((i) => i.data.paramGroupId === r.id).map((i) => i.id), "instance"),
+    ],
+    details: (r) => [["Parameters", Object.entries((r.data.parameters as Record<string, string>) ?? {}).map(([k, v]) => `${k} = ${v}`).join("\n") || "All defaults"]],
+  },
+  "rds-option-group": {
+    columns: ["Name", "Description", "Engine", "Engine version", "Options"],
+    cells: (r) => [r.name, d(r, "description"), r.data.engine === "mariadb" ? "MariaDB" : "MySQL Community", d(r, "major"), ((r.data.options as { name: string }[]) ?? []).map((o) => o.name).join(", ") || dash],
+  },
+  "rds-proxy": {
+    columns: ["Proxy identifier", "Status", "Engine family", "Target database", "Endpoint", "Idle timeout"],
+    cells: (r, c) => [r.name, status(r), r.data.engineFamily === "POSTGRESQL" ? "PostgreSQL" : "MariaDB and MySQL", c.names.get(String(r.data.targetInstanceId)) ?? d(r, "targetInstanceId"), d(r, "endpoint"), `${d(r, "idleTimeout")} minutes`],
+    details: (r) => [["TLS", r.data.requireTls ? "Required" : "Optional"], ["IAM authentication", r.data.iamAuth ? "On" : "Off"], ["Note", "Proxies are recorded in this lab; connect to the database endpoint directly."]],
+  },
+  "rds-capacity": {
+    columns: ["ID", "Name", "Status", "Engine", "DB instance class", "Reserved capacity per AZ", "Start date", "End date"],
+    cells: (r) => [r.id, r.name, status(r), d(r, "engine"), d(r, "instanceClass"), d(r, "countPerAz"), when(Number(r.data.startsAt)), when(Number(r.data.endsAt))],
+  },
+  "rds-event-sub": {
+    columns: ["Name", "Status", "Email", "Source type", "Categories"],
+    cells: (r) => [r.name, status(r), d(r, "email"), d(r, "sourceType"), ((r.data.categories as string[]) ?? []).join(", ") || "All"],
+    details: (r) => [["Specific sources", d(r, "sourceIds")]],
+  },
+};
+
 const kindsText = (r: VpcResource) =>
   [r.data.includeInstances && "EC2 instances", r.data.includeSubnets && "Subnets", r.data.includeEndpoints && "VPC endpoints"]
     .filter(Boolean)
@@ -427,7 +480,8 @@ export async function NetworkResourcePage({
   showList?: boolean;
 }) {
   const spec = NETWORK_SPECS[type];
-  const view = VIEWS[type] ?? MORE_VIEWS[type];
+  const view = VIEWS[type] ?? MORE_VIEWS[type] ?? RDS_VIEWS[type];
+  const rds = spec.service === "rds";
   const account = await requireAccount();
   const region = parentRegion(account.region);
   const cache = new Map<string, VpcResource[]>();
@@ -457,6 +511,7 @@ export async function NetworkResourcePage({
   }
 
   const rows: NetworkRow[] = all(type)
+    .filter((r) => type !== "rds-snapshot" || r.data.kind !== "system")
     .filter((r) => {
       if (!vpcFilter || !spec.vpcScoped) return true;
       return r.vpcId === vpcFilter || r.data.peerVpcId === vpcFilter;
@@ -466,6 +521,9 @@ export async function NetworkResourcePage({
       const data = { ...r.data };
       if (type === "nacl") data.subnetIds = subnetsUsing(r, ctx);
       if (type === "sg" && data.groupName === "default") data.default = true;
+      if (type === "rds-param-group") {
+        data.parameters = Object.entries((r.data.parameters as Record<string, string>) ?? {}).map(([k, v]) => `${k}=${v}`).join("\n");
+      }
       if (type === "tgw-route-table") {
         data.routes = ((r.data.routes as { destination: string; attachmentId: string | null; blackhole: boolean }[]) ?? [])
           .map((x) => `${x.destination} ${x.blackhole ? "blackhole" : x.attachmentId}`)
@@ -499,7 +557,7 @@ export async function NetworkResourcePage({
   const extra = extraTabs(type, region, ctx);
   return (
     <div>
-      <Breadcrumbs items={[{ label: "VPC", href: "/console/vpc" }, { label: BREADCRUMB[type] ?? spec.label }]} />
+      <Breadcrumbs items={[rds ? { label: "RDS", href: "/console/rds" } : { label: "VPC", href: "/console/vpc" }, { label: BREADCRUMB[type] ?? spec.label }]} />
       <div className="px-4 pb-10 pt-4 sm:px-6">
         <NetworkResourceList
           type={type}
@@ -527,8 +585,47 @@ const BREADCRUMB: Partial<Record<NetworkType, string>> = {
   "vpn-concentrator": "VPN Concentrators",
 };
 
-/** Read-only tabs next to the main list (Domain lists, Firewalls). */
+/** Read-only tabs next to the main list (Domain lists, Firewalls, Snapshots, Parameter groups). */
 function extraTabs(type: NetworkType, region: string, ctx: Ctx) {
+  if (type === "rds-snapshot") {
+    const system: StaticRow[] = ctx.all("rds-snapshot").filter((s) => s.data.kind === "system").map((s) => ({
+      id: s.id,
+      cells: [s.name, String(s.data.engineVersion), String(s.data.instanceName), local(s.createdAt), s.data.retained ? "Retained" : "Available", s.data.simulated ? "Simulated" : bytes(s.data.sizeBytes)],
+      details: [["Engine", `${String(s.data.engine)} ${String(s.data.engineVersion)}`], ["Restore it", "Use Automated backups → Restore to point in time."]],
+    }));
+    const empty = (id: string, label: string, title: string, text: string) => ({
+      id, label, content: <StaticTable title={title} columns={["Snapshot name", "Engine version", "DB instance or cluster", "Snapshot creation time", "Status"]} rows={[]} empty={text} />,
+    });
+    return {
+      title: "Manual snapshots",
+      mainTabLabel: "Manual",
+      tabs: [
+        {
+          id: "system", label: "System",
+          content: <StaticTable title="System snapshots" description="Automated daily backups, kept for each DB instance's backup retention period." columns={["Snapshot name", "Engine version", "DB instance or cluster", "Snapshot creation time", "Status", "Size"]} rows={system} empty="No system snapshots" emptyHint="They appear once a day for DB instances with automated backups turned on." refresh />,
+        },
+        empty("shared", "Shared with me", "Shared with me", "No snapshots have been shared with you"),
+        empty("public", "Public", "Public snapshots", "No public snapshots"),
+        empty("backup", "Backup service", "Backup service snapshots", "No snapshots from a backup service"),
+        {
+          id: "exports", label: "Exports in Amazon S3",
+          content: <StaticTable title="Exports in Amazon S3" columns={["Name", "Source type", "Status", "S3 bucket", "Source"]} rows={[]} empty="No exports created" emptyHint="Exports need Rivan S3, which isn't available yet." />,
+        },
+      ],
+    };
+  }
+  if (type === "rds-param-group") {
+    const defaults: StaticRow[] = RDS_FAMILIES.map((f) => ({
+      id: `default.${f}`,
+      cells: [`default.${f}`, f, "DB Parameter Group", `Default parameter group for ${f}`],
+      details: [["Parameters", RDS_PARAMETERS[engineOfFamily(f)].map((p) => `${p.name} = ${p.default}  (${p.description})`).join("\n")]],
+    }));
+    return {
+      title: "Custom parameter groups",
+      mainTabLabel: "Custom",
+      tabs: [{ id: "default", label: "Default", content: <StaticTable title="Default parameter groups" columns={["Name", "Family", "Type", "Description"]} rows={defaults} empty="No parameter groups" /> }],
+    };
+  }
   if (type === "dns-domain-list") {
     const managed: StaticRow[] = MANAGED_DOMAIN_LISTS.map((m) => ({
       id: managedListId(region, m.key),
