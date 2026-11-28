@@ -139,6 +139,13 @@ export function buildOptions(account: Account, region: string): Options {
       id: g.id, label: named(g, g.vpcId ? ` (attached to ${g.vpcId})` : " (detached)"), vpcId: g.vpcId,
     })),
     vpnConcentrators: list(region, account.id, "vpn-concentrator").map((c) => ({ id: c.id, label: named(c) })),
+    nfwStatelessGroups: list(region, account.id, "nfw-rule-group")
+      .filter((g) => g.data.ruleGroupType === "STATELESS")
+      .map((g) => ({ id: g.id, label: named(g) })),
+    nfwStatefulGroups: list(region, account.id, "nfw-rule-group")
+      .filter((g) => g.data.ruleGroupType === "STATEFUL")
+      .map((g) => ({ id: g.id, label: named(g, ` (${String(g.data.format)})`) })),
+    tlsConfigs: list(region, account.id, "tls-inspection").map((t) => ({ id: t.id, label: named(t) })),
   };
 }
 
@@ -648,6 +655,194 @@ function parseDomains(text: string): string[] {
   return lines;
 }
 
+// ---------------- Network Firewall rules ----------------
+
+type NfwStateless = { priority: number; action: string; protocol: string; source: string; sourcePort: string; destination: string; destinationPort: string };
+type NfwStandard = { action: string; protocol: string; source: string; sourcePort: string; direction: string; destination: string; destinationPort: string };
+
+const HOME_NET = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"];
+const NFW_PORT = /^(ANY|\d{1,5}(:\d{1,5})?)$/i;
+const isAddr = (s: string, vars = false) =>
+  /^any$/i.test(s) || (vars && /^!?\$(HOME_NET|EXTERNAL_NET)$/.test(s)) || (!cidrError(s, "IPv4") && s.includes("/"));
+
+function checkPort(p: string, where: string, key: string) {
+  if (!NFW_PORT.test(p)) throw new VpcInputError({ [key]: `${where}: use a port like 443, a range like 1024:65535, or ANY.` });
+  const [a, b = a] = p.split(":").map(Number);
+  if (!/^any$/i.test(p) && (a > 65535 || b > 65535 || a > b)) throw new VpcInputError({ [key]: `${where}: ports go from 0 to 65535, low to high.` });
+}
+
+function ruleLines(text: string) {
+  return text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+}
+
+function parseStateless(text: string, capacity: number): NfwStateless[] {
+  const lines = ruleLines(text);
+  if (lines.length > capacity) throw new VpcInputError({ statelessRules: `This group's capacity is ${capacity} rules.` });
+  const seen = new Set<number>();
+  return lines
+    .map((line, i) => {
+      const at = `Line ${i + 1}`;
+      const p = line.split(/\s+/);
+      if (p.length !== 7) throw new VpcInputError({ statelessRules: `${at}: expected 7 parts: priority action protocol source source-port destination destination-port.` });
+      const [prio, action, protocol, source, sourcePort, destination, destinationPort] = p;
+      const priority = Number(prio);
+      if (!Number.isInteger(priority) || priority < 1 || priority > 65535) throw new VpcInputError({ statelessRules: `${at}: priority goes from 1 to 65535.` });
+      if (seen.has(priority)) throw new VpcInputError({ statelessRules: `${at}: priority ${priority} is used twice.` });
+      seen.add(priority);
+      if (!/^(pass|drop|forward)$/i.test(action)) throw new VpcInputError({ statelessRules: `${at}: action must be pass, drop or forward.` });
+      if (!/^(TCP|UDP|ICMP|ALL)$/i.test(protocol)) throw new VpcInputError({ statelessRules: `${at}: protocol must be TCP, UDP, ICMP or ALL.` });
+      if (!isAddr(source) || !isAddr(destination)) throw new VpcInputError({ statelessRules: `${at}: addresses must be CIDR blocks like 10.0.0.0/16, or ANY.` });
+      checkPort(sourcePort, at, "statelessRules");
+      checkPort(destinationPort, at, "statelessRules");
+      return { priority, action: action.toLowerCase(), protocol: protocol.toUpperCase(), source, sourcePort, destination, destinationPort };
+    })
+    .sort((a, b) => a.priority - b.priority);
+}
+
+const STATEFUL_PROTOCOLS = ["IP", "TCP", "UDP", "ICMP", "HTTP", "TLS", "DNS", "SSH", "FTP", "SMTP"];
+function parseStandard(text: string, capacity: number): NfwStandard[] {
+  const lines = ruleLines(text);
+  if (lines.length > capacity) throw new VpcInputError({ standardRules: `This group's capacity is ${capacity} rules.` });
+  return lines.map((line, i) => {
+    const at = `Line ${i + 1}`;
+    const p = line.split(/\s+/);
+    if (p.length !== 7) throw new VpcInputError({ standardRules: `${at}: expected 7 parts: action protocol source port direction destination port.` });
+    const [action, protocol, source, sourcePort, direction, destination, destinationPort] = p;
+    if (!/^(pass|drop|alert|reject)$/i.test(action)) throw new VpcInputError({ standardRules: `${at}: action must be pass, drop, alert or reject.` });
+    if (!STATEFUL_PROTOCOLS.includes(protocol.toUpperCase())) throw new VpcInputError({ standardRules: `${at}: protocol must be one of ${STATEFUL_PROTOCOLS.join(", ")}.` });
+    if (!isAddr(source, true) || !isAddr(destination, true)) throw new VpcInputError({ standardRules: `${at}: addresses must be CIDR blocks, ANY, $HOME_NET or $EXTERNAL_NET.` });
+    if (direction !== "->" && direction !== "<>") throw new VpcInputError({ standardRules: `${at}: direction must be -> or <>.` });
+    checkPort(sourcePort, at, "standardRules");
+    checkPort(destinationPort, at, "standardRules");
+    return { action: action.toLowerCase(), protocol: protocol.toUpperCase(), source, sourcePort, direction, destination, destinationPort };
+  });
+}
+
+const SURICATA = /^(pass|drop|reject|alert)\s+\S+\s+\S+\s+\S+\s+(->|<>)\s+\S+\s+\S+\s+\((.*)\)\s*$/i;
+function parseSuricata(text: string, capacity: number) {
+  const lines = ruleLines(text);
+  if (lines.length > capacity) throw new VpcInputError({ suricataRules: `This group's capacity is ${capacity} rules.` });
+  const sids = new Set<string>();
+  lines.forEach((line, i) => {
+    const m = line.match(SURICATA);
+    if (!m) throw new VpcInputError({ suricataRules: `Line ${i + 1}: expected "action proto src port -> dst port (options;)".` });
+    const sid = m[3].match(/(?:^|;)\s*sid\s*:\s*(\d+)\s*;/)?.[1];
+    if (!sid) throw new VpcInputError({ suricataRules: `Line ${i + 1}: add a sid, like sid:1000001;` });
+    if (sids.has(sid)) throw new VpcInputError({ suricataRules: `Line ${i + 1}: sid ${sid} is used twice.` });
+    sids.add(sid);
+  });
+  return lines.length;
+}
+
+function parseNfwDomains(text: string, capacity: number) {
+  const lines = [...new Set(ruleLines(text).map((l) => l.toLowerCase()))];
+  if (lines.length > capacity) throw new VpcInputError({ domains: `This group's capacity is ${capacity} domains.` });
+  lines.forEach((l, i) => {
+    if (!DOMAIN.test(l.replace(/^\./, ""))) throw new VpcInputError({ domains: `Line ${i + 1}: "${l}" isn't a domain name.` });
+  });
+  return lines;
+}
+
+/** Parse the rule text for a rule group's format, checking it fits the capacity. */
+function nfwRules(d: Values, v: Values): Values {
+  const cap = Number(d.capacity);
+  if (d.ruleGroupType === "STATELESS") return { statelessRules: String(v.statelessRules ?? ""), parsed: parseStateless(String(v.statelessRules ?? ""), cap) };
+  if (d.format === "standard") return { standardRules: String(v.standardRules ?? ""), parsed: parseStandard(String(v.standardRules ?? ""), cap) };
+  if (d.format === "suricata") return { suricataRules: String(v.suricataRules ?? ""), ruleCount: parseSuricata(String(v.suricataRules ?? ""), cap) };
+  return {
+    domains: parseNfwDomains(String(v.domains ?? ""), cap),
+    domainAction: v.domainAction === "ALLOWLIST" ? "ALLOWLIST" : "DENYLIST",
+    inspectHttp: !!v.inspectHttp,
+    inspectTls: !!v.inspectTls,
+  };
+}
+
+function inCidr(ip: string, block: string) {
+  if (/^any$/i.test(block)) return true;
+  const neg = block.startsWith("!");
+  const b = block.replace(/^!/, "");
+  const blocks = b === "$HOME_NET" ? HOME_NET : b === "$EXTERNAL_NET" ? null : [b];
+  const n = ipToNumber(ip)!;
+  const inside = blocks
+    ? blocks.some((x) => {
+        const c = parseCidr(x)!;
+        return n >= c.base && n < c.base + 2 ** (32 - c.prefix);
+      })
+    : !HOME_NET.some((x) => inCidr(ip, x));
+  return neg ? !inside : inside;
+}
+const portIn = (port: number, spec: string) => {
+  if (/^any$/i.test(spec)) return true;
+  const [a, b = a] = spec.split(":").map(Number);
+  return port >= a && port <= b;
+};
+
+function testTraffic(r: VpcResource, v: Values): string {
+  const proto = String(v.protocol ?? "TCP");
+  const src = String(v.source);
+  const dst = String(v.destination);
+  const port = Number(v.port);
+  const host = String(v.host ?? "").toLowerCase();
+  const d = r.data;
+  if (d.ruleGroupType === "STATELESS") {
+    for (const rule of (d.parsed as NfwStateless[]) ?? []) {
+      if (rule.protocol !== "ALL" && rule.protocol !== proto) continue;
+      if (!inCidr(src, rule.source) || !inCidr(dst, rule.destination) || !portIn(port, rule.destinationPort)) continue;
+      const what = rule.action === "forward" ? "forwarded to the stateful rule groups" : rule.action === "pass" ? "passed" : "dropped";
+      return `Rule with priority ${rule.priority} matched. The packet is ${what}.`;
+    }
+    return "No rule matched. The policy's stateless default action applies.";
+  }
+  if (d.format === "standard") {
+    const rules = (d.parsed as NfwStandard[]) ?? [];
+    for (const [i, rule] of rules.entries()) {
+      const appProto = ["HTTP", "TLS", "SSH", "FTP", "SMTP"].includes(rule.protocol) ? "TCP" : rule.protocol === "DNS" ? proto : rule.protocol;
+      if (rule.protocol !== "IP" && appProto !== proto) continue;
+      const forward = inCidr(src, rule.source) && inCidr(dst, rule.destination) && portIn(port, rule.destinationPort);
+      const backward = rule.direction === "<>" && inCidr(dst, rule.source) && inCidr(src, rule.destination);
+      if (!forward && !backward) continue;
+      const what = { pass: "allowed", drop: "dropped", alert: "allowed and logged as an alert", reject: "rejected (the client gets a reset)" }[rule.action];
+      return `Rule ${i + 1} (${rule.action} ${rule.protocol} ${rule.source} ${rule.sourcePort} ${rule.direction} ${rule.destination} ${rule.destinationPort}) matched. The connection is ${what}.`;
+    }
+    return "No rule matched. The policy's stateful default action applies.";
+  }
+  if (d.format === "domain-list") {
+    if (!host) return "Enter a domain. Domain list rules match the HTTP host header or the TLS SNI.";
+    if (proto !== "TCP") return "Domain list rules only look at TCP traffic (HTTP and TLS).";
+    const hit = ((d.domains as string[]) ?? []).find((e) => (e.startsWith(".") ? host === e.slice(1) || host.endsWith(e) : host === e));
+    if (d.domainAction === "ALLOWLIST") {
+      return hit ? `${host} matches ${hit} on the allow list. The connection is allowed.` : `${host} isn't on the allow list. The connection is dropped.`;
+    }
+    return hit ? `${host} matches ${hit} on the deny list. The connection is dropped.` : `${host} isn't on the deny list. Other rules decide.`;
+  }
+  return "Suricata rules can't be tested here.";
+}
+
+function parseTlsScope(v: Values) {
+  const cidrs = (key: string) => {
+    const list = String(v[key] ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+    const bad = list.find((c) => cidrError(c, "IPv4"));
+    if (!list.length || bad) throw new VpcInputError({ [key]: bad ? `${bad}: ${cidrError(bad, "IPv4")}` : "Enter at least one CIDR block." });
+    return list;
+  };
+  const ports = String(v.destinationPorts ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (!ports.length) throw new VpcInputError({ destinationPorts: "Enter at least one port." });
+  ports.forEach((p) => {
+    if (/^any$/i.test(p)) throw new VpcInputError({ destinationPorts: "Use specific ports, like 443." });
+    checkPort(p, p, "destinationPorts");
+  });
+  return { sourceCidrs: cidrs("sourceCidrs"), destinationCidrs: cidrs("destinationCidrs"), destinationPorts: ports };
+}
+
+function parseTlsCerts(v: Values) {
+  const certs = ruleLines(String(v.certificateArns ?? ""));
+  const ca = String(v.caCertificateArn ?? "").trim();
+  if (certs.some((c) => !c.startsWith("arn:"))) throw new VpcInputError({ certificateArns: "Each line should be a certificate ARN starting with arn:." });
+  if (ca && !ca.startsWith("arn:")) throw new VpcInputError({ caCertificateArn: "Enter a certificate ARN starting with arn:." });
+  if (!certs.length && !ca) throw new VpcInputError({ certificateArns: "Add at least one server certificate or a CA certificate." });
+  return { certificateArns: certs, caCertificateArn: ca || null };
+}
+
 function createVpn(account: Account, region: string, id: string, name: string, v: Values, base: object) {
   const cgw = getResource(account.id, String(v.cgwId))!;
   const target = v.targetType === "concentrator" ? getResource(account.id, String(v.concentratorId))! : getResource(account.id, String(v.vgwId))!;
@@ -762,7 +957,7 @@ export async function runNetworkAction(account: Account, id: string, actionId: s
   if (action.when && !action.when(r)) throw new VpcInputError({ op: "That action isn't available right now. Refresh and try again." });
   const options = buildOptions(account, r.region);
   const v = action.fields
-    ? validateFields(action.fields, input ?? {}, { account, region: r.region, options, selfId: r.id }, { vpcId: r.vpcId })
+    ? validateFields(action.fields, input ?? {}, { account, region: r.region, options, selfId: r.id }, { ...r.data, vpcId: r.vpcId })
     : {};
   const d = r.data;
   const update = (patch: Partial<VpcResource>) => save(account.id, { ...r, ...patch, data: { ...d, ...(patch.data ?? {}) } });
