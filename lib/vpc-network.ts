@@ -4,6 +4,7 @@ import { promises as dnsPromises } from "node:dns";
 import { addNotification } from "./console-data";
 import { formatCidr, ipToNumber, isNetworkAddress, overlaps, parseCidr } from "./cidr";
 import { db } from "./db";
+import { settle } from "./ec2-settle";
 import {
   MANAGED_DOMAIN_LISTS, NETWORK_SPECS, NETWORK_TYPES, RIVAN_SERVICES, RULE_PROTOCOLS, domainMatches, isGatewayEndpoint, managedListId,
   type DnsRule, type FieldDef, type NetworkType, type Option, type Options, type Rule, type TypeSpec, type Values,
@@ -85,6 +86,13 @@ function referencedBy(accountUuid: string, id: string, ignoreTypes: string[] = [
 }
 
 function assertUnused(accountUuid: string, r: VpcResource, ignoreTypes: string[] = []) {
+  settle(accountUuid);
+  const instance = db.prepare(`SELECT id FROM ec2_resources
+    WHERE account_id = ? AND type = 'instance' AND state != 'terminated'
+    AND (vpc_id = ? OR json_extract(data, '$.subnetId') = ?
+      OR EXISTS (SELECT 1 FROM json_each(ec2_resources.data, '$.securityGroupIds') WHERE value = ?)) LIMIT 1`)
+    .get(accountUuid, r.id, r.id, r.id) as { id: string } | undefined;
+  if (instance) throw new VpcInputError({ op: `Instance ${instance.id} still uses this ${TYPE_LABEL[r.type]?.toLowerCase() ?? "resource"}. Remove the dependency first.` });
   const users = referencedBy(accountUuid, r.id, ignoreTypes);
   if (users.length) {
     const u = users[0];

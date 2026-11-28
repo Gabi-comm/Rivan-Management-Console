@@ -3,7 +3,7 @@
 Requirements for **Rivan Management Console** (Rivan Console), a self-hosted cloud platform for lab
 networks where users manage VPC, EC2, RDS and S3 resources from a browser.
 
-Status legend: ✅ done (Phase 1) · 🔜 planned (later phase)
+Status legend: ✅ done (Phases 1–3) · 🔜 planned (later phase)
 
 ---
 
@@ -14,8 +14,9 @@ Status legend: ✅ done (Phase 1) · 🔜 planned (later phase)
 | Goal | Give students and lab users an AWS-style console to practise cloud networking and services on their own infrastructure |
 | Users | Lab students, instructors, network/cloud engineers |
 | Deployment | One Ubuntu Server VM on VMware with its own static IP, reachable from any browser on the LAN |
-| In scope (Phase 1) | Landing page, account creation with email verification, sign-in, Console Home, header tools, RivanShell, cost and usage |
-| Out of scope (Phase 1) | Creating VPC/EC2/RDS/S3 resources (Phases 2–5), billing payments, multi-user IAM |
+| In scope (Phases 1–3) | Landing page, account creation with email verification, sign-in, Console Home, header tools, RivanShell, cost and usage, VPC networking and simulated EC2 resources |
+| Planned (Phases 4–5) | RDS instances and S3 buckets/objects |
+| Out of scope | Real EC2 virtual machines, billing payments, multi-user IAM |
 
 ---
 
@@ -169,15 +170,26 @@ Status legend: ✅ done (Phase 1) · 🔜 planned (later phase)
 | FR-R4 | Up to 3 shell tabs per account; idle containers stop after 15 minutes | ✅ |
 | FR-R5 | Clear error message when the gateway is unreachable | ✅ |
 
-### 3.8 Services (later phases)
+### 3.8 Services
 
 | ID | Requirement | Status |
 |----|-------------|--------|
-| FR-V1 | **VPC**: create VPCs (CIDR), subnets, route tables, Internet Gateway, NAT Gateway, security groups | 🔜 Phase 2 |
-| FR-E1 | **EC2**: launch wizard (AMI, instance type, key pair, subnet, security group); start, stop, terminate | 🔜 Phase 3 |
+| FR-V1 | **VPC**: create VPCs (CIDR), subnets, route tables, Internet Gateway, NAT Gateway, security groups | ✅ Phase 2 |
+| FR-E1 | **EC2**: dashboard, instances with state actions/Connect/Actions, launch wizard (AMI, instance type, key pair, subnet, security group, root volume), key pairs, volumes, instance types and AMI catalog | ✅ Phase 3 |
 | FR-D1 | **RDS**: create MySQL/PostgreSQL instances in private subnets; endpoint and port | 🔜 Phase 4 |
 | FR-B1 | **S3**: buckets, upload/download/delete objects with real storage | 🔜 Phase 5 |
-| FR-X1 | Every created resource is metered (cost), listed under running services, and scoped to the selected region | 🔜 Phases 2–5 |
+| FR-X1 | Resources are scoped to the selected region; billable resources have meters for cost and running services | ✅ VPC + EC2 · 🔜 RDS + S3 |
+
+EC2 instances are **simulated lab resources**. No real VM is started, so SSH/RDP to an instance
+will not connect. The **Connect** dialog shows the real-world workflow for connection practice.
+
+EC2 compute is billed per instance-hour while **pending** or **running**; Windows adds a per-vCPU
+license fee. EBS is billed per GiB-month (converted to an hourly rate using 730 hours/month) for
+every volume until deleted, including volumes on stopped instances and retained root volumes.
+Public IPv4 is billed hourly while assigned and is released on stop or termination.
+
+Key pair private keys are generated server-side, returned once with **Cache-Control: no-store**,
+and never stored. Only public keys, fingerprints and metadata are persisted.
 
 ---
 
@@ -194,7 +206,7 @@ Status legend: ✅ done (Phase 1) · 🔜 planned (later phase)
 | NFR-7 | Performance | Pages load in under 2 s on the LAN; the console supports at least 20 concurrent users on the minimum VM |
 | NFR-8 | Usability | Responsive from 360 px wide; no horizontal scrolling; keyboard access for menus and search |
 | NFR-9 | Accessibility | Labels on all inputs and icon buttons; audio alternative for the CAPTCHA; reduced-motion respected |
-| NFR-10 | Maintainability | TypeScript strict mode; ESLint clean; unit tests for the cost engine |
+| NFR-10 | Maintainability | TypeScript strict mode; ESLint clean; unit tests for the cost engine, VPC planning and EC2 |
 | NFR-11 | Portability | Whole stack starts with one command: `docker compose up -d --build` |
 
 ---
@@ -209,3 +221,20 @@ Status legend: ✅ done (Phase 1) · 🔜 planned (later phase)
 - [ ] **Cost and usage** shows $0.00 for a new account
 - [ ] **RivanShell** opens a bash prompt; `whoami` prints `rivan`, `ping -c1 8.8.8.8` works
 - [ ] `npm test`, `npm run lint` and `npm run build` pass
+
+---
+
+## 6. Acceptance checklist (Phase 3: EC2)
+
+- [ ] **EC2 dashboard** shows regional counts and links to instances, key pairs, volumes and VPC networking
+- [ ] Launch Linux and Windows instances with an AMI, instance type, key pair, VPC/subnet, security group and root volume; Windows requires at least 30 GiB
+- [ ] Launch multiple instances with distinct usable private/public IPs, and reject invalid networking or exhausted subnets
+- [ ] **Instances** supports filtering, details, tags, start/stop/reboot/terminate, instance type changes while stopped, security group changes and termination protection
+- [ ] **Connect** presents the SSH/RDP workflow and clearly identifies the simulated lab limitation; no real VM or connection is expected
+- [ ] Create RSA and ED25519 key pairs with a one-time private key download; import public keys, inspect fingerprints and delete key metadata
+- [ ] **Volumes** shows root volume attachments; stopping preserves EBS billing, termination deletes or retains the volume as selected, and deleting an available volume stops its meter
+- [ ] **Instance types** and **AMI catalog** show specifications, prices and image requirements for the launch choices
+- [ ] Cost and running services reflect compute while pending/running, the Windows per-vCPU fee, EBS until deletion and public IPv4 while assigned
+- [ ] VPC/security group deletion rejects active instance dependencies and succeeds after termination completes, even without opening an EC2 page; the VPC dashboard also settles due transitions
+- [ ] Resources and key pairs stay scoped to their account and region, and private key material never appears in stored records
+- [ ] `npx next typegen`, `npx tsc --noEmit`, `npx eslint`, `npx vitest run` and `git diff --check` pass; tests run once per source file

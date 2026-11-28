@@ -24,15 +24,22 @@ export const COST_SERVICES: { name: CostService; color: string }[] = [
 ];
 
 export const HOURLY_PRICES: Record<string, { service: CostService; rate: number }> = {
-  // EC2 instances
+  // EC2 instances (Linux on-demand; Windows adds "ec2:windows-vcpu" per vCPU)
+  "ec2:t2.micro": { service: "EC2 - Compute", rate: 0.0146 },
   "ec2:t3.nano": { service: "EC2 - Compute", rate: 0.0066 },
   "ec2:t3.micro": { service: "EC2 - Compute", rate: 0.0132 },
   "ec2:t3.small": { service: "EC2 - Compute", rate: 0.0264 },
   "ec2:t3.medium": { service: "EC2 - Compute", rate: 0.0528 },
   "ec2:t3.large": { service: "EC2 - Compute", rate: 0.1056 },
+  "ec2:t3.xlarge": { service: "EC2 - Compute", rate: 0.2112 },
   "ec2:m5.large": { service: "EC2 - Compute", rate: 0.12 },
-  // EC2 - Other (EBS is charged per GB-month → hourly = GB * 0.12 / 730)
+  "ec2:m5.xlarge": { service: "EC2 - Compute", rate: 0.24 },
+  "ec2:c5.large": { service: "EC2 - Compute", rate: 0.098 },
+  "ec2:r5.large": { service: "EC2 - Compute", rate: 0.152 },
+  "ec2:windows-vcpu": { service: "EC2 - Compute", rate: 0.0092 },
+  // EC2 - Other (EBS is charged per GB-month → hourly = GB-month price / 730)
   "ebs:gp3-gb": { service: "EC2 - Other", rate: 0.096 / 730 },
+  "ebs:gp2-gb": { service: "EC2 - Other", rate: 0.12 / 730 },
   "ec2:elastic-ip": { service: "EC2 - Other", rate: 0.005 },
   // VPC
   "vpc:nat-gateway": { service: "Virtual Private Cloud", rate: 0.059 },

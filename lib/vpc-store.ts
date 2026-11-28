@@ -1,6 +1,7 @@
 import "server-only";
 import { randomBytes } from "node:crypto";
 import { db } from "./db";
+import { settle } from "./ec2-settle";
 import { addNotification } from "./console-data";
 import { cidrSize, contains, overlaps, parseCidr, validateBlock } from "./cidr";
 import { hourlyRate } from "./pricing";
@@ -324,9 +325,13 @@ export function createVpc(account: { id: string; accountId: string }, region: st
 }
 
 export function deleteVpc(accountUuid: string, vpcId: string) {
+  settle(accountUuid);
   const vpc = getResource(accountUuid, vpcId);
   if (!vpc || vpc.type !== "vpc") return false;
   transaction(() => {
+    const instance = db.prepare("SELECT id FROM ec2_resources WHERE account_id = ? AND vpc_id = ? AND type = 'instance' AND state != 'terminated' LIMIT 1")
+      .get(accountUuid, vpcId) as { id: string } | undefined;
+    if (instance) throw new VpcInputError({ op: `Instance ${instance.id} still uses this VPC. Terminate its instances before deleting the VPC.` });
     const ids = (
       db.prepare("SELECT id FROM vpc_resources WHERE account_id = ? AND vpc_id = ?").all(accountUuid, vpcId) as { id: string }[]
     ).map((r) => r.id);
@@ -495,9 +500,10 @@ export function updateVpc(accountUuid: string, vpcId: string, change: VpcOp) {
 
 /** Running EC2 instances per region (for the dashboard "Running Instances" card). */
 export function runningInstancesByRegion(accountUuid: string): Record<string, number> {
+  settle(accountUuid);
   const rows = db
     .prepare(
-      "SELECT region, COUNT(*) AS n FROM resources WHERE account_id = ? AND service LIKE 'EC2%' AND type LIKE '%instance%' AND stopped_at IS NULL GROUP BY region",
+      "SELECT region, COUNT(*) AS n FROM ec2_resources WHERE account_id = ? AND type = 'instance' AND state IN ('pending', 'running') GROUP BY region",
     )
     .all(accountUuid) as { region: string; n: number }[];
   return Object.fromEntries(rows.map((r) => [r.region, r.n]));
