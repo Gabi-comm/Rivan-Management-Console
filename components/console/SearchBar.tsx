@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Search, Sparkles } from "lucide-react";
+import { Search } from "lucide-react";
 import { searchServices } from "@/lib/services";
 import { ServiceIcon } from "./ServiceIcon";
 import { useDismiss } from "./useDismiss";
@@ -66,7 +66,6 @@ export function SearchBar() {
           className="min-w-0 flex-1 bg-transparent text-sm italic outline-none placeholder:text-black/55"
         />
         <span className="hidden text-xs text-black/55 sm:inline">[Alt+S]</span>
-        <Sparkles size={16} className="hidden text-black/60 sm:block" />
       </div>
 
       {open && (

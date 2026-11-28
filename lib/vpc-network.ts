@@ -1,0 +1,766 @@
+import "server-only";
+import { randomBytes } from "node:crypto";
+import { promises as dnsPromises } from "node:dns";
+import { addNotification } from "./console-data";
+import { formatCidr, ipToNumber, isNetworkAddress, overlaps, parseCidr } from "./cidr";
+import { db } from "./db";
+import {
+  NETWORK_SPECS, NETWORK_TYPES, RIVAN_SERVICES, RULE_PROTOCOLS, isGatewayEndpoint,
+  type FieldDef, type NetworkType, type Option, type Options, type Rule, type TypeSpec, type Values,
+} from "./network-specs";
+import { hourlyRate } from "./pricing";
+import type { VpcType } from "./vpc-catalog";
+import { VpcInputError, getResource, listResources, type VpcResource } from "./vpc-store";
+
+/**
+ * Create, edit and delete for every resource on the VPC networking list pages
+ * (see lib/network-specs.ts for the fields and actions of each type).
+ */
+
+type Account = { id: string; accountId: string };
+type Errors = Record<string, string>;
+
+// ---------------- Low-level helpers ----------------
+
+const hex = (n: number) => randomBytes(Math.ceil(n / 2)).toString("hex").slice(0, n);
+const newId = (spec: TypeSpec) => `${spec.prefix}-${hex(17)}`;
+const randomPublicIp = () =>
+  `13.${200 + Math.floor(Math.random() * 50)}.${Math.floor(Math.random() * 255)}.${1 + Math.floor(Math.random() * 254)}`;
+const list = (region: string, accountUuid: string, type: string) => listResources(accountUuid, region, type as VpcType);
+
+type Insert = { id: string; type: string; name: string; vpcId: string | null; state: string; data: object };
+
+function insert(accountUuid: string, region: string, r: Insert) {
+  db.prepare(
+    "INSERT INTO vpc_resources (id, account_id, region, type, name, vpc_id, state, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  ).run(r.id, accountUuid, region, r.type, r.name, r.vpcId, r.state, JSON.stringify(r.data), Date.now());
+}
+
+function save(accountUuid: string, r: VpcResource) {
+  db.prepare("UPDATE vpc_resources SET name = ?, vpc_id = ?, state = ?, data = ? WHERE id = ? AND account_id = ?").run(
+    r.name, r.vpcId, r.state, JSON.stringify(r.data), r.id, accountUuid,
+  );
+}
+
+function meter(accountUuid: string, id: string, type: string, name: string, region: string, rate: number) {
+  db.prepare(
+    `INSERT INTO resources (id, account_id, service, type, name, region, status, hourly_rate, started_at)
+     VALUES (?, ?, 'Virtual Private Cloud', ?, ?, ?, 'running', ?, ?)`,
+  ).run(id, accountUuid, type, name || id, region, rate, Date.now());
+}
+
+function stopMeter(accountUuid: string, id: string) {
+  db.prepare("UPDATE resources SET stopped_at = ?, status = 'deleted' WHERE account_id = ? AND id = ? AND stopped_at IS NULL").run(
+    Date.now(), accountUuid, id,
+  );
+}
+
+function transaction<T>(fn: () => T): T {
+  db.exec("BEGIN");
+  try {
+    const out = fn();
+    db.exec("COMMIT");
+    return out;
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}
+
+const TYPE_LABEL: Record<string, string> = {
+  vpc: "VPC", subnet: "Subnet", "route-table": "Route table",
+  ...Object.fromEntries(NETWORK_TYPES.map((t) => [t, NETWORK_SPECS[t].noun.replace(/^./, (c) => c.toUpperCase())])),
+};
+const label = (r: VpcResource) => r.name || r.id;
+
+/** Other resources whose settings mention `id` (routes, rules, associations…). */
+function referencedBy(accountUuid: string, id: string, ignoreTypes: string[] = []): VpcResource[] {
+  return (
+    db.prepare("SELECT id FROM vpc_resources WHERE account_id = ? AND id != ? AND data LIKE ?").all(accountUuid, id, `%"${id}"%`) as {
+      id: string;
+    }[]
+  )
+    .map((r) => getResource(accountUuid, r.id)!)
+    .filter((r) => r && !ignoreTypes.includes(r.type));
+}
+
+function assertUnused(accountUuid: string, r: VpcResource, ignoreTypes: string[] = []) {
+  const users = referencedBy(accountUuid, r.id, ignoreTypes);
+  if (users.length) {
+    const u = users[0];
+    throw new VpcInputError({
+      op: `${TYPE_LABEL[u.type] ?? u.type} ${label(u)} still uses this ${TYPE_LABEL[r.type]?.toLowerCase() ?? "resource"}. Remove it there first.`,
+    });
+  }
+}
+
+// ---------------- Picker options (shared by pages and validation) ----------------
+
+export function buildOptions(account: Account, region: string): Options {
+  const named = (r: VpcResource, extra = "") => `${r.id}${r.name ? ` | ${r.name}` : ""}${extra}`;
+  const vpcs = list(region, account.id, "vpc");
+  return {
+    region,
+    accountId: account.accountId,
+    vpcs: vpcs.map((v) => ({ id: v.id, label: named(v, ` (${String(v.data.cidr)})`), vpcId: v.id })),
+    subnets: list(region, account.id, "subnet").map((s) => ({
+      id: s.id, label: named(s, ` (${String(s.data.az)}, ${String(s.data.cidr)})`), vpcId: s.vpcId,
+    })),
+    securityGroups: list(region, account.id, "sg").map((g) => ({
+      id: g.id, label: `${g.id} | ${String(g.data.groupName ?? g.name)}`, vpcId: g.vpcId,
+    })),
+    routeTables: list(region, account.id, "route-table").map((t) => ({
+      id: t.id, label: named(t, t.data.main ? " (main)" : ""), vpcId: t.vpcId,
+    })),
+    prefixLists: list(region, account.id, "prefix-list").map((p) => ({ id: p.id, label: named(p) })),
+    freeEips: list(region, account.id, "eip")
+      .filter((e) => !e.data.associatedWith)
+      .map((e) => ({ id: e.id, label: `${e.id} (${String(e.data.publicIp)})${e.name ? ` | ${e.name}` : ""}` })),
+    rivanServices: RIVAN_SERVICES.map((s) => ({
+      id: `com.rivan.${region}.${s}`,
+      label: `com.rivan.${region}.${s}`,
+      hint: s === "s3" || s === "dynamodb" ? "Gateway or Interface" : "Interface",
+    })),
+    endpointServices: list(region, account.id, "endpoint-service").map((s) => ({
+      id: s.id, label: `${String(s.data.serviceName)}${s.name ? ` | ${s.name}` : ""}`,
+    })),
+    serviceNetworks: list(region, account.id, "service-network").map((n) => ({ id: n.id, label: named(n) })),
+    targetGroups: list(region, account.id, "target-group").map((t) => ({ id: t.id, label: named(t), vpcId: t.vpcId })),
+    resourceGateways: list(region, account.id, "resource-gateway").map((g) => ({ id: g.id, label: named(g), vpcId: g.vpcId })),
+    resourceConfigs: list(region, account.id, "resource-config").map((c) => ({ id: c.id, label: named(c), vpcId: c.vpcId })),
+  };
+}
+
+// ---------------- Validation ----------------
+
+const IPV4 = (s: string) => ipToNumber(s) !== null;
+const DOMAIN = /^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+const IPV6_CIDR = /^[0-9a-fA-F:]+\/(\d{1,3})$/;
+
+function cidrError(text: string, family: "IPv4" | "IPv6" | "any" = "any"): string | null {
+  if (family !== "IPv4" && IPV6_CIDR.test(text) && text.includes(":")) {
+    return Number(text.split("/")[1]) <= 128 ? null : "IPv6 prefixes go up to /128.";
+  }
+  if (family === "IPv6") return "Enter an IPv6 CIDR like 2001:db8::/32.";
+  const c = parseCidr(text);
+  if (!c) return "Enter a CIDR block like 10.0.0.0/16.";
+  if (!isNetworkAddress(c)) return `Not a network address. Did you mean ${formatCidr({ base: c.base - (c.base % 2 ** (32 - c.prefix)), prefix: c.prefix })}?`;
+  return null;
+}
+
+function portError(p: string): string | null {
+  if (p === "All") return null;
+  const m = p.match(/^(\d{1,5})(?:-(\d{1,5}))?$/);
+  if (!m) return "Use a port like 443 or a range like 8000-8100.";
+  const a = Number(m[1]);
+  const b = Number(m[2] ?? m[1]);
+  if (a < 0 || b > 65535 || a > b) return "Ports go from 0 to 65535, low to high.";
+  return null;
+}
+
+type Ctx = { account: Account; region: string; options: Options; selfId?: string };
+
+function validateRules(field: FieldDef, raw: unknown, values: Values, ctx: Ctx, errors: Errors): Rule[] {
+  const rows = Array.isArray(raw) ? raw : [];
+  if (rows.length > 60) {
+    errors[field.key] = "You can add up to 60 rules.";
+    return [];
+  }
+  const vpcId = String(values.vpcId ?? "");
+  const seen = new Set<number>();
+  const out: Rule[] = [];
+  rows.forEach((r: Record<string, unknown>, i) => {
+    const at = `Rule ${i + 1}: `;
+    const protocol = String(r?.protocol ?? "");
+    let port = String(r?.port ?? "").trim();
+    const peer = String(r?.peer ?? "").trim();
+    if (!RULE_PROTOCOLS.includes(protocol)) return (errors[field.key] ??= `${at}choose a protocol.`);
+    if (protocol === "All" || protocol === "ICMP") port = "All";
+    const pe = portError(port);
+    if (pe) return (errors[field.key] ??= at + pe);
+    if (!peer) return (errors[field.key] ??= `${at}enter a ${field.direction === "inbound" ? "source" : "destination"}.`);
+    if (peer.startsWith("sg-")) {
+      if (field.ruleKind === "nacl") return (errors[field.key] ??= `${at}network ACL rules take CIDR blocks only.`);
+      const ok = peer === ctx.selfId || ctx.options.securityGroups.some((g) => g.id === peer && g.vpcId === vpcId);
+      if (!ok) return (errors[field.key] ??= `${at}${peer} isn't a security group in this VPC.`);
+    } else if (peer.startsWith("pl-")) {
+      if (field.ruleKind === "nacl") return (errors[field.key] ??= `${at}network ACL rules take CIDR blocks only.`);
+      if (!ctx.options.prefixLists.some((p) => p.id === peer)) return (errors[field.key] ??= `${at}${peer} isn't one of your prefix lists.`);
+    } else {
+      const ce = cidrError(peer);
+      if (ce) return (errors[field.key] ??= at + ce);
+    }
+    const rule: Rule = { protocol, port, peer, description: String(r?.description ?? "").trim().slice(0, 255) };
+    if (field.ruleKind === "nacl") {
+      const n = Number(r?.rule);
+      if (!Number.isInteger(n) || n < 1 || n > 32766) return (errors[field.key] ??= `${at}rule numbers go from 1 to 32766.`);
+      if (seen.has(n)) return (errors[field.key] ??= `${at}rule number ${n} is used twice.`);
+      seen.add(n);
+      rule.rule = n;
+      rule.action = r?.action === "Deny" ? "Deny" : "Allow";
+    }
+    out.push(rule);
+  });
+  if (field.ruleKind === "nacl") {
+    out.sort((a, b) => Number(a.rule) - Number(b.rule));
+    out.push({ rule: "*", protocol: "All", port: "All", peer: "0.0.0.0/0", action: "Deny" });
+  }
+  return out;
+}
+
+/** Check and clean the visible fields. Hidden fields (showIf false) are dropped. */
+function validateFields(fields: FieldDef[], input: Values, ctx: Ctx, base: Values = {}): Values {
+  const errors: Errors = {};
+  const merged: Values = { ...base, ...input };
+  const out: Values = {};
+  for (const f of fields) {
+    if (f.showIf && !f.showIf(merged)) continue;
+    const raw = input[f.key];
+    const sourceOpts: Option[] = [...(f.extraOptions ?? []), ...(f.source ? ctx.options[f.source] : [])];
+    const inVpc = (o: Option) => !f.vpcField || !merged[f.vpcField] || o.vpcId === merged[f.vpcField];
+
+    switch (f.kind) {
+      case "text":
+      case "textarea": {
+        const v = String(raw ?? "").trim();
+        if (f.required && !v) errors[f.key] = `Enter ${f.label.toLowerCase()}.`;
+        else if (v.length > (f.kind === "textarea" ? 20000 : 255)) errors[f.key] = "That's too long.";
+        else if (v && f.validate === "domain" && !DOMAIN.test(v)) errors[f.key] = "Enter a domain name like example.com.";
+        else if (v && f.validate === "ip-list") {
+          const ips = v.split(",").map((s) => s.trim()).filter(Boolean);
+          if (ips.length > 4 || ips.some((s) => !IPV4(s))) errors[f.key] = "Enter up to 4 IPv4 addresses, separated by commas.";
+        } else if (v && f.validate === "group-name" && !/^[\x20-\x7E]+$/.test(v)) errors[f.key] = "Use plain letters, numbers and symbols.";
+        out[f.key] = v;
+        break;
+      }
+      case "number": {
+        const s = String(raw ?? "").trim();
+        const n = Number(s);
+        if (!s) {
+          if (f.required) errors[f.key] = `Enter ${f.label.toLowerCase()}.`;
+          break;
+        }
+        if (!Number.isInteger(n)) errors[f.key] = "Enter a whole number.";
+        else if (f.validate === "port" && (n < 1 || n > 65535)) errors[f.key] = "Ports go from 1 to 65535.";
+        else if (f.validate === "asn" && !((n >= 64512 && n <= 65534) || (n >= 4200000000 && n <= 4294967294))) {
+          errors[f.key] = "Use 64512–65534 or 4200000000–4294967294.";
+        } else if ((f.min !== undefined && n < f.min) || (f.max !== undefined && n > f.max)) {
+          errors[f.key] = `Enter a number from ${f.min} to ${f.max}.`;
+        }
+        out[f.key] = n;
+        break;
+      }
+      case "select": {
+        const v = String(raw ?? "");
+        if (!v) {
+          if (f.required) errors[f.key] = `Choose ${f.label.toLowerCase().replace(/^vpc id.*/, "a VPC")}.`;
+          out[f.key] = "";
+        } else if (f.options && !f.options.some((o) => o.value === v)) errors[f.key] = "Choose one of the options.";
+        else if (f.source && !sourceOpts.some((o) => o.id === v && inVpc(o))) errors[f.key] = "That choice isn't available. Refresh and try again.";
+        else out[f.key] = v;
+        break;
+      }
+      case "multiselect": {
+        const ids = Array.isArray(raw) ? [...new Set(raw.map(String))] : [];
+        if (f.required && !ids.length) errors[f.key] = `Choose at least one ${f.label.toLowerCase().replace(/s$/, "")}.`;
+        else if (ids.some((id) => !sourceOpts.some((o) => o.id === id && inVpc(o)))) errors[f.key] = "Some choices aren't in the selected VPC.";
+        out[f.key] = ids;
+        break;
+      }
+      case "checkbox":
+        out[f.key] = raw === true || raw === "true";
+        break;
+      case "radio": {
+        const v = String(raw ?? f.default ?? "");
+        if (!f.options?.some((o) => o.value === v)) errors[f.key] = "Choose one of the options.";
+        out[f.key] = v;
+        break;
+      }
+      case "rules":
+        out[f.key] = validateRules(f, raw, merged, ctx, errors);
+        break;
+    }
+  }
+  if (Object.keys(errors).length) throw new VpcInputError(errors);
+  return out;
+}
+
+function parseEntries(text: string, family: "IPv4" | "IPv6", max: number) {
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length > max) throw new VpcInputError({ entries: `This list allows ${max} entries. Raise Max entries or remove some.` });
+  const seen = new Set<string>();
+  return lines.map((line, i) => {
+    const [cidr, ...rest] = line.split(",");
+    const c = cidr.trim();
+    const err = cidrError(c, family);
+    if (err) throw new VpcInputError({ entries: `Line ${i + 1}: ${err}` });
+    if (seen.has(c)) throw new VpcInputError({ entries: `Line ${i + 1}: ${c} is listed twice.` });
+    seen.add(c);
+    return { cidr: c, description: rest.join(",").trim().slice(0, 255) };
+  });
+}
+
+const LATTICE_NAME = /^(?!-)[a-z0-9-]{3,40}(?<!-)$/;
+function latticeName(name: unknown, max = 40) {
+  const n = String(name ?? "");
+  if (!LATTICE_NAME.test(n) || n.length > max) throw new VpcInputError({ name: `Use 3–${max} lowercase letters, numbers and hyphens.` });
+  return n;
+}
+
+function vpcCidrs(vpc: VpcResource) {
+  return [String(vpc.data.cidr), ...((vpc.data.secondaryCidrs as string[]) ?? [])].map((c) => parseCidr(c)!).filter(Boolean);
+}
+
+function vpcOf(accountUuid: string, id: unknown) {
+  const v = getResource(accountUuid, String(id ?? ""));
+  if (!v || v.type !== "vpc") throw new VpcInputError({ vpcId: "Choose a VPC." });
+  return v;
+}
+
+// ---------------- Create ----------------
+
+export function createNetworkResource(account: Account, region: string, type: NetworkType, input: Values): { id: string } {
+  const spec = NETWORK_SPECS[type];
+  if (!spec) throw new VpcInputError({ type: "Unknown resource type." });
+  const options = buildOptions(account, region);
+  const v = validateFields(spec.fields, input ?? {}, { account, region, options });
+  const id = newId(spec);
+  const name = String(v.name ?? "");
+  const tags = name ? [{ key: "Name", value: name }] : [];
+  const base = { ownerId: account.accountId, tags };
+  const add = (r: Omit<Insert, "type"> & { type?: string }) => insert(account.id, region, { type, ...r } as Insert);
+
+  transaction(() => {
+    switch (type) {
+      case "igw":
+        add({ id, name, vpcId: null, state: "detached", data: base });
+        break;
+      case "eigw":
+        add({ id, name, vpcId: String(v.vpcId), state: "attached", data: base });
+        break;
+      case "dhcp-options": {
+        const dns = String(v.domainNameServers ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+        if (dns.length > 4 || dns.some((s) => s !== "RivanProvidedDNS" && !IPV4(s))) {
+          throw new VpcInputError({ domainNameServers: "Use up to 4 IPv4 addresses or RivanProvidedDNS, separated by commas." });
+        }
+        if (!v.domainName && !dns.length && !v.ntpServers && !v.netbiosNameServers) throw new VpcInputError({ domainName: "Set at least one option." });
+        add({ id, name, vpcId: null, state: "available", data: { ...base, ...v, domainNameServers: dns.join(", "), default: false } });
+        break;
+      }
+      case "eip":
+        add({ id, name, vpcId: null, state: "unassociated", data: { ...base, publicIp: randomPublicIp(), associatedWith: null } });
+        meter(account.id, id, "Public IPv4 address", name, region, hourlyRate("vpc:public-ipv4", region));
+        break;
+      case "nat": {
+        const subnet = getResource(account.id, String(v.subnetId))!;
+        const connectivity = v.connectivity === "private" ? "private" : "public";
+        let eipId: string | null = null;
+        let publicIp: string | null = null;
+        if (connectivity === "public") {
+          if (!v.eipId || v.eipId === "new") {
+            eipId = newId(NETWORK_SPECS.eip);
+            publicIp = randomPublicIp();
+            add({ id: eipId, type: "eip", name: name ? `${name}-eip` : "", vpcId: subnet.vpcId, state: "associated",
+              data: { ownerId: account.accountId, tags: [], publicIp, associatedWith: id } });
+            meter(account.id, eipId, "Public IPv4 address", `${name || id} EIP`, region, hourlyRate("vpc:public-ipv4", region));
+          } else {
+            const eip = getResource(account.id, String(v.eipId))!;
+            eipId = eip.id;
+            publicIp = String(eip.data.publicIp);
+            save(account.id, { ...eip, vpcId: subnet.vpcId, state: "associated", data: { ...eip.data, associatedWith: id } });
+          }
+        }
+        add({ id, name, vpcId: subnet.vpcId, state: "available", data: {
+          ...base, availabilityMode: "zonal", connectivity, subnetId: subnet.id, az: subnet.data.az ?? null, eipId, publicIp,
+        } });
+        meter(account.id, id, "NAT gateway", name, region, hourlyRate("vpc:nat-gateway", region));
+        break;
+      }
+      case "prefix-list": {
+        const family = v.addressFamily === "IPv6" ? "IPv6" : "IPv4";
+        const entries = parseEntries(String(v.entries ?? ""), family, Number(v.maxEntries));
+        add({ id, name, vpcId: null, state: "create-complete", data: { ...base, addressFamily: family, maxEntries: v.maxEntries, entries, version: 1 } });
+        break;
+      }
+      case "pcx": {
+        const a = vpcOf(account.id, v.vpcId);
+        const b = vpcOf(account.id, v.peerVpcId);
+        if (a.id === b.id) throw new VpcInputError({ peerVpcId: "Choose a different VPC to peer with." });
+        const clash = vpcCidrs(a).find((x) => vpcCidrs(b).some((y) => overlaps(x, y)));
+        if (clash) throw new VpcInputError({ peerVpcId: `The VPCs' CIDR blocks overlap (${formatCidr(clash)}), so they can't be peered.` });
+        const dup = list(region, account.id, "pcx").find(
+          (p) => ["active", "pending-acceptance"].includes(p.state) &&
+            [p.vpcId, p.data.peerVpcId].sort().join() === [a.id, b.id].sort().join(),
+        );
+        if (dup) throw new VpcInputError({ peerVpcId: `These VPCs already have peering connection ${dup.id}.` });
+        add({ id, name, vpcId: a.id, state: "pending-acceptance", data: {
+          ...base, peerVpcId: b.id, requesterCidr: String(a.data.cidr), accepterCidr: String(b.data.cidr),
+          accepterOwnerId: account.accountId, accepterRegion: region,
+        } });
+        break;
+      }
+      case "route-server":
+        add({ id, name, vpcId: v.vpcId ? String(v.vpcId) : null, state: "available", data: { ...base, asn: v.asn, persistRoutes: v.persistRoutes } });
+        break;
+      case "nacl":
+        add({ id, name, vpcId: String(v.vpcId), state: "available", data: {
+          ...base, default: false,
+          inbound: [{ rule: "*", protocol: "All", port: "All", peer: "0.0.0.0/0", action: "Deny" }],
+          outbound: [{ rule: "*", protocol: "All", port: "All", peer: "0.0.0.0/0", action: "Deny" }],
+        } });
+        break;
+      case "sg": {
+        const taken = list(region, account.id, "sg").find((g) => g.vpcId === v.vpcId && String(g.data.groupName).toLowerCase() === name.toLowerCase());
+        if (taken) throw new VpcInputError({ name: `This VPC already has a security group named ${name}.` });
+        if (name.toLowerCase() === "default") throw new VpcInputError({ name: "The name default is reserved." });
+        // Rules may point at the group itself; validate again now that the ID exists.
+        const ctx = { account, region, options, selfId: id };
+        const rules = validateFields(spec.fields.filter((f) => f.kind === "rules"), input, ctx, v);
+        add({ id, name, vpcId: String(v.vpcId), state: "available", data: {
+          ...base, groupName: name, description: v.description, inbound: rules.inbound, outbound: rules.outbound,
+        } });
+        break;
+      }
+      case "endpoint":
+        createEndpoint(account, region, id, name, v, base);
+        break;
+      case "endpoint-service":
+        add({ id, name, vpcId: null, state: "available", data: {
+          ...base, serviceName: `com.rivan.vpce.${region}.${id}`, loadBalancerType: v.loadBalancerType, loadBalancer: v.loadBalancer,
+          acceptanceRequired: v.acceptanceRequired, privateDnsName: v.privateDnsName, pendingConnections: 0, connections: 0,
+        } });
+        break;
+      case "service-network":
+        latticeName(name, 63);
+        add({ id, name, vpcId: null, state: "active", data: { ...base, authType: v.authType, vpcIds: v.vpcIds } });
+        break;
+      case "lattice-service": {
+        latticeName(name);
+        add({ id, name, vpcId: null, state: "active", data: {
+          ...base, authType: v.authType, customDomain: v.customDomain, serviceNetworkIds: v.serviceNetworkIds,
+          protocol: v.protocol, port: v.port, targetGroupId: v.targetGroupId || null,
+          dnsName: `${name}-${hex(7)}.${hex(7)}.vpc-lattice-svcs.${region}.on.rivan`,
+        } });
+        break;
+      }
+      case "resource-gateway":
+        latticeName(name);
+        add({ id, name, vpcId: String(v.vpcId), state: "active", data: {
+          ...base, ipAddressType: v.ipAddressType, subnetIds: v.subnetIds, securityGroupIds: v.securityGroupIds,
+        } });
+        break;
+      case "resource-config": {
+        latticeName(name);
+        const ident = String(v.identifier);
+        if (!IPV4(ident) && !DOMAIN.test(ident)) throw new VpcInputError({ identifier: "Enter a domain name or an IPv4 address." });
+        const ports = String(v.portRanges ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+        const bad = ports.find((p) => portError(p) || p === "All");
+        if (!ports.length || bad) throw new VpcInputError({ portRanges: "Use ports like 443, 5432 or 8000-8100, separated by commas." });
+        const gw = getResource(account.id, String(v.resourceGatewayId))!;
+        add({ id, name, vpcId: gw.vpcId, state: "active", data: {
+          ...base, configType: v.configType, resourceGatewayId: gw.id, identifier: ident, portRanges: ports.join(", "),
+          serviceNetworkIds: v.serviceNetworkIds,
+        } });
+        break;
+      }
+      case "target-group": {
+        latticeName(name);
+        add({ id, name, vpcId: v.vpcId ? String(v.vpcId) : null, state: "active", data: {
+          ...base, targetType: v.targetType, protocol: v.protocol ?? null, port: v.port ?? null,
+          healthCheckPath: v.healthCheckPath ?? null, targets: [],
+        } });
+        break;
+      }
+      case "domain-verification": {
+        const domain = String(v.domainName).toLowerCase();
+        const dup = list(region, account.id, "domain-verification").find((d) => d.data.domainName === domain);
+        if (dup) throw new VpcInputError({ domainName: `You're already verifying ${domain} (${dup.id}).` });
+        add({ id, name: domain, vpcId: null, state: "pending", data: {
+          ...base, domainName: domain, txtName: `_rivan-verify.${domain}`, txtValue: `rivan-domain-verification=${hex(32)}`, lastChecked: null,
+        } });
+        break;
+      }
+    }
+    addNotification(account.id, "vpc", `Created ${spec.noun} ${name || id} in ${region}.`);
+  });
+  return { id };
+}
+
+function createEndpoint(account: Account, region: string, id: string, name: string, v: Values, base: object) {
+  const vpc = vpcOf(account.id, v.vpcId);
+  const add = (state: string, data: object) =>
+    insert(account.id, region, { id, type: "endpoint", name, vpcId: vpc.id, state, data: { ...base, ...data } });
+  const iface = () => {
+    let sgs = (v.securityGroupIds as string[]) ?? [];
+    if (!sgs.length && vpc.data.defaultSecurityGroupId) sgs = [String(vpc.data.defaultSecurityGroupId)];
+    return { subnetIds: v.subnetIds, securityGroupIds: sgs, privateDns: !!v.privateDns };
+  };
+
+  switch (v.category) {
+    case "rivan": {
+      const svc = String(v.serviceName);
+      if (isGatewayEndpoint(v)) {
+        const short = svc.split(".").pop();
+        const rtbs = (v.routeTableIds as string[]) ?? [];
+        for (const rtbId of rtbs) {
+          const rt = getResource(account.id, rtbId)!;
+          const routes = [...((rt.data.routes as object[]) ?? []), { destination: `pl-${short} (${svc})`, target: id, state: "active" }];
+          save(account.id, { ...rt, data: { ...rt.data, routes } });
+        }
+        add("available", { serviceName: svc, endpointType: "Gateway", routeTableIds: rtbs });
+      } else {
+        add("available", { serviceName: svc, endpointType: "Interface", ...iface(), dnsName: `${id}.${svc.split(".").pop()}.${region}.vpce.rivan.internal` });
+        meter(account.id, id, "Interface endpoint", name, region, 0.01);
+      }
+      return;
+    }
+    case "endpoint-service": {
+      const svc = getResource(account.id, String(v.endpointServiceId))!;
+      const pending = !!svc.data.acceptanceRequired;
+      save(account.id, {
+        ...svc,
+        data: {
+          ...svc.data,
+          pendingConnections: Number(svc.data.pendingConnections ?? 0) + (pending ? 1 : 0),
+          connections: Number(svc.data.connections ?? 0) + (pending ? 0 : 1),
+        },
+      });
+      add(pending ? "pending-acceptance" : "available", {
+        serviceName: svc.data.serviceName, endpointServiceId: svc.id, endpointType: "Interface", ...iface(),
+      });
+      meter(account.id, id, "Interface endpoint", name, region, 0.01);
+      return;
+    }
+    case "resource": {
+      const cfg = getResource(account.id, String(v.resourceConfigId))!;
+      add("available", { serviceName: cfg.name, resourceConfigId: cfg.id, endpointType: "Resource", ...iface() });
+      return;
+    }
+    case "service-network": {
+      const sn = getResource(account.id, String(v.serviceNetworkId))!;
+      add("available", { serviceName: sn.name, serviceNetworkId: sn.id, endpointType: "ServiceNetwork", ...iface() });
+      return;
+    }
+    default:
+      throw new VpcInputError({ category: "Choose an endpoint type." });
+  }
+}
+
+// ---------------- Actions ----------------
+
+export async function runNetworkAction(account: Account, id: string, actionId: string, input: Values) {
+  const r = getResource(account.id, id);
+  const spec = r && NETWORK_SPECS[r.type as NetworkType];
+  if (!r || !spec) throw new VpcInputError({ resource: "Resource not found." });
+
+  if (actionId === "rename") {
+    const name = String(input?.name ?? "").trim();
+    if (name.length > 255) throw new VpcInputError({ name: "Names can be up to 255 characters." });
+    if (["service-network", "lattice-service", "resource-config", "resource-gateway", "target-group", "domain-verification"].includes(r.type)) {
+      throw new VpcInputError({ name: "This resource's name can't be changed." });
+    }
+    const tags = ((r.data.tags as { key: string }[]) ?? []).filter((t) => t.key !== "Name");
+    save(account.id, { ...r, name, data: { ...r.data, tags: name ? [{ key: "Name", value: name }, ...tags] : tags } });
+    return;
+  }
+
+  const action = spec.actions.find((a) => a.id === actionId && a.kind !== "delete" && a.kind !== "rename");
+  if (!action) throw new VpcInputError({ op: "Unknown action." });
+  if (action.when && !action.when(r)) throw new VpcInputError({ op: "That action isn't available right now. Refresh and try again." });
+  const options = buildOptions(account, r.region);
+  const v = action.fields
+    ? validateFields(action.fields, input ?? {}, { account, region: r.region, options, selfId: r.id }, { vpcId: r.vpcId })
+    : {};
+  const d = r.data;
+  const update = (patch: Partial<VpcResource>) => save(account.id, { ...r, ...patch, data: { ...d, ...(patch.data ?? {}) } });
+
+  switch (`${r.type}:${actionId}`) {
+    case "igw:attach": {
+      const taken = list(r.region, account.id, "igw").find((g) => g.vpcId === v.vpcId);
+      if (taken) throw new VpcInputError({ vpcId: `That VPC already has internet gateway ${taken.id}.` });
+      update({ vpcId: String(v.vpcId), state: "attached" });
+      return;
+    }
+    case "igw:detach":
+      assertUnused(account.id, r);
+      update({ vpcId: null, state: "detached" });
+      return;
+    case "dhcp-options:associate-vpc": {
+      const vpc = vpcOf(account.id, v.vpcId);
+      save(account.id, { ...vpc, data: { ...vpc.data, dhcpOptionsId: r.id } });
+      return;
+    }
+    case "prefix-list:modify": {
+      const entries = parseEntries(String(v.entries ?? ""), d.addressFamily === "IPv6" ? "IPv6" : "IPv4", Number(v.maxEntries));
+      update({ state: "modify-complete", data: { maxEntries: v.maxEntries, entries, version: Number(d.version ?? 1) + 1 } });
+      return;
+    }
+    case "pcx:accept":
+      update({ state: "active" });
+      addNotification(account.id, "vpc", `Peering connection ${label(r)} is active. Add routes to use it.`);
+      return;
+    case "pcx:reject":
+      update({ state: "rejected" });
+      return;
+    case "route-server:associate":
+      update({ vpcId: String(v.vpcId) });
+      return;
+    case "route-server:disassociate":
+      update({ vpcId: null });
+      return;
+    case "nacl:inbound":
+    case "nacl:outbound":
+    case "sg:inbound":
+    case "sg:outbound":
+      update({ data: { [actionId]: v[actionId] } });
+      return;
+    case "nacl:subnets": {
+      const chosen = new Set(v.subnetIds as string[]);
+      const vpc = getResource(account.id, String(r.vpcId));
+      const fallback = String(vpc?.data.mainNetworkAclId ?? "");
+      if (d.default && listResources(account.id, r.region, "subnet").some((s) => s.vpcId === r.vpcId && s.data.networkAclId === r.id && !chosen.has(s.id))) {
+        throw new VpcInputError({ subnetIds: "Subnets can't leave the default network ACL here. Associate them with another network ACL instead." });
+      }
+      transaction(() => {
+        for (const s of listResources(account.id, r.region, "subnet").filter((x) => x.vpcId === r.vpcId)) {
+          const now = s.data.networkAclId;
+          const next = chosen.has(s.id) ? r.id : now === r.id ? fallback : now;
+          if (next !== now) save(account.id, { ...s, data: { ...s.data, networkAclId: next } });
+        }
+      });
+      return;
+    }
+    case "endpoint-service:accept-connections": {
+      transaction(() => {
+        const eps = listResources(account.id, r.region, "endpoint").filter((e) => e.data.endpointServiceId === r.id && e.state === "pending-acceptance");
+        for (const e of eps) save(account.id, { ...e, state: "available" });
+        update({ data: { pendingConnections: 0, connections: Number(d.connections ?? 0) + eps.length } });
+      });
+      return;
+    }
+    case "service-network:vpcs":
+      update({ data: { vpcIds: v.vpcIds } });
+      return;
+    case "lattice-service:networks":
+    case "resource-config:networks":
+      update({ data: { serviceNetworkIds: v.serviceNetworkIds } });
+      return;
+    case "lattice-service:routing":
+      update({ data: { protocol: v.protocol, port: v.port, targetGroupId: v.targetGroupId || null } });
+      return;
+    case "target-group:targets": {
+      const lines = String(v.targets ?? "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      if (lines.length > 100) throw new VpcInputError({ targets: "You can register up to 100 targets." });
+      const targets = lines.map((line, i) => {
+        const [target, port] = line.split(":");
+        const ok =
+          d.targetType === "INSTANCE" ? /^i-[0-9a-f]{8,17}$/.test(target)
+          : d.targetType === "IP" ? IPV4(target)
+          : /^[A-Za-z0-9_-]{1,64}$/.test(target);
+        if (!ok) {
+          const want = d.targetType === "INSTANCE" ? "an instance ID like i-0abc12345def67890" : d.targetType === "IP" ? "an IPv4 address" : "a name";
+          throw new VpcInputError({ targets: `Line ${i + 1}: enter ${want}.` });
+        }
+        if (port && portError(port)) throw new VpcInputError({ targets: `Line ${i + 1}: ${portError(port)}` });
+        return { id: target, port: port ? Number(port) : d.port ?? null, health: "unavailable" };
+      });
+      update({ data: { targets } });
+      return;
+    }
+    case "domain-verification:check": {
+      let records: string[][] = [];
+      try {
+        records = await Promise.race([
+          dnsPromises.resolveTxt(String(d.txtName)),
+          new Promise<string[][]>((_, rej) => setTimeout(() => rej(new Error("timeout")), 5000)),
+        ]);
+      } catch {
+        records = [];
+      }
+      const found = records.some((parts) => parts.join("") === d.txtValue);
+      update({ state: found ? "verified" : "pending", data: { lastChecked: Date.now() } });
+      if (!found) throw new VpcInputError({ op: `No matching TXT record at ${String(d.txtName)} yet. DNS changes can take a while to show up.` });
+      addNotification(account.id, "vpc", `Verified domain ${String(d.domainName)}.`);
+      return;
+    }
+    default:
+      throw new VpcInputError({ op: "Unknown action." });
+  }
+}
+
+// ---------------- Delete ----------------
+
+export function deleteNetworkResource(accountUuid: string, id: string) {
+  const r = getResource(accountUuid, id);
+  const spec = r && NETWORK_SPECS[r.type as NetworkType];
+  if (!r || !spec) throw new VpcInputError({ resource: "Resource not found." });
+  const isDefaultSg = r.type === "sg" && r.data.groupName === "default";
+  if (r.data.default || isDefaultSg) throw new VpcInputError({ op: `The default ${spec.noun} can't be deleted.` });
+
+  switch (r.type as NetworkType) {
+    case "igw":
+      if (r.state === "attached") throw new VpcInputError({ op: "Detach this internet gateway from its VPC first." });
+      break;
+    case "eip":
+      if (r.data.associatedWith) throw new VpcInputError({ op: `This address is used by ${String(r.data.associatedWith)}. Delete that NAT gateway first.` });
+      break;
+    case "route-server":
+      if (r.vpcId) throw new VpcInputError({ op: "Disassociate the route server from its VPC first." });
+      break;
+  }
+  // The NAT gateway's own Elastic IP and the endpoint's own routes are cleaned up below.
+  const ignore = r.type === "nat" ? ["eip"] : r.type === "endpoint" ? ["route-table", "endpoint-service"] : [];
+  assertUnused(accountUuid, r, ignore);
+
+  transaction(() => {
+    if (r.type === "nat" && r.data.eipId) {
+      const eip = getResource(accountUuid, String(r.data.eipId));
+      if (eip) save(accountUuid, { ...eip, state: "unassociated", data: { ...eip.data, associatedWith: null } });
+    }
+    if (r.type === "endpoint") {
+      for (const rt of referencedBy(accountUuid, r.id).filter((x) => x.type === "route-table")) {
+        const routes = ((rt.data.routes as { target?: string }[]) ?? []).filter((x) => x.target !== r.id);
+        save(accountUuid, { ...rt, data: { ...rt.data, routes } });
+      }
+      const svc = r.data.endpointServiceId ? getResource(accountUuid, String(r.data.endpointServiceId)) : null;
+      if (svc) {
+        const key = r.state === "pending-acceptance" ? "pendingConnections" : "connections";
+        save(accountUuid, { ...svc, data: { ...svc.data, [key]: Math.max(0, Number(svc.data[key] ?? 0) - 1) } });
+      }
+    }
+    stopMeter(accountUuid, r.id);
+    db.prepare("DELETE FROM vpc_resources WHERE account_id = ? AND id = ?").run(accountUuid, r.id);
+    addNotification(accountUuid, "vpc", `${r.type === "eip" ? "Released" : "Deleted"} ${spec.noun} ${label(r)}.`);
+  });
+}
+
+// ---------------- For other services (EC2, RDS, S3) ----------------
+
+/**
+ * Networking that a new instance, database or bucket policy can use in a VPC.
+ * EC2 picks a subnet and security groups; RDS builds a subnet group from `subnets`;
+ * S3 checks `gatewayEndpoints` for private access.
+ */
+export function networkingForVpc(accountUuid: string, region: string, vpcId: string) {
+  const inVpc = (t: string) => list(region, accountUuid, t).filter((r) => r.vpcId === vpcId);
+  return {
+    subnets: inVpc("subnet"),
+    securityGroups: inVpc("sg"),
+    networkAcls: inVpc("nacl"),
+    gatewayEndpoints: inVpc("endpoint").filter((e) => e.data.endpointType === "Gateway"),
+    interfaceEndpoints: inVpc("endpoint").filter((e) => e.data.endpointType === "Interface"),
+    targetGroups: inVpc("target-group"),
+    prefixLists: list(region, accountUuid, "prefix-list"),
+  };
+}
+
+/** Add one target (an EC2 instance ID or IP) to a target group, e.g. when an instance launches. */
+export function registerTarget(accountUuid: string, targetGroupId: string, target: string, port?: number) {
+  const tg = getResource(accountUuid, targetGroupId);
+  if (!tg || tg.type !== ("target-group" as VpcType)) throw new VpcInputError({ targetGroupId: "Target group not found." });
+  const targets = ((tg.data.targets as { id: string }[]) ?? []).filter((t) => t.id !== target);
+  save(accountUuid, { ...tg, data: { ...tg.data, targets: [...targets, { id: target, port: port ?? tg.data.port ?? null, health: "initial" }] } });
+}
+
+export { NETWORK_TYPES };
+export type { NetworkType };
