@@ -146,6 +146,18 @@ export function buildOptions(account: Account, region: string): Options {
       .filter((g) => g.data.ruleGroupType === "STATEFUL")
       .map((g) => ({ id: g.id, label: named(g, ` (${String(g.data.format)})`) })),
     tlsConfigs: list(region, account.id, "tls-inspection").map((t) => ({ id: t.id, label: named(t) })),
+    trustProviders: list(region, account.id, "va-trust-provider").map((t) => ({ id: t.id, label: named(t, ` (${String(t.data.providerType)})`) })),
+    vaInstances: list(region, account.id, "va-instance").map((t) => ({ id: t.id, label: named(t) })),
+    vaGroups: list(region, account.id, "va-group").map((t) => ({ id: t.id, label: named(t) })),
+    transitGateways: list(region, account.id, "tgw").map((t) => ({ id: t.id, label: named(t) })),
+    tgwAttachments: list(region, account.id, "tgw-attachment").map((t) => ({
+      id: t.id, label: named(t, ` (${String(t.data.attachmentType)}${t.vpcId ? ` ${t.vpcId}` : ""}, ${String(t.data.tgwId)})`),
+    })),
+    interfaceEndpoints: list(region, account.id, "endpoint")
+      .filter((e) => e.data.endpointType !== "Gateway")
+      .map((e) => ({ id: e.id, label: named(e, ` (${String(e.data.serviceName)})`), vpcId: e.vpcId })),
+    mirrorTargets: list(region, account.id, "mirror-target").map((t) => ({ id: t.id, label: named(t) })),
+    mirrorFilters: list(region, account.id, "mirror-filter").map((t) => ({ id: t.id, label: named(t) })),
   };
 }
 
@@ -620,6 +632,86 @@ export function createNetworkResource(account: Account, region: string, type: Ne
         meter(account.id, id, "Network Firewall endpoint", `${fw.name} in ${String(v.vpcId)}`, region, 0.395);
         break;
       }
+      case "va-instance":
+        add({ id, name, vpcId: null, state: "active", data: { ...base, description: v.description, fips: v.fips, trustProviderIds: v.trustProviderIds } });
+        break;
+      case "va-trust-provider": {
+        if (!/^[A-Za-z0-9_]{1,100}$/.test(String(v.policyReference))) {
+          throw new VpcInputError({ policyReference: "Use letters, numbers and underscores only." });
+        }
+        if (v.issuer && !/^https:\/\/[^\s/]+/.test(String(v.issuer))) throw new VpcInputError({ issuer: "Enter an https:// URL." });
+        add({ id, name, vpcId: null, state: "active", data: { ...base, ...v } });
+        break;
+      }
+      case "va-group":
+        add({ id, name, vpcId: null, state: "active", data: { ...base, instanceId: v.instanceId, policy: v.policy } });
+        break;
+      case "va-endpoint": {
+        const group = getResource(account.id, String(v.groupId))!;
+        add({ id, name, vpcId: String(v.vpcId), state: "active", data: {
+          ...base, groupId: group.id, instanceId: group.data.instanceId, applicationDomain: v.applicationDomain, endpointType: v.endpointType,
+          subnetIds: v.subnetIds, securityGroupIds: v.securityGroupIds, protocol: v.protocol, port: v.port,
+          endpointDomain: `${hex(8)}.edge-${hex(17)}.${String(group.data.instanceId)}.prod.verified-access.${region}.rivan`,
+        } });
+        break;
+      }
+      case "tgw": {
+        const rtbId = `tgw-rtb-${hex(17)}`;
+        add({ id, name, vpcId: null, state: "available", data: {
+          ...base, description: v.description, asn: v.asn, dnsSupport: v.dnsSupport, vpnEcmp: v.vpnEcmp,
+          defaultAssociation: v.defaultAssociation, defaultPropagation: v.defaultPropagation, multicast: v.multicast,
+          defaultRouteTableId: v.defaultAssociation || v.defaultPropagation ? rtbId : null,
+        } });
+        if (v.defaultAssociation || v.defaultPropagation) {
+          add({ id: rtbId, type: "tgw-route-table", name: name ? `${name}-default` : "", vpcId: null, state: "available",
+            data: { ownerId: account.accountId, tags: [], tgwId: id, default: true, routes: [], attachmentIds: [], propagated: [] } });
+        }
+        meter(account.id, id, "Transit gateway", name, region, 0.07);
+        break;
+      }
+      case "tgw-attachment":
+        createTgwAttachment(account, region, id, name, v, base);
+        break;
+      case "tgw-policy-table":
+        add({ id, name, vpcId: null, state: "available", data: { ...base, tgwId: v.tgwId } });
+        break;
+      case "tgw-route-table":
+        add({ id, name, vpcId: null, state: "available", data: { ...base, tgwId: v.tgwId, default: false, routes: [], attachmentIds: [], propagated: [] } });
+        break;
+      case "tgw-multicast": {
+        const tgw = getResource(account.id, String(v.tgwId))!;
+        if (!tgw.data.multicast) throw new VpcInputError({ tgwId: "Turn on multicast support for this transit gateway first." });
+        const groups = String(v.groupAddresses ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+        const bad = groups.find((g) => { const n = ipToNumber(g)!; return n < ipToNumber("224.0.0.0")! || n > ipToNumber("239.255.255.255")!; });
+        if (bad) throw new VpcInputError({ groupAddresses: `${bad} isn't a multicast address (224.0.0.0 to 239.255.255.255).` });
+        add({ id, name, vpcId: null, state: "available", data: { ...base, tgwId: tgw.id, igmpv2: v.igmpv2, staticSources: v.staticSources, groupAddresses: groups } });
+        break;
+      }
+      case "tgw-metering":
+        add({ id, name, vpcId: null, state: "available", data: { ...base, tgwId: v.tgwId, payer: v.payer } });
+        break;
+      case "mirror-filter":
+        add({ id, name, vpcId: null, state: "available", data: {
+          ...base, description: v.description, mirrorDns: v.mirrorDns,
+          inboundRules: parseMirrorRules(String(v.inboundRules ?? ""), "inboundRules"),
+          outboundRules: parseMirrorRules(String(v.outboundRules ?? ""), "outboundRules"),
+        } });
+        break;
+      case "mirror-target":
+        add({ id, name, vpcId: null, state: "available", data: {
+          ...base, description: v.description, targetType: v.targetType, target: v.target ?? null, loadBalancer: v.loadBalancer ?? null,
+        } });
+        break;
+      case "mirror-session": {
+        const dup = list(region, account.id, "mirror-session").find((s) => s.data.source === v.source && s.data.sessionNumber === v.sessionNumber);
+        if (dup) throw new VpcInputError({ sessionNumber: `${String(v.source)} already has session number ${String(v.sessionNumber)} (${dup.id}).` });
+        const src = getResource(account.id, String(v.source));
+        add({ id, name, vpcId: src?.vpcId ?? null, state: "available", data: {
+          ...base, description: v.description, source: v.source, targetId: v.targetId, filterId: v.filterId, sessionNumber: v.sessionNumber,
+          vni: v.vni === undefined || v.vni === "" ? Math.floor(Math.random() * 16777215) : v.vni, packetLength: v.packetLength ?? null,
+        } });
+        break;
+      }
       case "tls-inspection":
         fwName(name);
         add({ id, name, vpcId: null, state: "active", data: {
@@ -859,6 +951,84 @@ function testTraffic(r: VpcResource, v: Values): string {
     return hit ? `${host} matches ${hit} on the deny list. The connection is dropped.` : `${host} isn't on the deny list. Other rules decide.`;
   }
   return "Suricata rules can't be tested here.";
+}
+
+// ---------------- Transit gateways and mirroring ----------------
+
+function createTgwAttachment(account: Account, region: string, id: string, name: string, v: Values, base: object) {
+  const tgw = getResource(account.id, String(v.tgwId))!;
+  let vpcId: string | null = null;
+  const data: Record<string, unknown> = { ...base, tgwId: tgw.id, attachmentType: v.attachmentType };
+  if (v.attachmentType === "vpc") {
+    const subnets = (v.subnetIds as string[]).map((s) => getResource(account.id, s)!);
+    const azs = subnets.map((s) => String(s.data.az));
+    if (new Set(azs).size !== azs.length) throw new VpcInputError({ subnetIds: "Choose at most one subnet per Availability Zone." });
+    const dup = list(region, account.id, "tgw-attachment").find((a) => a.data.tgwId === tgw.id && a.vpcId === v.vpcId);
+    if (dup) throw new VpcInputError({ vpcId: `This VPC is already attached to ${tgw.id} (${dup.id}).` });
+    vpcId = String(v.vpcId);
+    data.subnetIds = v.subnetIds;
+    data.cidr = getResource(account.id, vpcId)?.data.cidr ?? null;
+  } else if (v.attachmentType === "vpn") {
+    data.cgwId = v.cgwId;
+  } else {
+    if (v.peerTgwId === tgw.id) throw new VpcInputError({ peerTgwId: "Choose a different transit gateway to peer with." });
+    data.peerTgwId = v.peerTgwId;
+  }
+  insert(account.id, region, {
+    id, type: "tgw-attachment", name, vpcId, state: v.attachmentType === "peering" ? "pending-acceptance" : "available", data,
+  });
+  // Default association and propagation into the transit gateway's default route table.
+  const rtb = tgw.data.defaultRouteTableId ? getResource(account.id, String(tgw.data.defaultRouteTableId)) : null;
+  if (rtb) {
+    const next = { ...rtb.data };
+    if (tgw.data.defaultAssociation) next.attachmentIds = [...((rtb.data.attachmentIds as string[]) ?? []), id];
+    if (tgw.data.defaultPropagation && data.cidr) {
+      next.propagated = [...((rtb.data.propagated as object[]) ?? []), { destination: data.cidr, attachmentId: id }];
+    }
+    save(account.id, { ...rtb, data: next });
+  }
+  meter(account.id, id, "Transit gateway attachment", name, region, 0.05);
+}
+
+function parseMirrorRules(text: string, key: string) {
+  const lines = ruleLines(text);
+  if (lines.length > 10) throw new VpcInputError({ [key]: "Use up to 10 rules in each direction." });
+  const seen = new Set<number>();
+  return lines.map((line, i) => {
+    const at = `Line ${i + 1}`;
+    const [num, action, protocol, source, destination, port] = line.split(/\s+/);
+    const n = Number(num);
+    if (!Number.isInteger(n) || n < 1 || n > 32766) throw new VpcInputError({ [key]: `${at}: rule numbers go from 1 to 32766.` });
+    if (seen.has(n)) throw new VpcInputError({ [key]: `${at}: rule number ${n} is used twice.` });
+    seen.add(n);
+    if (!/^(accept|reject)$/i.test(action ?? "")) throw new VpcInputError({ [key]: `${at}: action must be accept or reject.` });
+    if (!/^(TCP|UDP|ICMP|ALL)$/i.test(protocol ?? "")) throw new VpcInputError({ [key]: `${at}: protocol must be TCP, UDP, ICMP or ALL.` });
+    for (const c of [source, destination]) {
+      if (!c || cidrError(c, "IPv4")) throw new VpcInputError({ [key]: `${at}: ${c ?? "address"} isn't a CIDR block like 10.0.0.0/16.` });
+    }
+    if (port) checkPort(port, at, key);
+    return { rule: n, action: action.toLowerCase(), protocol: protocol.toUpperCase(), source, destination, port: port ?? "ANY" };
+  }).sort((a, b) => a.rule - b.rule);
+}
+
+function parseTgwRoutes(accountUuid: string, tgwId: string, text: string) {
+  const lines = ruleLines(text);
+  if (lines.length > 100) throw new VpcInputError({ routes: "Use up to 100 static routes." });
+  const seen = new Set<string>();
+  return lines.map((line, i) => {
+    const [destination, target] = line.split(/\s+/);
+    const at = `Line ${i + 1}`;
+    const err = destination ? cidrError(destination, "IPv4") : "Enter a destination CIDR.";
+    if (err) throw new VpcInputError({ routes: `${at}: ${err}` });
+    if (seen.has(destination)) throw new VpcInputError({ routes: `${at}: ${destination} is listed twice.` });
+    seen.add(destination);
+    if (target === "blackhole") return { destination, attachmentId: null, blackhole: true };
+    const a = target ? getResource(accountUuid, target) : null;
+    if (!a || (a.type as string) !== "tgw-attachment" || a.data.tgwId !== tgwId) {
+      throw new VpcInputError({ routes: `${at}: ${target ?? "the target"} isn't an attachment of this transit gateway. Use an attachment ID or blackhole.` });
+    }
+    return { destination, attachmentId: a.id, blackhole: false };
+  });
 }
 
 // ---------------- Resource groups ----------------
@@ -1203,6 +1373,36 @@ export async function runNetworkAction(account: Account, id: string, actionId: s
       return;
     case "nfw-rule-group:test":
       return testTraffic(r, v);
+    case "va-instance:providers":
+      update({ data: { trustProviderIds: v.trustProviderIds } });
+      return;
+    case "va-group:policy":
+      update({ data: { policy: v.policy } });
+      return;
+    case "tgw:modify":
+      update({ data: { description: v.description, dnsSupport: v.dnsSupport, vpnEcmp: v.vpnEcmp } });
+      return;
+    case "tgw-route-table:routes":
+      update({ data: { routes: parseTgwRoutes(account.id, String(d.tgwId), String(v.routes ?? "")) } });
+      return;
+    case "tgw-route-table:associations": {
+      const ids = v.attachmentIds as string[];
+      const wrong = ids.find((a) => getResource(account.id, a)?.data.tgwId !== d.tgwId);
+      if (wrong) throw new VpcInputError({ attachmentIds: `${wrong} belongs to a different transit gateway.` });
+      // An attachment can be associated with only one route table.
+      const other = list(r.region, account.id, "tgw-route-table").find(
+        (t) => t.id !== r.id && ((t.data.attachmentIds as string[]) ?? []).some((a) => ids.includes(a)),
+      );
+      if (other) throw new VpcInputError({ attachmentIds: `An attachment you chose is already associated with ${label(other)}.` });
+      update({ data: { attachmentIds: ids } });
+      return;
+    }
+    case "mirror-filter:rules":
+      update({ data: {
+        inboundRules: parseMirrorRules(String(v.inboundRules ?? ""), "inboundRules"),
+        outboundRules: parseMirrorRules(String(v.outboundRules ?? ""), "outboundRules"),
+      } });
+      return;
     case "nfw-resource-group:filters":
       update({ data: resourceGroupSettings(v) });
       return;
@@ -1318,7 +1518,22 @@ export function deleteNetworkResource(accountUuid: string, id: string) {
       break;
   }
   // The NAT gateway's own Elastic IP and the endpoint's own routes are cleaned up below.
-  const ignore = r.type === "nat" ? ["eip"] : r.type === "endpoint" ? ["route-table", "endpoint-service"] : [];
+  const tgwTables = (r.type as string) === "tgw" || (r.type as string) === "tgw-attachment"
+    ? referencedBy(accountUuid, r.id).filter((x) => (x.type as string) === "tgw-route-table")
+    : [];
+  if ((r.type as string) === "tgw-attachment") {
+    const routed = tgwTables.find((t) => ((t.data.routes as { attachmentId: string | null }[]) ?? []).some((x) => x.attachmentId === r.id));
+    if (routed) throw new VpcInputError({ op: `Transit gateway route table ${label(routed)} has a static route to this attachment. Remove it first.` });
+  }
+  if ((r.type as string) === "tgw" && tgwTables.some((t) => !t.data.default)) {
+    const t = tgwTables.find((x) => !x.data.default)!;
+    throw new VpcInputError({ op: `Transit gateway route table ${label(t)} still uses this transit gateway. Remove it there first.` });
+  }
+  const ignore =
+    r.type === "nat" ? ["eip"]
+    : r.type === "endpoint" ? ["route-table", "endpoint-service"]
+    : (r.type as string) === "tgw" || (r.type as string) === "tgw-attachment" ? ["tgw-route-table"]
+    : [];
   assertUnused(accountUuid, r, ignore);
 
   transaction(() => {
@@ -1335,6 +1550,17 @@ export function deleteNetworkResource(accountUuid: string, id: string) {
       if (svc) {
         const key = r.state === "pending-acceptance" ? "pendingConnections" : "connections";
         save(accountUuid, { ...svc, data: { ...svc.data, [key]: Math.max(0, Number(svc.data[key] ?? 0) - 1) } });
+      }
+    }
+    for (const t of tgwTables) {
+      if ((r.type as string) === "tgw") {
+        db.prepare("DELETE FROM vpc_resources WHERE account_id = ? AND id = ?").run(accountUuid, t.id);
+      } else {
+        save(accountUuid, { ...t, data: {
+          ...t.data,
+          attachmentIds: ((t.data.attachmentIds as string[]) ?? []).filter((a) => a !== r.id),
+          propagated: ((t.data.propagated as { attachmentId: string }[]) ?? []).filter((p) => p.attachmentId !== r.id),
+        } });
       }
     }
     stopMeter(accountUuid, r.id);

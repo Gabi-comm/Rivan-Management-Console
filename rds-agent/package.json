@@ -1,0 +1,15 @@
+{
+  "name": "rivan-rds-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Rivan RDS: runs each DB instance as a MySQL, MariaDB or PostgreSQL container",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "dockerode": "^4.0.7",
+    "jose": "^6.2.18"
+  }
+}

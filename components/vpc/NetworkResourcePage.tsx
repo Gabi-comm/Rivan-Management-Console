@@ -222,6 +222,103 @@ const MORE_VIEWS: Record<string, View> = {
         : []),
     ],
   },
+  "va-instance": {
+    columns: ["Name", "Verified Access instance ID", "Description", "Trust providers", "FIPS", "Created"],
+    cells: (r) => [r.name || dash, r.id, d(r, "description"), count(r.data.trustProviderIds, "provider"), r.data.fips ? "Enabled" : "Disabled", when(r.createdAt)],
+    details: (r) => [["Trust providers", d(r, "trustProviderIds")]],
+  },
+  "va-trust-provider": {
+    columns: ["Name", "Trust provider ID", "Type", "Provider", "Policy reference name", "Created"],
+    cells: (r) => [
+      r.name || dash, r.id, cap(d(r, "providerType")),
+      r.data.providerType === "user" ? d(r, "userProvider") : d(r, "deviceProvider"), d(r, "policyReference"), when(r.createdAt),
+    ],
+    details: (r) => [["Issuer", d(r, "issuer")], ["Client ID", d(r, "clientId")]],
+  },
+  "va-group": {
+    columns: ["Name", "Verified Access group ID", "Verified Access instance", "Endpoints", "Policy", "Created"],
+    cells: (r, c) => [
+      r.name || dash, r.id, d(r, "instanceId"), String(c.all("va-endpoint").filter((e) => e.data.groupId === r.id).length),
+      r.data.policy ? "Set" : "None (deny all)", when(r.createdAt),
+    ],
+    details: (r) => [["Access policy", d(r, "policy")]],
+  },
+  "va-endpoint": {
+    columns: ["Name", "Verified Access endpoint ID", "Status", "Application domain", "Endpoint type", "Verified Access group", "VPC"],
+    cells: (r, c) => [r.name || dash, r.id, status(r), d(r, "applicationDomain"), d(r, "endpointType"), d(r, "groupId"), vpcLink(r.vpcId, c)],
+    details: (r) => [
+      ["Endpoint domain", d(r, "endpointDomain")],
+      ["Next step", `Point a CNAME for ${String(r.data.applicationDomain)} at the endpoint domain.`],
+      ["Listener", `${String(r.data.protocol).toUpperCase()} ${String(r.data.port)}`],
+    ],
+  },
+  tgw: {
+    columns: ["Name", "Transit gateway ID", "Owner ID", "State", "Rivan ASN", "Attachments", "Multicast"],
+    cells: (r, c) => [
+      r.name || dash, r.id, c.owner, status(r), d(r, "asn"),
+      String(c.all("tgw-attachment").filter((a) => a.data.tgwId === r.id).length), r.data.multicast ? "Enabled" : "Disabled",
+    ],
+    details: (r) => [
+      ["Description", d(r, "description")],
+      ["Default route table", d(r, "defaultRouteTableId")],
+      ["Options", [r.data.dnsSupport && "DNS support", r.data.vpnEcmp && "VPN ECMP", r.data.defaultAssociation && "default association", r.data.defaultPropagation && "default propagation"].filter(Boolean).join(", ") || dash],
+    ],
+  },
+  "tgw-attachment": {
+    columns: ["Name", "Transit gateway attachment ID", "Transit gateway ID", "Resource type", "Resource ID", "State"],
+    cells: (r) => [
+      r.name || dash, r.id, d(r, "tgwId"), cap(d(r, "attachmentType")),
+      r.data.attachmentType === "vpc" ? String(r.vpcId) : r.data.attachmentType === "vpn" ? d(r, "cgwId") : d(r, "peerTgwId"),
+      status(r),
+    ],
+    details: (r) => [["Subnets", d(r, "subnetIds")], ["VPC CIDR", d(r, "cidr")]],
+  },
+  "tgw-policy-table": {
+    columns: ["Name", "Policy table ID", "Transit gateway ID", "State", "Created"],
+    cells: (r) => [r.name || dash, r.id, d(r, "tgwId"), status(r), when(r.createdAt)],
+  },
+  "tgw-route-table": {
+    columns: ["Name", "Route table ID", "Transit gateway ID", "Default association", "Associations", "Routes", "State"],
+    cells: (r) => [
+      r.name || dash, r.id, d(r, "tgwId"), r.data.default ? "Yes" : "No", count(r.data.attachmentIds, "attachment"),
+      String(((r.data.routes as unknown[]) ?? []).length + ((r.data.propagated as unknown[]) ?? []).length), status(r),
+    ],
+    details: (r) => [
+      ["Routes", [
+        ...((r.data.routes as { destination: string; attachmentId: string | null; blackhole: boolean }[]) ?? []).map((x) => `${x.destination} → ${x.blackhole ? "blackhole" : x.attachmentId} (static)`),
+        ...((r.data.propagated as { destination: string; attachmentId: string }[]) ?? []).map((x) => `${x.destination} → ${x.attachmentId} (propagated)`),
+      ].join("\n") || "No routes"],
+      ["Associations", d(r, "attachmentIds")],
+    ],
+  },
+  "tgw-multicast": {
+    columns: ["Name", "Multicast domain ID", "Transit gateway ID", "IGMPv2", "Static sources", "Group addresses"],
+    cells: (r) => [r.name || dash, r.id, d(r, "tgwId"), r.data.igmpv2 ? "Enabled" : "Disabled", r.data.staticSources ? "Enabled" : "Disabled", d(r, "groupAddresses")],
+  },
+  "tgw-metering": {
+    columns: ["Name", "Metering policy ID", "Transit gateway ID", "Charged to", "Created"],
+    cells: (r) => [
+      r.name || dash, r.id, d(r, "tgwId"),
+      r.data.payer === "source" ? "Source attachment owner" : r.data.payer === "destination" ? "Destination attachment owner" : "Transit gateway owner",
+      when(r.createdAt),
+    ],
+  },
+  "mirror-filter": {
+    columns: ["Name", "Filter ID", "Description", "Inbound rules", "Outbound rules", "Network services"],
+    cells: (r) => [
+      r.name || dash, r.id, d(r, "description"), String(((r.data.inboundRules as unknown[]) ?? []).length),
+      String(((r.data.outboundRules as unknown[]) ?? []).length), r.data.mirrorDns ? "Rivan DNS" : dash,
+    ],
+    details: (r) => [["Inbound rules", mirrorText(r.data.inboundRules)], ["Outbound rules", mirrorText(r.data.outboundRules)]],
+  },
+  "mirror-target": {
+    columns: ["Name", "Target ID", "Type", "Destination", "Description"],
+    cells: (r) => [r.name || dash, r.id, d(r, "targetType"), r.data.targetType === "nlb" ? d(r, "loadBalancer") : d(r, "target"), d(r, "description")],
+  },
+  "mirror-session": {
+    columns: ["Name", "Session ID", "Source", "Target", "Filter", "Session number", "VNI", "Packet length"],
+    cells: (r) => [r.name || dash, r.id, d(r, "source"), d(r, "targetId"), d(r, "filterId"), d(r, "sessionNumber"), d(r, "vni"), r.data.packetLength ? String(r.data.packetLength) : "Whole packet"],
+  },
   "nfw-resource-group": {
     columns: ["Name", "Members", "Tag filters", "Resource types", "Created"],
     cells: (r, c) => [
@@ -304,6 +401,11 @@ const MORE_VIEWS: Record<string, View> = {
   },
 };
 
+type MirrorRule = { rule: number; action: string; protocol: string; source: string; destination: string; port: string };
+const mirrorLines = (v: unknown) =>
+  ((v as MirrorRule[]) ?? []).map((x) => `${x.rule} ${x.action} ${x.protocol} ${x.source} ${x.destination}${x.port && x.port !== "ANY" ? ` ${x.port}` : ""}`);
+const mirrorText = (v: unknown) => mirrorLines(v).join("\n") || "No rules";
+
 const kindsText = (r: VpcResource) =>
   [r.data.includeInstances && "EC2 instances", r.data.includeSubnets && "Subnets", r.data.includeEndpoints && "VPC endpoints"]
     .filter(Boolean)
@@ -364,6 +466,15 @@ export async function NetworkResourcePage({
       const data = { ...r.data };
       if (type === "nacl") data.subnetIds = subnetsUsing(r, ctx);
       if (type === "sg" && data.groupName === "default") data.default = true;
+      if (type === "tgw-route-table") {
+        data.routes = ((r.data.routes as { destination: string; attachmentId: string | null; blackhole: boolean }[]) ?? [])
+          .map((x) => `${x.destination} ${x.blackhole ? "blackhole" : x.attachmentId}`)
+          .join("\n");
+      }
+      if (type === "mirror-filter") {
+        data.inboundRules = mirrorLines(r.data.inboundRules).join("\n");
+        data.outboundRules = mirrorLines(r.data.outboundRules).join("\n");
+      }
       if (type === "nfw-resource-group") {
         data.tagFilters = ((r.data.tagFilters as { key: string; value: string }[]) ?? []).map((t) => `${t.key}=${t.value}`).join("\n");
       }

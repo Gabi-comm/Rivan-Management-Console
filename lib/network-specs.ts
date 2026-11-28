@@ -14,14 +14,19 @@ export type NetworkType =
   | "resource-config" | "resource-gateway" | "target-group" | "domain-verification"
   | "dns-rule-group" | "dns-domain-list" | "firewall" | "firewall-policy" | "container-association"
   | "cgw" | "vgw" | "vpn-concentrator" | "vpn" | "client-vpn" | "nfw-rule-group" | "tls-inspection"
-  | "nfw-resource-group" | "vpc-endpoint-association";
+  | "nfw-resource-group" | "vpc-endpoint-association"
+  | "va-instance" | "va-trust-provider" | "va-group" | "va-endpoint"
+  | "tgw" | "tgw-attachment" | "tgw-policy-table" | "tgw-route-table" | "tgw-multicast" | "tgw-metering"
+  | "mirror-filter" | "mirror-target" | "mirror-session";
 
 export type Source =
   | "vpcs" | "subnets" | "securityGroups" | "routeTables" | "prefixLists" | "freeEips"
   | "rivanServices" | "endpointServices" | "serviceNetworks" | "targetGroups"
   | "resourceGateways" | "resourceConfigs"
   | "domainLists" | "firewallPolicies" | "firewalls" | "customerGateways" | "vpnGateways" | "vpnConcentrators"
-  | "nfwStatelessGroups" | "nfwStatefulGroups" | "tlsConfigs";
+  | "nfwStatelessGroups" | "nfwStatefulGroups" | "tlsConfigs"
+  | "trustProviders" | "vaInstances" | "vaGroups" | "transitGateways" | "tgwAttachments" | "interfaceEndpoints"
+  | "mirrorTargets" | "mirrorFilters";
 
 /** A picker option. `vpcId` lets forms narrow subnets/groups to the chosen VPC. */
 export type Option = { id: string; label: string; vpcId?: string | null; hint?: string };
@@ -877,6 +882,232 @@ const S: TypeSpec[] = [
       del({ deleteLabel: "Delete" }),
     ],
     vpcScoped: true,
+  },
+  // ---------------- Rivan Verified Access ----------------
+  {
+    type: "va-instance", slug: "verified-access-instances", label: "Verified Access instances", noun: "Verified Access instance",
+    prefix: "vai", arnType: "verified-access-instance", createLabel: "Create Verified Access instance", deleteLabel: "Delete Verified Access instance",
+    description: "Verified Access gives people access to your applications without a VPN, after checking who they are and what device they use.",
+    fields: [
+      nameField,
+      { key: "description", label: "Description", kind: "text" },
+      { key: "fips", label: "Enable FIPS 140-2 compliant endpoints", kind: "checkbox", default: false },
+      { key: "trustProviderIds", label: "Trust providers", kind: "multiselect", source: "trustProviders", hint: "Optional. You can attach them later." },
+    ],
+    actions: [
+      { id: "providers", label: "Attach or detach trust providers", kind: "form", fields: [
+        { key: "trustProviderIds", label: "Trust providers", kind: "multiselect", source: "trustProviders" },
+      ] },
+      rename,
+      del({ deleteLabel: "Delete Verified Access instance" }),
+    ],
+  },
+  {
+    type: "va-trust-provider", slug: "verified-access-trust-providers", label: "Verified Access trust providers", noun: "trust provider",
+    prefix: "vatp", arnType: "verified-access-trust-provider", createLabel: "Create Verified Access trust provider", deleteLabel: "Delete trust provider",
+    description: "A trust provider tells Verified Access who a user is, or how healthy their device is.",
+    fields: [
+      nameField,
+      { key: "policyReference", label: "Policy reference name", kind: "text", required: true, placeholder: "idp",
+        hint: "The name your access policies use, like context.idp. Letters, numbers and underscores." },
+      { key: "providerType", label: "Trust provider type", kind: "radio", default: "user", options: [
+        { value: "user", label: "User trust provider", hint: "Checks identity, like an OIDC sign-in." },
+        { value: "device", label: "Device trust provider", hint: "Checks device posture, like a managed laptop." },
+      ] },
+      { key: "userProvider", label: "User trust provider type", kind: "select", default: "oidc", showIf: (v) => v.providerType === "user",
+        options: [{ value: "oidc", label: "OpenID Connect (OIDC)" }, { value: "identity-center", label: "Rivan IAM Identity Center" }] },
+      { key: "issuer", label: "Issuer URL", kind: "text", required: true, placeholder: "https://login.example.com",
+        showIf: (v) => v.providerType === "user" && v.userProvider === "oidc" },
+      { key: "clientId", label: "Client ID", kind: "text", required: true, showIf: (v) => v.providerType === "user" && v.userProvider === "oidc" },
+      { key: "deviceProvider", label: "Device trust provider type", kind: "select", default: "jamf", showIf: (v) => v.providerType === "device",
+        options: [{ value: "jamf", label: "Jamf" }, { value: "crowdstrike", label: "CrowdStrike" }, { value: "jumpcloud", label: "JumpCloud" }] },
+    ],
+    actions: [rename, del({ deleteLabel: "Delete trust provider" })],
+  },
+  {
+    type: "va-group", slug: "verified-access-groups", label: "Verified Access groups", noun: "Verified Access group",
+    prefix: "vagr", arnType: "verified-access-group", createLabel: "Create Verified Access group", deleteLabel: "Delete Verified Access group",
+    description: "Groups endpoints with the same security needs under one access policy.",
+    fields: [
+      nameField,
+      { key: "instanceId", label: "Verified Access instance", kind: "select", source: "vaInstances", required: true },
+      { key: "policy", label: "Access policy", kind: "textarea", placeholder: 'permit(principal, action, resource)\nwhen { context.idp.email.address like "*@example.com" };',
+        hint: "Optional. Written in Cedar. Without a policy, every request is denied." },
+    ],
+    actions: [
+      { id: "policy", label: "Modify Verified Access group policy", kind: "form", fields: [{ key: "policy", label: "Access policy", kind: "textarea" }] },
+      rename,
+      del({ deleteLabel: "Delete Verified Access group" }),
+    ],
+  },
+  {
+    type: "va-endpoint", slug: "verified-access-endpoints", label: "Verified Access endpoints", noun: "Verified Access endpoint",
+    prefix: "vae", arnType: "verified-access-endpoint", createLabel: "Create Verified Access endpoint", deleteLabel: "Delete Verified Access endpoint",
+    description: "An application that people reach through Verified Access.",
+    fields: [
+      nameField,
+      { key: "groupId", label: "Verified Access group", kind: "select", source: "vaGroups", required: true },
+      { key: "applicationDomain", label: "Application domain", kind: "text", required: true, validate: "domain", placeholder: "app.example.com" },
+      { key: "endpointType", label: "Endpoint type", kind: "radio", default: "load-balancer", options: [
+        { value: "load-balancer", label: "Load balancer" }, { value: "network-interface", label: "Network interface" }, { value: "rds", label: "RDS database" },
+      ] },
+      vpcField(),
+      subnetsField(),
+      sgField,
+      { key: "protocol", label: "Protocol", kind: "select", default: "https", options: [{ value: "https", label: "HTTPS" }, { value: "http", label: "HTTP" }, { value: "tcp", label: "TCP" }] },
+      { key: "port", label: "Port", kind: "number", default: 443, validate: "port", required: true },
+    ],
+    actions: [rename, del({ deleteLabel: "Delete Verified Access endpoint" })],
+    vpcScoped: true,
+  },
+  // ---------------- Transit gateways ----------------
+  {
+    type: "tgw", slug: "transit-gateways", label: "Transit gateways", noun: "transit gateway", prefix: "tgw",
+    arnType: "transit-gateway", createLabel: "Create transit gateway", deleteLabel: "Delete transit gateway",
+    description: "A transit gateway is a hub that connects your VPCs and VPN connections. Billed per hour and per attachment.",
+    fields: [
+      nameField,
+      { key: "description", label: "Description", kind: "text" },
+      { key: "asn", label: "Rivan side Autonomous System Number (ASN)", kind: "number", default: 64512, validate: "asn", required: true },
+      { key: "dnsSupport", label: "DNS support", kind: "checkbox", default: true },
+      { key: "vpnEcmp", label: "VPN ECMP support", kind: "checkbox", default: true },
+      { key: "defaultAssociation", label: "Default route table association", kind: "checkbox", default: true },
+      { key: "defaultPropagation", label: "Default route table propagation", kind: "checkbox", default: true },
+      { key: "multicast", label: "Multicast support", kind: "checkbox", default: false },
+    ],
+    actions: [
+      { id: "modify", label: "Modify transit gateway", kind: "form", fields: [
+        { key: "description", label: "Description", kind: "text" },
+        { key: "dnsSupport", label: "DNS support", kind: "checkbox" },
+        { key: "vpnEcmp", label: "VPN ECMP support", kind: "checkbox" },
+      ] },
+      rename,
+      del({ deleteLabel: "Delete transit gateway" }),
+    ],
+  },
+  {
+    type: "tgw-attachment", slug: "transit-gateway-attachments", label: "Transit gateway attachments", noun: "transit gateway attachment",
+    prefix: "tgw-attach", arnType: "transit-gateway-attachment", createLabel: "Create transit gateway attachment", deleteLabel: "Delete transit gateway attachment",
+    fields: [
+      nameField,
+      { key: "tgwId", label: "Transit gateway ID", kind: "select", source: "transitGateways", required: true },
+      { key: "attachmentType", label: "Attachment type", kind: "radio", default: "vpc", options: [
+        { value: "vpc", label: "VPC" }, { value: "vpn", label: "VPN" }, { value: "peering", label: "Peering connection" },
+      ] },
+      { ...vpcField(), showIf: (v) => v.attachmentType === "vpc" },
+      { ...subnetsField(), hint: "One subnet per Availability Zone the transit gateway should reach.", showIf: (v) => v.attachmentType === "vpc" },
+      { key: "cgwId", label: "Customer gateway", kind: "select", source: "customerGateways", required: true, showIf: (v) => v.attachmentType === "vpn" },
+      { key: "peerTgwId", label: "Peer transit gateway", kind: "select", source: "transitGateways", required: true, showIf: (v) => v.attachmentType === "peering" },
+    ],
+    actions: [rename, del({ deleteLabel: "Delete transit gateway attachment" })],
+    vpcScoped: true,
+  },
+  {
+    type: "tgw-policy-table", slug: "transit-gateway-policy-tables", label: "Transit gateway policy tables", noun: "policy table",
+    prefix: "tgw-ptb", arnType: "transit-gateway-policy-table", createLabel: "Create transit gateway policy table", deleteLabel: "Delete policy table",
+    description: "Policy tables route traffic between attachments based on rules, for example for a Cloud WAN core network.",
+    fields: [nameField, { key: "tgwId", label: "Transit gateway ID", kind: "select", source: "transitGateways", required: true }],
+    actions: [rename, del({ deleteLabel: "Delete policy table" })],
+  },
+  {
+    type: "tgw-route-table", slug: "transit-gateway-route-tables", label: "Transit gateway route tables", noun: "transit gateway route table",
+    prefix: "tgw-rtb", arnType: "transit-gateway-route-table", createLabel: "Create transit gateway route table", deleteLabel: "Delete transit gateway route table",
+    fields: [nameField, { key: "tgwId", label: "Transit gateway ID", kind: "select", source: "transitGateways", required: true }],
+    actions: [
+      { id: "routes", label: "Edit static routes", kind: "form", fields: [
+        { key: "routes", label: "Routes", kind: "textarea", placeholder: "10.20.0.0/16 tgw-attach-0123456789abcdef0\n0.0.0.0/0 blackhole",
+          hint: "One per line: destination CIDR, then an attachment ID or blackhole." },
+      ] },
+      { id: "associations", label: "Edit associations", kind: "form", fields: [
+        { key: "attachmentIds", label: "Associated attachments", kind: "multiselect", source: "tgwAttachments" },
+      ] },
+      rename,
+      del({ deleteLabel: "Delete transit gateway route table" }, (r) => !r.data.default),
+    ],
+  },
+  {
+    type: "tgw-multicast", slug: "transit-gateway-multicast", label: "Transit gateway multicast domains", noun: "multicast domain",
+    prefix: "tgw-mcast-domain", arnType: "transit-gateway-multicast-domain", createLabel: "Create transit gateway multicast domain",
+    deleteLabel: "Delete multicast domain",
+    fields: [
+      nameField,
+      { key: "tgwId", label: "Transit gateway ID", kind: "select", source: "transitGateways", required: true,
+        hint: "The transit gateway needs multicast support turned on." },
+      { key: "igmpv2", label: "IGMPv2 support", kind: "checkbox", default: false },
+      { key: "staticSources", label: "Static sources support", kind: "checkbox", default: false },
+      { key: "groupAddresses", label: "Group addresses", kind: "text", placeholder: "224.0.0.251", hint: "Optional. Multicast group IPs, separated by commas.", validate: "ip-list" },
+    ],
+    actions: [rename, del({ deleteLabel: "Delete multicast domain" })],
+  },
+  {
+    type: "tgw-metering", slug: "metering-policies", label: "Metering policies", noun: "metering policy", prefix: "tgw-mp",
+    arnType: "transit-gateway-metering-policy", createLabel: "Create metering policy", deleteLabel: "Delete metering policy",
+    description: "Decide which account pays for data sent through a transit gateway: the sender, the receiver, or the gateway owner.",
+    fields: [
+      nameField,
+      { key: "tgwId", label: "Transit gateway ID", kind: "select", source: "transitGateways", required: true },
+      { key: "payer", label: "Data processing charged to", kind: "radio", default: "source", options: [
+        { value: "source", label: "Source attachment owner" }, { value: "destination", label: "Destination attachment owner" },
+        { value: "owner", label: "Transit gateway owner" },
+      ] },
+    ],
+    actions: [rename, del({ deleteLabel: "Delete metering policy" })],
+  },
+  // ---------------- Traffic Mirroring ----------------
+  {
+    type: "mirror-filter", slug: "mirror-filters", label: "Traffic mirror filters", noun: "traffic mirror filter", prefix: "tmf",
+    arnType: "traffic-mirror-filter", createLabel: "Create traffic mirror filter", deleteLabel: "Delete traffic mirror filter",
+    description: "Filters decide which traffic a mirror session copies.",
+    fields: [
+      nameField,
+      { key: "description", label: "Description", kind: "text" },
+      { key: "mirrorDns", label: "Mirror Rivan DNS traffic", kind: "checkbox", default: false },
+      { key: "inboundRules", label: "Inbound rules", kind: "textarea", placeholder: "100 accept TCP 0.0.0.0/0 10.0.0.0/16 443",
+        hint: "One per line: rule-number accept|reject protocol source destination [port]." },
+      { key: "outboundRules", label: "Outbound rules", kind: "textarea", placeholder: "100 accept ALL 10.0.0.0/16 0.0.0.0/0" },
+    ],
+    actions: [
+      { id: "rules", label: "Edit rules", kind: "form", fields: [
+        { key: "inboundRules", label: "Inbound rules", kind: "textarea", hint: "rule-number accept|reject protocol source destination [port]" },
+        { key: "outboundRules", label: "Outbound rules", kind: "textarea" },
+      ] },
+      rename,
+      del({ deleteLabel: "Delete traffic mirror filter" }),
+    ],
+  },
+  {
+    type: "mirror-target", slug: "mirror-targets", label: "Traffic mirror targets", noun: "traffic mirror target", prefix: "tmt",
+    arnType: "traffic-mirror-target", createLabel: "Create traffic mirror target", deleteLabel: "Delete traffic mirror target",
+    description: "Where mirrored traffic goes: a network interface running your analysis tools, or a load balancer in front of them.",
+    fields: [
+      nameField,
+      { key: "description", label: "Description", kind: "text" },
+      { key: "targetType", label: "Target type", kind: "radio", default: "network-interface", options: [
+        { value: "network-interface", label: "Network interface" }, { value: "nlb", label: "Network Load Balancer" },
+        { value: "gwlb-endpoint", label: "Gateway Load Balancer endpoint" },
+      ] },
+      { key: "target", label: "Target", kind: "select", source: "interfaceEndpoints", required: true, showIf: (v) => v.targetType !== "nlb",
+        hint: "Interface endpoints for now. EC2 network interfaces appear here once EC2 is available." },
+      { key: "loadBalancer", label: "Load balancer name", kind: "text", required: true, validate: "group-name", showIf: (v) => v.targetType === "nlb" },
+    ],
+    actions: [rename, del({ deleteLabel: "Delete traffic mirror target" })],
+  },
+  {
+    type: "mirror-session", slug: "mirror-sessions", label: "Traffic mirror sessions", noun: "traffic mirror session", prefix: "tms",
+    arnType: "traffic-mirror-session", createLabel: "Create traffic mirror session", deleteLabel: "Delete traffic mirror session",
+    description: "Copies traffic from a source network interface to a target, through a filter.",
+    fields: [
+      nameField,
+      { key: "description", label: "Description", kind: "text" },
+      { key: "source", label: "Mirror source", kind: "select", source: "interfaceEndpoints", required: true, hint: "The network interface to copy traffic from." },
+      { key: "targetId", label: "Mirror target", kind: "select", source: "mirrorTargets", required: true },
+      { key: "filterId", label: "Filter", kind: "select", source: "mirrorFilters", required: true },
+      { key: "sessionNumber", label: "Session number", kind: "number", default: 1, min: 1, max: 32766, required: true,
+        hint: "Lower numbers win when a source has several sessions." },
+      { key: "vni", label: "VNI", kind: "number", min: 0, max: 16777215, hint: "Optional. Rivan picks a random one if you leave it empty." },
+      { key: "packetLength", label: "Packet length", kind: "number", min: 1, max: 8947, hint: "Optional. Bytes to copy from each packet. Empty means the whole packet." },
+    ],
+    actions: [rename, del({ deleteLabel: "Delete traffic mirror session" })],
   },
 ];
 
