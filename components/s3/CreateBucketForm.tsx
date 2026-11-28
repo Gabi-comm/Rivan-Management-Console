@@ -75,7 +75,10 @@ export function CreateBucketForm({
     setFormError(null);
     try {
       const res = await fetch(`/api/s3/buckets/${encodeURIComponent(sourceName)}`, { cache: "no-store" });
-      if (!res.ok) return;
+      if (!res.ok) {
+        setFormError(`Couldn't load settings from bucket "${sourceName}".`);
+        return;
+      }
       const src = (await res.json()) as BucketView;
       if (src.objectOwnership) {
         setObjectOwnership(src.objectOwnership);

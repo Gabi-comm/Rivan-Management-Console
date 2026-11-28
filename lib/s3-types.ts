@@ -247,6 +247,7 @@ export type BucketView = {
   websiteUrl: string | null;
   lifecycleRules: LifecycleRule[];
   replicationRules: ReplicationRule[];
+  replicationRole?: string | null;
   inventoryConfigs: InventoryConfig[];
   logging: LoggingConfig;
   notifications: NotificationConfig[];
@@ -414,7 +415,7 @@ export type BatchOperation =
   | { type: "DeleteTags" }
   | { type: "ReplaceAcl"; acl: CannedAcl }
   | { type: "Restore"; days: number; tier: RestoreTier }
-  | { type: "ObjectLockRetention"; mode: ObjectLockMode; retainUntil: number }
+  | { type: "ObjectLockRetention"; mode: ObjectLockMode; retainUntil: number; bypassGovernanceRetention?: boolean }
   | { type: "ObjectLockLegalHold"; legalHold: boolean }
   | { type: "Replicate" }; // S3 Batch Replication of existing objects
 
@@ -437,6 +438,7 @@ export type BatchJobStatus =
   | "Failed";
 
 export type BatchJobView = {
+  rest?: { clientRequestToken: string; requestHash: string; requestXml: string };
   id: string; // 36-char UUID
   region: string;
   description: string;
@@ -498,16 +500,16 @@ export type CreateBucketInput = {
 export type BucketOp =
   | { op: "versioning"; status: "Enabled" | "Suspended" }
   | { op: "tags"; tags: Tag[] }
-  | { op: "block-public-access"; settings: BlockPublicAccess }
+  | { op: "block-public-access"; settings: BlockPublicAccess; deleted?: boolean }
   | { op: "policy"; policy: string | null } // null deletes the policy
   | { op: "website"; website: WebsiteConfig | null } // null disables hosting
   | { op: "lifecycle"; rules: LifecycleRule[] }
   | { op: "encryption"; encryption: EncryptionConfig }
-  | { op: "object-ownership"; objectOwnership: ObjectOwnership }
+  | { op: "object-ownership"; objectOwnership: ObjectOwnership; deleted?: boolean }
   | { op: "acl"; acl: Acl } // rejected while BucketOwnerEnforced
   | { op: "cors"; cors: string | null } // AWS-shaped JSON text; null deletes
   | { op: "object-lock"; config: ObjectLockConfig } // enable once / set default retention
-  | { op: "replication"; rules: ReplicationRule[] }
+  | { op: "replication"; rules: ReplicationRule[]; role?: string | null }
   | { op: "inventory"; configs: InventoryConfig[] }
   | { op: "logging"; logging: LoggingConfig }
   | { op: "notifications"; notifications: NotificationConfig[]; eventBridge: boolean }
@@ -547,9 +549,9 @@ export type DeleteObjectsResult = {
 
 /** POST /api/s3/buckets/[bucket]/object-op */
 export type ObjectOp =
-  | { op: "tags"; key: string; versionId?: string | null; tags: Tag[] }
+  | { op: "tags"; key: string; versionId?: string | null; tags: Tag[]; delete?: boolean }
   | { op: "storage-class"; key: string; storageClass: StorageClass } // rewrites the latest version
-  | { op: "copy"; key: string; versionId?: string | null; targetBucket: string; targetKey: string; storageClass?: StorageClass | null; metadataDirective?: "COPY" | "REPLACE"; metadata?: Record<string, string>; systemMetadata?: Record<string, string>; tags?: Tag[] | null }
+  | { op: "copy"; key: string; versionId?: string | null; targetBucket: string; targetKey: string; storageClass?: StorageClass | null; metadataDirective?: "COPY" | "REPLACE"; metadata?: Record<string, string>; systemMetadata?: Record<string, string>; tags?: Tag[] | null; copyOptions?: { contentType?: string; encryption?: EncryptionConfig; acl?: Acl | CannedAcl; checksumAlgorithm?: ChecksumAlgorithm; objectLock?: ObjectView["objectLock"] } }
   | { op: "move"; key: string; targetBucket: string; targetKey: string } // copy latest + delete source
   | { op: "metadata"; key: string; metadata: Record<string, string>; systemMetadata: Record<string, string> } // new version (copy-in-place)
   | { op: "encryption"; key: string; encryption: EncryptionConfig } // new version (copy-in-place)
@@ -604,6 +606,7 @@ export type CreateAccessPointInput = {
 };
 
 export type CreateBatchJobInput = {
+  rest?: BatchJobView["rest"];
   region: string;
   description: string;
   priority: number;

@@ -19,8 +19,8 @@ import type {
   NotificationConfig,
   S3EventRecord,
 } from "@/lib/s3-types";
-import { CopyButton, ErrorAlert, KeyValue, Panel, send, Toggle } from "@/components/vpc/ui";
-import { btn } from "@/components/vpc/styles";
+import { CopyButton, ErrorAlert, KeyValue, Modal, Panel, send, Toggle } from "@/components/vpc/ui";
+import { btn, btnPrimary } from "@/components/vpc/styles";
 import {
   EditBucketTagsModal,
   EditEncryptionModal,
@@ -59,6 +59,8 @@ export function BucketPropertiesTab({
   >(null);
   const [itModal, setItModal] = useState<{ open: true; initial: IntelligentTieringConfig | null } | null>(null);
   const [notifModal, setNotifModal] = useState<{ open: true; initial: NotificationConfig | null } | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<{ kind: "it" | "notif"; id: string } | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [ebBusy, setEbBusy] = useState(false);
 
@@ -116,29 +118,35 @@ export function BucketPropertiesTab({
   }
 
   async function deleteIntelligentTiering(id: string) {
+    setDeleteBusy(true);
     setActionError(null);
     const res = await send(`/api/s3/buckets/${encodeURIComponent(bucket.name)}`, "PATCH", {
       op: "intelligent-tiering",
       configs: bucket.intelligentTiering.filter((c) => c.id !== id),
     } satisfies BucketOp);
+    setDeleteBusy(false);
     if (!res.ok) {
       setActionError(res.error ?? "Couldn't delete Intelligent-Tiering configuration.");
       return;
     }
+    setConfirmDelete(null);
     router.refresh();
   }
 
   async function deleteNotification(id: string) {
+    setDeleteBusy(true);
     setActionError(null);
     const res = await send(`/api/s3/buckets/${encodeURIComponent(bucket.name)}`, "PATCH", {
       op: "notifications",
       notifications: bucket.notifications.filter((n) => n.id !== id),
       eventBridge: bucket.eventBridge,
     } satisfies BucketOp);
+    setDeleteBusy(false);
     if (!res.ok) {
       setActionError(res.error ?? "Couldn't delete event notification.");
       return;
     }
+    setConfirmDelete(null);
     router.refresh();
   }
 
@@ -334,7 +342,7 @@ export function BucketPropertiesTab({
                         <button
                           type="button"
                           className={btn}
-                          onClick={() => deleteIntelligentTiering(cfg.id)}
+                          onClick={() => setConfirmDelete({ kind: "it", id: cfg.id })}
                           aria-label={`Delete configuration ${cfg.id}`}
                         >
                           <Trash2 size={14} aria-hidden /> Delete
@@ -431,7 +439,7 @@ export function BucketPropertiesTab({
                         <button
                           type="button"
                           className={btn}
-                          onClick={() => deleteNotification(n.id)}
+                          onClick={() => setConfirmDelete({ kind: "notif", id: n.id })}
                           aria-label={`Delete notification ${n.id}`}
                         >
                           <Trash2 size={14} aria-hidden /> Delete
@@ -629,7 +637,13 @@ export function BucketPropertiesTab({
             )}
             {bucket.website.mode === "host" && bucket.website.routingRules.length > 0 && (
               <KeyValue label="Redirection rules">
-                {bucket.website.routingRules.length} rule{bucket.website.routingRules.length === 1 ? "" : "s"} configured
+                <p>
+                  {bucket.website.routingRules.length} rule{bucket.website.routingRules.length === 1 ? "" : "s"}{" "}
+                  configured
+                </p>
+                <pre className="mt-1.5 max-h-48 overflow-auto rounded-lg border border-line bg-[#f9f9fa] p-2.5 font-mono text-xs text-[#0f141a]">
+                  {JSON.stringify(bucket.website.routingRules, null, 2)}
+                </pre>
               </KeyValue>
             )}
             {bucket.websiteUrl && (
@@ -685,6 +699,40 @@ export function BucketPropertiesTab({
           initial={notifModal.initial}
           onClose={() => setNotifModal(null)}
         />
+      )}
+      {confirmDelete && (
+        <Modal
+          title={
+            confirmDelete.kind === "it"
+              ? `Delete Intelligent-Tiering configuration: ${confirmDelete.id}`
+              : `Delete event notification: ${confirmDelete.id}`
+          }
+          onClose={() => setConfirmDelete(null)}
+          footer={
+            <>
+              <button type="button" className={btn} onClick={() => setConfirmDelete(null)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className={btnPrimary}
+                disabled={deleteBusy}
+                onClick={() =>
+                  confirmDelete.kind === "it"
+                    ? deleteIntelligentTiering(confirmDelete.id)
+                    : deleteNotification(confirmDelete.id)
+                }
+              >
+                {deleteBusy ? "Deleting…" : "Delete"}
+              </button>
+            </>
+          }
+        >
+          <p className="text-sm text-[#414d5c]">
+            Delete {confirmDelete.kind === "it" ? "Intelligent-Tiering configuration" : "event notification"}{" "}
+            <b>{confirmDelete.id}</b> from <b>{bucket.name}</b>?
+          </p>
+        </Modal>
       )}
     </div>
   );

@@ -7,7 +7,38 @@ import type { BatchJobView } from "@/lib/s3-types";
 import { CopyButton, ErrorAlert, KeyValue, Modal, Panel, send } from "@/components/vpc/ui";
 import { btn, btnPrimary, field } from "@/components/vpc/styles";
 import { BatchStatusBadge } from "./BatchJobsList";
-import { dash, formatNumber, objectPageHref, regionLabel, when } from "./format";
+import { dash, formatNumber, objectPageHref, regionLabel, storageClassLabel, when } from "./format";
+
+function describeOperation(op: BatchJobView["operation"]): string {
+  switch (op.type) {
+    case "Copy":
+      return `Copy to s3://${op.destinationBucket}/${op.prefix}${op.storageClass ? ` (storage class: ${storageClassLabel(op.storageClass)})` : ""}`;
+    case "ReplaceTags":
+      return `Replace all tags (${op.tags.map((t) => `${t.key}=${t.value}`).join(", ") || "none"})`;
+    case "DeleteTags":
+      return "Delete all object tags";
+    case "ReplaceAcl":
+      return `Replace ACL with canned ACL "${op.acl}"`;
+    case "Restore":
+      return `Restore archived objects (${op.tier} tier, available for ${op.days} day${op.days === 1 ? "" : "s"})`;
+    case "ObjectLockRetention":
+      return `Set Object Lock retention (${op.mode}, retain until ${when(op.retainUntil)})`;
+    case "ObjectLockLegalHold":
+      return `Set Object Lock legal hold: ${op.legalHold ? "On" : "Off"}`;
+    case "Replicate":
+      return "Replicate existing objects using bucket replication rules";
+  }
+}
+
+function describeManifest(m: BatchJobView["manifest"]): string {
+  if (m.type === "CSV") return `CSV manifest s3://${m.bucket}/${m.key}`;
+  const parts = [`s3://${m.bucket}/${m.prefix || ""}`, `${m.includedVersions} versions`];
+  if (m.storageClasses.length) parts.push(`classes: ${m.storageClasses.map(storageClassLabel).join(", ")}`);
+  if (m.createdAfter) parts.push(`created after ${when(m.createdAfter)}`);
+  if (m.createdBefore) parts.push(`created before ${when(m.createdBefore)}`);
+  if (m.replicationStatus) parts.push(`replication: ${m.replicationStatus}`);
+  return `Generated manifest (${parts.join(" · ")})`;
+}
 
 export function BatchJobDetail({ jobId }: { jobId: string }) {
   const [job, setJob] = useState<BatchJobView | null>(null);
@@ -159,14 +190,10 @@ export function BatchJobDetail({ jobId }: { jobId: string }) {
               </KeyValue>
               <KeyValue label="AWS Region">{regionLabel(job.region)}</KeyValue>
               <KeyValue label="Priority">{job.priority}</KeyValue>
-              <KeyValue label="Operation">{job.operation.type}</KeyValue>
+              <KeyValue label="Operation">{describeOperation(job.operation)}</KeyValue>
               <KeyValue label="Created">{when(job.createdAt)}</KeyValue>
               <KeyValue label="Terminated">{job.terminatedAt ? when(job.terminatedAt) : dash}</KeyValue>
-              <KeyValue label="Manifest">
-                {job.manifest.type === "CSV"
-                  ? `CSV: s3://${job.manifest.bucket}/${job.manifest.key}`
-                  : `Generated: s3://${job.manifest.bucket}/${job.manifest.prefix} (${job.manifest.includedVersions} versions)`}
-              </KeyValue>
+              <KeyValue label="Manifest">{describeManifest(job.manifest)}</KeyValue>
               <KeyValue label="Completion report">
                 {job.report ? (
                   job.reportKey ? (
@@ -222,8 +249,15 @@ export function BatchJobDetail({ jobId }: { jobId: string }) {
           }
         >
           <p className="text-sm text-[#414d5c]">
-            Run Batch Operations job <code className="font-mono">{job.id}</code> (<b>{job.operation.type}</b>) on{" "}
-            <b>{formatNumber(job.progress.total)}</b> object{job.progress.total === 1 ? "" : "s"}?
+            Run Batch Operations job <code className="font-mono">{job.id}</code> (<b>{describeOperation(job.operation)}</b>)
+            {job.progress.total > 0 ? (
+              <>
+                {" "}
+                on <b>{formatNumber(job.progress.total)}</b> object{job.progress.total === 1 ? "" : "s"}?
+              </>
+            ) : (
+              <> using {describeManifest(job.manifest)}?</>
+            )}
           </p>
         </Modal>
       )}

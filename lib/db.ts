@@ -212,6 +212,23 @@ CREATE TABLE IF NOT EXISTS s3_analyzer_archives (
   bucket)
 );
 `;
+// F4.2 access keys. owner_type/owner_name leave room for Phase 6 IAM users;
+// root keys use owner_type 'root' and an empty owner_name.
+const ACCESS_KEY_SCHEMA = `
+CREATE TABLE IF NOT EXISTS access_keys (
+  access_key_id     TEXT PRIMARY KEY,
+  account_id        TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  owner_type        TEXT NOT NULL DEFAULT 'root' CHECK (owner_type IN ('root', 'user')),
+  owner_name        TEXT NOT NULL DEFAULT '',
+  status            TEXT NOT NULL CHECK (status IN ('Active', 'Inactive')),
+  secret_ciphertext TEXT NOT NULL,
+  created_at        INTEGER NOT NULL,
+  last_used_at      INTEGER,
+  last_used_service TEXT,
+  last_used_region  TEXT
+);
+CREATE INDEX IF NOT EXISTS access_keys_owner ON access_keys(account_id, owner_type, owner_name);
+`;
 const globalForDb = globalThis as unknown as { rivanDb?: DatabaseSync };
 
 function open(): DatabaseSync {
@@ -229,6 +246,7 @@ export const db: DatabaseSync = globalForDb.rivanDb ?? (globalForDb.rivanDb = op
 // that cached the connection before a schema change still gets new tables.
 db.exec(SCHEMA);
 db.exec(F4_SCHEMA);
+db.exec(ACCESS_KEY_SCHEMA);
 // Multiple Next workers can initialize the same database concurrently.
 // The schema check and ALTER must hold one write lock to avoid duplicate-column races.
 db.exec("BEGIN IMMEDIATE");

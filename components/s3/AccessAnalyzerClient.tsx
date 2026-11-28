@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { Archive, ArchiveRestore, Globe, RotateCw, ShieldAlert, ShieldCheck, Users } from "lucide-react";
 import type { AccessAnalyzerFinding, BucketOp } from "@/lib/s3-types";
+import { FilterBar } from "@/components/vpc/VpcDetails";
 import { ErrorAlert, Modal, Panel, send, Tabs } from "@/components/vpc/ui";
 import { btn, btnPrimary } from "@/components/vpc/styles";
 import { bucketHref, dash, regionLabel, when } from "./format";
@@ -11,6 +12,7 @@ import { bucketHref, dash, regionLabel, when } from "./format";
 export function AccessAnalyzerClient() {
   const [findings, setFindings] = useState<AccessAnalyzerFinding[]>([]);
   const [statusFilter, setStatusFilter] = useState<"Active" | "Archived">("Active");
+  const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(true);
   const [reloadKey, setReloadKey] = useState(0);
   const [busyBucket, setBusyBucket] = useState<string | null>(null);
@@ -80,7 +82,16 @@ export function AccessAnalyzerClient() {
     load();
   }
 
-  const visible = findings.filter((f) => f.status === statusFilter);
+  const q = query.trim().toLowerCase();
+  const visible = findings.filter(
+    (f) =>
+      f.status === statusFilter &&
+      (!q ||
+        [f.bucket, f.region, f.access, ...f.sharedThrough, ...f.externalAccounts, ...f.publicActions]
+          .join(" ")
+          .toLowerCase()
+          .includes(q)),
+  );
   const publicFindings = visible.filter((f) => f.access === "Public");
   const sharedFindings = visible.filter((f) => f.access === "Shared");
 
@@ -111,6 +122,12 @@ export function AccessAnalyzerClient() {
         ]}
         active={statusFilter}
         onChange={(id) => setStatusFilter(id as "Active" | "Archived")}
+      />
+
+      <FilterBar
+        value={query}
+        onChange={setQuery}
+        placeholder="Find findings by bucket name, Region, account ID, or access source"
       />
 
       {/* Public buckets */}

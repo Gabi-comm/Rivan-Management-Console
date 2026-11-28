@@ -20,7 +20,7 @@ import type { BucketView, ObjectView } from "@/lib/s3-types";
 import { DropdownMenu, type MenuItem } from "@/components/ec2/DropdownMenu";
 import { CopyButton, ErrorAlert, KeyValue, Panel, Tabs } from "@/components/vpc/ui";
 import { btn } from "@/components/vpc/styles";
-import { AclSummaryTable } from "./AclEditor";
+import { AclSummaryTable, aclGrantsPublic } from "./AclEditor";
 import { useOrigin } from "./S3Ui";
 import {
   EditObjectAclModal,
@@ -39,6 +39,7 @@ import {
   DownloadAsModal,
   MoveObjectModal,
   PresignModal,
+  RenameObjectModal,
 } from "./ObjectModals";
 import {
   bucketHref,
@@ -75,6 +76,7 @@ type ModalKind =
   | "download-as"
   | "copy"
   | "move"
+  | "rename"
   | "restore"
   | "storage-class"
   | "encryption"
@@ -106,6 +108,8 @@ export function ObjectOverview({
   const [tab, setTab] = useState("properties");
   const [copied, setCopied] = useState<"uri" | "url" | null>(null);
   const [modal, setModal] = useState<ModalKind>(null);
+  const [versionDeleteTarget, setVersionDeleteTarget] = useState<ObjectView | null>(null);
+  const [versionRestoreTarget, setVersionRestoreTarget] = useState<ObjectView | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const origin = useOrigin();
 
@@ -116,15 +120,18 @@ export function ObjectOverview({
   const isShared = !isOwner;
   const visibleTabs = isShared ? SHARED_TABS : TABS;
   const activeTab = isShared && tab === "permissions" ? "properties" : tab;
-  const isPublic = bucket.access === "Public" && !object.deleteMarker;
+  const aclsDisabled = bucket.objectOwnership === "BucketOwnerEnforced";
+  const objectAclPublic =
+    !aclsDisabled && !bucket.effectiveBlockPublicAccess.ignorePublicAcls && aclGrantsPublic(object.acl);
+  const isPublic = !object.deleteMarker && (bucket.access === "Public" || objectAclPublic);
   const versionParam = explicitVersion ? object.versionId : undefined;
   const unrestored = !object.deleteMarker && !object.readable;
-  const canRestore =
+  const isArchivable =
     !object.deleteMarker &&
     (isArchiveStorageClass(object.storageClass) ||
       object.tieringTier === "ARCHIVE_ACCESS" ||
       object.tieringTier === "DEEP_ARCHIVE_ACCESS");
-  const aclsDisabled = bucket.objectOwnership === "BucketOwnerEnforced";
+  const canRestore = isArchivable && !object.restore?.ongoing;
   const canMakePublicAcl =
     isOwner && !object.deleteMarker && !aclsDisabled && !bucket.effectiveBlockPublicAccess.blockPublicAcls;
 
@@ -170,6 +177,12 @@ export function ObjectOverview({
       disabled: object.deleteMarker || !object.isLatest || unrestored,
       onSelect: () => setModal("move"),
     },
+    {
+      id: "rename",
+      label: "Rename object",
+      disabled: object.deleteMarker || !object.isLatest || unrestored,
+      onSelect: () => setModal("rename"),
+    },
     ...(isOwner
       ? ([
           {
@@ -182,7 +195,7 @@ export function ObjectOverview({
           {
             id: "storage-class",
             label: "Edit storage class",
-            disabled: object.deleteMarker || !object.isLatest,
+            disabled: object.deleteMarker || !object.isLatest || unrestored,
             dividerBefore: true,
             onSelect: () => setModal("storage-class"),
           },
@@ -205,10 +218,16 @@ export function ObjectOverview({
             onSelect: () => setModal("tags"),
           },
           {
+            id: "acl",
+            label: "Edit ACL",
+            disabled: object.deleteMarker || aclsDisabled,
+            dividerBefore: true,
+            onSelect: () => setModal("acl"),
+          },
+          {
             id: "make-public",
             label: "Make public using ACL",
             disabled: !canMakePublicAcl,
-            dividerBefore: true,
             onSelect: () => setModal("make-public"),
           },
           {
@@ -415,7 +434,13 @@ export function ObjectOverview({
               isOwner &&
               object.isLatest &&
               !object.deleteMarker && (
-                <button type="button" className={btn} onClick={() => setModal("storage-class")}>
+                <button
+                  type="button"
+                  className={btn}
+                  disabled={unrestored}
+                  title={unrestored ? "Restore this archived object before changing its storage class." : undefined}
+                  onClick={() => setModal("storage-class")}
+                >
                   Edit
                 </button>
               )
@@ -428,13 +453,19 @@ export function ObjectOverview({
             </div>
           </Panel>
 
-          {(canRestore || object.restore) && (
+          {(isArchivable || object.restore) && (
             <Panel
               title="Restore"
               actions={
                 isOwner &&
-                canRestore && (
-                  <button type="button" className={btn} onClick={() => setModal("restore")}>
+                isArchivable && (
+                  <button
+                    type="button"
+                    className={btn}
+                    disabled={!canRestore}
+                    title={object.restore?.ongoing ? "A restore is already in progress for this object." : undefined}
+                    onClick={() => setModal("restore")}
+                  >
                     Initiate restore
                   </button>
                 )
@@ -651,8 +682,17 @@ export function ObjectOverview({
                   <div>
                     <p className="font-bold">This object may be publicly accessible</p>
                     <p className="mt-1 text-xs leading-relaxed">
-                      Bucket <b>{bucket.name}</b> has status <b>Public</b>. Requests to the Object URL or static
-                      website endpoint can read objects matched by the policy or ACL.
+                      {objectAclPublic && bucket.access !== "Public" ? (
+                        <>
+                          This object&apos;s ACL grants public access and Block Public Access does not ignore public
+                          ACLs.
+                        </>
+                      ) : (
+                        <>
+                          Bucket <b>{bucket.name}</b> has status <b>Public</b>. Requests to the Object URL or static
+                          website endpoint can read objects matched by the policy or ACL.
+                        </>
+                      )}
                     </p>
                   </div>
                 </div>
@@ -766,35 +806,64 @@ export function ObjectOverview({
                         {!v.objectLock.mode && !v.objectLock.legalHold ? dash : ""}
                       </td>
                       <td className="whitespace-nowrap py-2 text-right">
-                        {!v.deleteMarker &&
-                          (v.readable ? (
-                            isOwner ? (
-                              <a
-                                href={objectDownloadUrl(bucket.name, v.key, { versionId: v.versionId })}
-                                download
-                                className="text-xs font-bold text-link hover:underline"
-                              >
-                                Download
-                              </a>
-                            ) : (
+                        <div className="inline-flex items-center gap-3 text-xs">
+                          {!v.deleteMarker &&
+                            (v.readable ? (
+                              <>
+                                <a
+                                  href={objectDownloadUrl(bucket.name, v.key, { versionId: v.versionId, inline: true })}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="font-bold text-link hover:underline"
+                                >
+                                  Open
+                                </a>
+                                {isOwner ? (
+                                  <a
+                                    href={objectDownloadUrl(bucket.name, v.key, { versionId: v.versionId })}
+                                    download
+                                    className="font-bold text-link hover:underline"
+                                  >
+                                    Download
+                                  </a>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      setDownloadError(null);
+                                      const res = await downloadObjectAs(
+                                        objectDownloadUrl(bucket.name, v.key, { versionId: v.versionId }),
+                                        fileName,
+                                      );
+                                      if (!res.ok) setDownloadError(res.error ?? "Couldn't download object.");
+                                    }}
+                                    className="font-bold text-link hover:underline"
+                                  >
+                                    Download
+                                  </button>
+                                )}
+                              </>
+                            ) : isOwner && !v.restore?.ongoing ? (
                               <button
                                 type="button"
-                                onClick={async () => {
-                                  setDownloadError(null);
-                                  const res = await downloadObjectAs(
-                                    objectDownloadUrl(bucket.name, v.key, { versionId: v.versionId }),
-                                    fileName,
-                                  );
-                                  if (!res.ok) setDownloadError(res.error ?? "Couldn't download object.");
-                                }}
-                                className="text-xs font-bold text-link hover:underline"
+                                onClick={() => setVersionRestoreTarget(v)}
+                                className="font-bold text-link hover:underline"
                               >
-                                Download
+                                Restore
                               </button>
-                            )
-                          ) : (
-                            <span className="text-xs text-muted">Archived</span>
-                          ))}
+                            ) : (
+                              <span className="text-muted">
+                                {v.restore?.ongoing ? "Restoring" : "Archived"}
+                              </span>
+                            ))}
+                          <button
+                            type="button"
+                            onClick={() => setVersionDeleteTarget(v)}
+                            className="font-bold text-[#b80000] hover:underline"
+                          >
+                            Delete
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -844,6 +913,17 @@ export function ObjectOverview({
           }}
         />
       )}
+      {modal === "rename" && (
+        <RenameObjectModal
+          bucket={bucket.name}
+          objectKey={object.key}
+          onClose={() => setModal(null)}
+          onRenamed={(newKey) => {
+            router.push(objectPageHref(bucket.name, newKey));
+            router.refresh();
+          }}
+        />
+      )}
       {modal === "restore" && (
         <InitiateRestoreModal
           bucket={bucket.name}
@@ -859,7 +939,10 @@ export function ObjectOverview({
           objectKey={object.key}
           current={object.storageClass}
           onClose={() => setModal(null)}
-          onSaved={() => router.refresh()}
+          onSaved={() => {
+            if (explicitVersion) router.push(objectPageHref(bucket.name, object.key));
+            router.refresh();
+          }}
         />
       )}
       {modal === "encryption" && (
@@ -870,7 +953,10 @@ export function ObjectOverview({
           objectKey={object.key}
           current={object.encryption}
           onClose={() => setModal(null)}
-          onSaved={() => router.refresh()}
+          onSaved={() => {
+            if (explicitVersion) router.push(objectPageHref(bucket.name, object.key));
+            router.refresh();
+          }}
         />
       )}
       {modal === "metadata" && (
@@ -878,7 +964,10 @@ export function ObjectOverview({
           bucket={bucket.name}
           obj={object}
           onClose={() => setModal(null)}
-          onSaved={() => router.refresh()}
+          onSaved={() => {
+            if (explicitVersion) router.push(objectPageHref(bucket.name, object.key));
+            router.refresh();
+          }}
         />
       )}
       {modal === "tags" && (
@@ -941,6 +1030,46 @@ export function ObjectOverview({
           onClose={() => setModal(null)}
           onDeleted={() => {
             router.push(bucketHref(bucket.name, { prefix: parentPrefix || undefined }));
+            router.refresh();
+          }}
+        />
+      )}
+      {versionRestoreTarget && (
+        <InitiateRestoreModal
+          bucket={bucket.name}
+          obj={versionRestoreTarget}
+          versionId={versionRestoreTarget.versionId}
+          onClose={() => setVersionRestoreTarget(null)}
+          onRestored={() => {
+            setVersionRestoreTarget(null);
+            router.refresh();
+          }}
+        />
+      )}
+      {versionDeleteTarget && (
+        <DeleteObjectsModal
+          bucket={bucket.name}
+          items={[
+            {
+              key: versionDeleteTarget.key,
+              versionId: versionDeleteTarget.versionId,
+              deleteMarker: versionDeleteTarget.deleteMarker,
+            },
+          ]}
+          permanent
+          objectLockEnabled={bucket.objectLock.enabled}
+          isOwner={isOwner}
+          onClose={() => setVersionDeleteTarget(null)}
+          onDeleted={() => {
+            const deletedCurrent =
+              (versionDeleteTarget.versionId ?? null) === (object.versionId ?? null) &&
+              versionDeleteTarget.deleteMarker === object.deleteMarker;
+            setVersionDeleteTarget(null);
+            if (deletedCurrent && versions.length <= 1) {
+              router.push(bucketHref(bucket.name, { prefix: parentPrefix || undefined }));
+            } else if (deletedCurrent) {
+              router.push(objectPageHref(bucket.name, object.key));
+            }
             router.refresh();
           }}
         />

@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, type ReactNode } from "react";
-import { AlertTriangle, BarChart3, Check, Copy, Database, FolderOpen, Trash2 } from "lucide-react";
+import { AlertTriangle, ArrowDown, ArrowUp, BarChart3, Check, Copy, Database, FolderOpen, Trash2 } from "lucide-react";
 import type { BucketView, S3Overview } from "@/lib/s3-types";
 import { FilterBar } from "@/components/vpc/VpcDetails";
 import { RefreshButton, useLastUpdated } from "@/components/vpc/VpcList";
@@ -23,6 +23,8 @@ import {
 } from "./format";
 import { copyText } from "@/lib/clipboard";
 
+type BucketSortKey = "name" | "region" | "access" | "createdAt" | "objectCount" | "sizeBytes";
+
 export function BucketList({
   buckets,
   overview,
@@ -33,17 +35,50 @@ export function BucketList({
   currentAccountId?: string;
 }) {
   const [query, setQuery] = useState("");
+  const [regionFilter, setRegionFilter] = useState("");
+  const [sortKey, setSortKey] = useState<BucketSortKey>("createdAt");
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const [selectedName, setSelectedName] = useState<string | null>(null);
   const [copiedArn, setCopiedArn] = useState(false);
   const [modal, setModal] = useState<"empty" | "delete" | null>(null);
   const updated = useLastUpdated();
 
-  const rows = buckets.filter((b) =>
-    [b.name, b.region, b.access, ...b.tags.map((t) => `${t.key}:${t.value}`)]
-      .join(" ")
-      .toLowerCase()
-      .includes(query.toLowerCase()),
+  const distinctRegions = [...new Set(buckets.map((b) => b.region))].sort();
+
+  const filtered = buckets.filter(
+    (b) =>
+      (!regionFilter || b.region === regionFilter) &&
+      [b.name, b.region, b.access, ...b.tags.map((t) => `${t.key}:${t.value}`)]
+        .join(" ")
+        .toLowerCase()
+        .includes(query.toLowerCase()),
   );
+  const rows = [...filtered].sort((a, b) => {
+    const mul = sortDir === "asc" ? 1 : -1;
+    switch (sortKey) {
+      case "name":
+        return a.name.localeCompare(b.name) * mul;
+      case "region":
+        return a.region.localeCompare(b.region) * mul;
+      case "access":
+        return a.access.localeCompare(b.access) * mul;
+      case "objectCount":
+        return (a.objectCount - b.objectCount) * mul;
+      case "sizeBytes":
+        return (a.sizeBytes - b.sizeBytes) * mul;
+      default:
+        return (a.createdAt - b.createdAt) * mul;
+    }
+  });
+
+  function toggleSort(key: BucketSortKey) {
+    if (sortKey === key) {
+      setSortDir((d) => (d === "asc" ? "desc" : "asc"));
+    } else {
+      setSortKey(key);
+      setSortDir(key === "createdAt" || key === "sizeBytes" || key === "objectCount" ? "desc" : "asc");
+    }
+  }
   const selected = buckets.find((b) => b.name === selectedName) ?? null;
   const selectedIsOwner = selected ? isBucketOwner(selected, currentAccountId) : false;
   const selectedNotEmpty = !!selected && (selected.objectCount > 0 || selected.versionCount > 0);
@@ -56,9 +91,10 @@ export function BucketList({
     setTimeout(() => setCopiedArn(false), 1500);
   }
 
-  const columns: [string, (b: BucketView) => ReactNode][] = [
+  const columns: [string, BucketSortKey, (b: BucketView) => ReactNode][] = [
     [
       "Name",
+      "name",
       (b) => (
         <span className="inline-flex items-center gap-2">
           <Link
@@ -76,11 +112,11 @@ export function BucketList({
         </span>
       ),
     ],
-    ["AWS Region", (b) => regionLabel(b.region)],
-    ["Access", (b) => <AccessBadge access={b.access} />],
-    ["Creation date", (b) => when(b.createdAt)],
-    ["Objects", (b) => formatNumber(b.objectCount)],
-    ["Size", (b) => formatBytes(b.sizeBytes)],
+    ["AWS Region", "region", (b) => regionLabel(b.region)],
+    ["Access", "access", (b) => <AccessBadge access={b.access} />],
+    ["Creation date", "createdAt", (b) => when(b.createdAt)],
+    ["Objects", "objectCount", (b) => formatNumber(b.objectCount)],
+    ["Size", "sizeBytes", (b) => formatBytes(b.sizeBytes)],
   ];
 
   return (
@@ -236,8 +272,25 @@ export function BucketList({
           </div>
         )}
 
-        <div className="mt-3">
-          <FilterBar value={query} onChange={setQuery} placeholder="Find buckets by name, Region, or tag" />
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <div className="min-w-[220px] flex-1">
+            <FilterBar value={query} onChange={setQuery} placeholder="Find buckets by name, Region, or tag" />
+          </div>
+          {distinctRegions.length > 1 && (
+            <select
+              aria-label="Filter by AWS Region"
+              className={`${field} w-auto max-w-[240px] py-1.5 text-sm`}
+              value={regionFilter}
+              onChange={(e) => setRegionFilter(e.target.value)}
+            >
+              <option value="">All AWS Regions ({distinctRegions.length})</option>
+              {distinctRegions.map((r) => (
+                <option key={r} value={r}>
+                  {regionLabel(r)}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
 
         <div className="mt-2 overflow-x-auto">
@@ -245,12 +298,24 @@ export function BucketList({
             <thead>
               <tr className="border-b border-[#c6c6cd] text-left">
                 <th className="w-10 py-2 pl-3" aria-label="Select" />
-                {columns.map(([header]) => (
+                {columns.map(([header, key]) => (
                   <th
                     key={header}
                     className="whitespace-nowrap border-l border-line px-3 py-2 font-bold first:border-0"
                   >
-                    {header}
+                    <button
+                      type="button"
+                      onClick={() => toggleSort(key)}
+                      className="inline-flex items-center gap-1 hover:text-link"
+                    >
+                      {header}
+                      {sortKey === key &&
+                        (sortDir === "asc" ? (
+                          <ArrowUp size={13} aria-hidden />
+                        ) : (
+                          <ArrowDown size={13} aria-hidden />
+                        ))}
+                    </button>
                   </th>
                 ))}
               </tr>
@@ -278,7 +343,7 @@ export function BucketList({
                         aria-label={`Select bucket ${b.name}`}
                       />
                     </td>
-                    {columns.map(([header, cell]) => (
+                    {columns.map(([header, , cell]) => (
                       <td key={header} className="whitespace-nowrap px-3 py-2">
                         {cell(b)}
                       </td>
@@ -374,6 +439,12 @@ function EmptyBucketModal({ bucket, onClose }: { bucket: BucketView; onClose: ()
           {bucket.objectCount === 1 ? "" : "s"} ({bucket.versionCount} version{bucket.versionCount === 1 ? "" : "s"},
           {" "}{formatBytes(bucket.sizeBytes)}) and all delete markers. This cannot be undone.
         </p>
+        {bucket.objectLock.enabled && (
+          <p className="mt-1.5 text-xs font-semibold">
+            Object Lock is enabled on this bucket. Object versions protected by active retention or legal hold cannot be
+            deleted and will prevent the bucket from being emptied.
+          </p>
+        )}
       </div>
       <label className="mt-4 block text-sm">
         To confirm deletion, type <b>permanently delete</b> in the field:

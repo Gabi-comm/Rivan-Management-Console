@@ -26,6 +26,9 @@ const array = <T>(v: T | T[] | undefined): T[] => (v === undefined ? [] : Array.
 export const principalValues = (p: Principal | undefined) => (typeof p === "string" ? [p] : array(p?.AWS));
 const ACTIONS = new Set([
   "s3:GetObject",
+  "s3:GetObjectAttributes",
+  "s3:GetObjectVersionAttributes",
+  "s3:DeleteBucket",
   "s3:PutObject",
   "s3:DeleteObject",
   "s3:GetObjectVersion",
@@ -221,11 +224,11 @@ export function parsePolicy(text: string, bucket: string): BucketPolicy {
       )
     )
       fail("Action", "unsupported S3 action.");
-    const base = bucket.startsWith("arn:") ? bucket : `arn:rivan:s3:::${bucket}`;
+    const base = (bucket.startsWith("arn:") ? bucket : `arn:rivan:s3:::${bucket}`).replace(/^arn:aws:/, "arn:rivan:");
     const resources = array(statement.Resource ?? statement.NotResource);
     if (
       !resources.length ||
-      resources.some((r) => typeof r !== "string" || (r !== "*" && r !== base && !r.startsWith(`${base}/`)))
+      resources.some((r) => typeof r !== "string" || (r !== "*" && r.replace(/^arn:aws:/, "arn:rivan:") !== base && !r.replace(/^arn:aws:/, "arn:rivan:").startsWith(`${base}/`)))
     )
       fail("Resource", "must reference this bucket or access point.");
     if (statement.Condition !== undefined) {
@@ -351,11 +354,11 @@ export function policyDecision(
     if (s.NotPrincipal ? principalMatch : !principalMatch) continue;
     const actionMatch = array(s.Action ?? s.NotAction).some((a) => glob(a, action));
     if (s.NotAction ? actionMatch : !actionMatch) continue;
-    const resourceMatch = array(s.Resource ?? s.NotResource).some((r) => glob(r, resource));
+    const resourceMatch = array(s.Resource ?? s.NotResource).some((r) => glob(r.replace(/^arn:aws:/, "arn:rivan:"), resource.replace(/^arn:aws:/, "arn:rivan:")));
     if (s.NotResource ? resourceMatch : !resourceMatch) continue;
     if (
       !Object.entries(s.Condition ?? {}).every(([op, condition]) =>
-        Object.entries(condition).every(([key, value]) => conditionMatches(op, context[key], array(value))),
+        Object.entries(condition).every(([key, value]) => conditionMatches(op, typeof context[key] === "string" ? (context[key] as string).replace(/^arn:aws:/, "arn:rivan:") : context[key], array(value).map(v => typeof v === "string" ? v.replace(/^arn:aws:/, "arn:rivan:") : v))),
       )
     )
       continue;

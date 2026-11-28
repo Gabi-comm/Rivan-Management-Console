@@ -70,7 +70,15 @@ export function InitiateRestoreModal({
     >
       <ErrorAlert message={error} />
       <p className="text-sm text-[#414d5c]">
-        Create a temporary readable copy of archived object <code className="break-all">{obj.key}</code>.
+        {obj.restore && !obj.restore.ongoing && obj.readable ? (
+          <>
+            Extend the temporary restored copy availability for <code className="break-all">{obj.key}</code>.
+          </>
+        ) : (
+          <>
+            Create a temporary readable copy of archived object <code className="break-all">{obj.key}</code>.
+          </>
+        )}
       </p>
 
       <div
@@ -171,6 +179,12 @@ export function EditObjectRetentionModal({
   const [bypassGovernance, setBypassGovernance] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [activeCompliance] = useState(
+    () =>
+      obj.objectLock.mode === "COMPLIANCE" &&
+      obj.objectLock.retainUntil !== null &&
+      obj.objectLock.retainUntil > Date.now(),
+  );
 
   async function submit() {
     setError(null);
@@ -218,11 +232,29 @@ export function EditObjectRetentionModal({
     >
       <ErrorAlert message={error} />
       <div className="space-y-4 text-sm">
+        {activeCompliance && (
+          <div
+            role="note"
+            className="flex items-start gap-2 rounded-lg border-l-4 border-[#d4a017] bg-[#fffce9] px-3.5 py-2.5 text-xs text-[#664900]"
+          >
+            <AlertTriangle size={15} className="mt-0.5 shrink-0" aria-hidden />
+            <p>
+              This version is protected under active <b>Compliance</b> retention. It cannot be removed, switched to
+              Governance, or shortened — you may only extend the retain-until date.
+            </p>
+          </div>
+        )}
         <fieldset className="space-y-2">
           <legend className="font-bold">Object Lock retention</legend>
           <div className="flex gap-6">
-            <label className="flex cursor-pointer items-center gap-2">
-              <input type="radio" name="obj-ret-on" checked={!enabled} onChange={() => setEnabled(false)} />
+            <label className={`flex items-center gap-2 ${activeCompliance ? "text-muted" : "cursor-pointer"}`}>
+              <input
+                type="radio"
+                name="obj-ret-on"
+                disabled={activeCompliance}
+                checked={!enabled}
+                onChange={() => setEnabled(false)}
+              />
               Disable (remove Governance retention)
             </label>
             <label className="flex cursor-pointer items-center gap-2">
@@ -236,10 +268,11 @@ export function EditObjectRetentionModal({
           <>
             <fieldset className="space-y-2 rounded-xl border border-line bg-[#f9f9fa] p-3">
               <legend className="px-1 font-bold">Retention mode</legend>
-              <label className="flex cursor-pointer items-center gap-2">
+              <label className={`flex items-center gap-2 ${activeCompliance ? "text-muted" : "cursor-pointer"}`}>
                 <input
                   type="radio"
                   name="obj-ret-mode"
+                  disabled={activeCompliance}
                   checked={mode === "GOVERNANCE"}
                   onChange={() => setMode("GOVERNANCE")}
                 />

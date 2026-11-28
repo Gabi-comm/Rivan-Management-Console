@@ -197,10 +197,15 @@ export function BucketPermissionsTab({
     const trimmed = corsText.trim();
     if (trimmed) {
       try {
-        const parsed = JSON.parse(trimmed);
-        if (!Array.isArray(parsed)) {
+        const parsed = JSON.parse(trimmed) as unknown;
+        const rules = Array.isArray(parsed)
+          ? parsed
+          : parsed && typeof parsed === "object" && "CORSRules" in parsed
+            ? (parsed as { CORSRules?: unknown }).CORSRules
+            : null;
+        if (!Array.isArray(rules)) {
           setCorsBusy(false);
-          setCorsError("CORS configuration must be a JSON array of rules.");
+          setCorsError('CORS configuration must be a JSON array of rules (or an object with a "CORSRules" array).');
           return;
         }
       } catch {
@@ -490,6 +495,18 @@ export function BucketPermissionsTab({
           />
         </div>
         <div className="mt-3 flex flex-wrap justify-end gap-2">
+          <button
+            type="button"
+            className={btn}
+            disabled={corsBusy}
+            onClick={() => {
+              setCorsText(formatJson(bucket.cors));
+              setCorsError(null);
+              setCorsSaved(false);
+            }}
+          >
+            Reset
+          </button>
           <button
             type="button"
             className={btn}

@@ -118,6 +118,7 @@ docker pull mysql:8.4 && docker pull mariadb:11.4 && docker pull postgres:17
 sudo ufw allow OpenSSH
 sudo ufw allow 80/tcp
 sudo ufw allow 8025/tcp
+sudo ufw allow 9000/tcp        # path-style S3 REST (AWS CLI / SDKs)
 sudo ufw allow 20000:20999/tcp   # public RDS databases
 sudo ufw enable
 ```
@@ -127,6 +128,7 @@ sudo ufw enable
 From any PC on the LAN:
 
 - Console: **http://192.168.1.50**
+- S3 REST: **http://192.168.1.50:9000** (path-style, AWS Signature V4)
 - Verification emails: **http://192.168.1.50:8025** (Mailpit inbox; the sign-up page links to it)
 - RDS: a **public** database is reached at `192.168.1.50:<port>` (the port is on its detail page).
   A **private** one is reached from RivanShell at `rivandb-<id>` with `mysql` or `psql`.
@@ -135,6 +137,24 @@ Optional friendly name: add `192.168.1.50  rivan.console` to `C:\Windows\System3
 on your PCs, then browse to `http://rivan.console`.
 
 ## Operations
+
+Create access keys from **Account menu → Security credentials** (maximum two keys
+per account; the secret is shown once). RivanShell includes AWS CLI v2, with
+`AWS_ENDPOINT_URL_S3=http://s3.rivan.internal:9000` and path-style/SigV4 defaults.
+Run `aws configure` as the shell user using your own key and region. External
+clients use `--endpoint-url http://192.168.1.50:9000`; use this flag for
+`aws s3control` as well. S3 Control clients prefix the endpoint hostname with
+the account ID: for external use, map `rivan.console` and
+`<12-digit-account-id>.rivan.console` to the VM IP and use
+`--endpoint-url http://rivan.console:9000`. RivanShell supplies both internal aliases.
+No credentials are baked into the image.
+
+Compose publishes nginx port 9000 and routes it to the web process's internal
+`S3_REST_PORT=9001`. Keep 9001 internal. nginx preserves the Host port required
+by SigV4 and streams each request, with a 110 MiB body limit; multipart uploads
+can exceed that total size up to `S3_MAX_OBJECT_MB`. Long uploads have one-hour
+proxy timeouts. Back up the effective `S3_MASTER_KEY`/`SESSION_SECRET` alongside
+the volume: it encrypts both object bytes and recoverable access-key secrets.
 
 | Task | Command |
 |------|---------|

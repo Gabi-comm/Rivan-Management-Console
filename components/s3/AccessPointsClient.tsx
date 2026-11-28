@@ -2,8 +2,9 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
-import { Globe, Plus, RotateCw, ShieldCheck } from "lucide-react";
+import { Check, Copy, Globe, Plus, RotateCw, ShieldCheck } from "lucide-react";
 import type { AccessPointView } from "@/lib/s3-types";
+import { copyText } from "@/lib/clipboard";
 import { FilterBar } from "@/components/vpc/VpcDetails";
 import { CopyButton, ErrorAlert } from "@/components/vpc/ui";
 import { btn, btnPrimary } from "@/components/vpc/styles";
@@ -25,6 +26,8 @@ export function AccessPointsClient({
 }) {
   const [items, setItems] = useState<AccessPointView[]>([]);
   const [query, setQuery] = useState("");
+  const [selectedName, setSelectedName] = useState<string | null>(null);
+  const [copied, setCopied] = useState<"arn" | "alias" | null>(null);
   const [loading, setLoading] = useState(true);
   const [reloadKey, setReloadKey] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -68,6 +71,14 @@ export function AccessPointsClient({
       .toLowerCase()
       .includes(query.toLowerCase()),
   );
+  const selected = items.find((ap) => ap.name === selectedName) ?? null;
+
+  function copySelected(kind: "arn" | "alias") {
+    if (!selected) return;
+    copyText(kind === "arn" ? selected.arn : selected.alias);
+    setCopied(kind);
+    setTimeout(() => setCopied(null), 1500);
+  }
 
   return (
     <div className="space-y-5 px-4 pb-10 pt-3 sm:px-6">
@@ -88,6 +99,28 @@ export function AccessPointsClient({
             <button type="button" className={btn} disabled={loading} onClick={load}>
               <RotateCw size={14} className={loading ? "animate-spin" : ""} aria-hidden /> Refresh
             </button>
+            <button type="button" className={btn} disabled={!selected} onClick={() => copySelected("arn")}>
+              {copied === "arn" ? (
+                <>
+                  <Check size={14} className="text-[#00802f]" aria-hidden /> Copied ARN
+                </>
+              ) : (
+                <>
+                  <Copy size={14} aria-hidden /> Copy ARN
+                </>
+              )}
+            </button>
+            <button type="button" className={btn} disabled={!selected} onClick={() => copySelected("alias")}>
+              {copied === "alias" ? (
+                <>
+                  <Check size={14} className="text-[#00802f]" aria-hidden /> Copied alias
+                </>
+              ) : (
+                <>
+                  <Copy size={14} aria-hidden /> Copy alias
+                </>
+              )}
+            </button>
             <button type="button" className={btnPrimary} onClick={() => setCreating(true)}>
               <Plus size={15} aria-hidden /> Create access point
             </button>
@@ -103,6 +136,7 @@ export function AccessPointsClient({
           <table className="w-full min-w-[780px] text-sm">
             <thead>
               <tr className="border-b border-[#c6c6cd] text-left">
+                <th className="w-10 py-2 pl-3" aria-label="Select" />
                 <th className="py-2 pr-4 font-bold">Access point name</th>
                 <th className="py-2 pr-4 font-bold">Alias</th>
                 <th className="py-2 pr-4 font-bold">Bucket name</th>
@@ -114,12 +148,33 @@ export function AccessPointsClient({
               </tr>
             </thead>
             <tbody>
-              {rows.map((ap) => (
-                <tr key={`${ap.region}:${ap.name}`} className="border-b border-line last:border-0">
+              {rows.map((ap) => {
+                const on = ap.name === selectedName;
+                return (
+                <tr
+                  key={`${ap.region}:${ap.name}`}
+                  onClick={() => setSelectedName(on ? null : ap.name)}
+                  className={`cursor-pointer border-b border-line last:border-0 ${
+                    on ? "bg-[#f0f7ff] outline outline-2 -outline-offset-2 outline-link" : "hover:bg-[#f9f9fa]"
+                  }`}
+                >
+                  <td className="py-2 pl-3">
+                    <input
+                      type="radio"
+                      name="selected-access-point"
+                      checked={on}
+                      onChange={() => setSelectedName(ap.name)}
+                      onClick={(e) => e.stopPropagation()}
+                      aria-label={`Select access point ${ap.name}`}
+                    />
+                  </td>
                   <td className="whitespace-nowrap py-2.5 pr-4">
                     <button
                       type="button"
-                      onClick={() => setViewing(ap)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setViewing(ap);
+                      }}
                       className="font-semibold text-link underline hover:text-[#065299]"
                     >
                       {ap.name}
@@ -132,7 +187,11 @@ export function AccessPointsClient({
                     </span>
                   </td>
                   <td className="whitespace-nowrap py-2.5 pr-4">
-                    <Link href={bucketHref(ap.bucket)} className="text-link underline hover:text-[#065299]">
+                    <Link
+                      href={bucketHref(ap.bucket)}
+                      onClick={(e) => e.stopPropagation()}
+                      className="text-link underline hover:text-[#065299]"
+                    >
                       {ap.bucket}
                     </Link>
                   </td>
@@ -154,12 +213,20 @@ export function AccessPointsClient({
                   </td>
                   <td className="whitespace-nowrap py-2.5 pr-4 text-xs text-muted">{when(ap.createdAt)}</td>
                   <td className="whitespace-nowrap py-2.5 text-right">
-                    <button type="button" className={btn} onClick={() => setViewing(ap)}>
+                    <button
+                      type="button"
+                      className={btn}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setViewing(ap);
+                      }}
+                    >
                       View / Edit
                     </button>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
 

@@ -172,7 +172,7 @@ Short version:
    cp .env.example .env
    sed -i "s/^SESSION_SECRET=.*/SESSION_SECRET=$(openssl rand -hex 32)/" .env
    docker compose up -d --build
-   sudo ufw allow 80/tcp && sudo ufw allow 8025/tcp
+   sudo ufw allow 80/tcp && sudo ufw allow 8025/tcp && sudo ufw allow 9000/tcp
    ```
 5. Browse to **http://192.168.1.50** (console) and **http://192.168.1.50:8025** (mail inbox).
 
@@ -191,6 +191,8 @@ Set in `.env` (copy from [.env.example](.env.example)):
 | `S3_MAX_PART_MB` | `100` | Single PUT / multipart part limit in MiB, capped at 100, below nginx `110m`. |
 | `S3_MASTER_KEY` | derived from `SESSION_SECRET` | Master secret for per-file AES-256-CTR keys; generate with `openssl rand -hex 32`. |
 | `S3_RESTORE_SCALE` | `1` | Positive multiplier for lab restore delays. |
+| `S3_REST_PORT` | `9001` | Internal S3 REST listener; nginx publishes `:9000`. Set to `0` to disable. |
+| `S3_REST_HOST` | `0.0.0.0` | Bind address for the internal REST listener. |
 | `S3_ACCOUNT_QUOTA_MB` | `1024` | Per-account quota in MiB, including all noncurrent versions. |
 | `RDS_AGENT_URL` | *(empty locally)* | Internal RDS agent; Compose sets `http://rds-agent:4100`. Empty means simulated RDS. |
 | `SMTP_HOST` / `SMTP_PORT` | `localhost` / `1025` | Mail server. In Docker: `mailpit` / `1025`. |
@@ -490,5 +492,48 @@ replicas never replicate again. Billing applies class minimum sizes and duration
 
 Migration uses guarded additive `encrypted` and `details` columns plus F4 tables.
 Old JSON defaults to BucketOwnerEnforced and SSE-S3; legacy lifecycle rules convert
-to v2 filters/actions on read. No bytes migrate in place. Wave 2 REST XML/SigV4,
-access keys and port 9000 remain separate work.
+to v2 filters/actions on read. No bytes migrate in place.
+
+### AWS CLI and S3 REST
+
+The path-style endpoint is `http://<vm-ip>:9000`. nginx preserves the original Host
+and request bytes and streams to the web process on internal port 9001. For local
+`npm run dev`, use `http://localhost:9001` directly. The existing `/s3/**`
+links and console APIs continue to work.
+
+Create an access key under **Account menu → Security credentials**. Each root
+account can have two active/inactive keys total. Download the secret when it is
+created; list responses never include it. Deactivate or delete keys on that page.
+Secrets are encrypted with AES-256-GCM using the configured S3/session master key;
+back up that key together with the database and object bytes.
+
+RivanShell includes AWS CLI v2 and defaults to `http://s3.rivan.internal:9000`
+with path-style addressing. Run `aws configure` with your own access key, secret,
+and bucket region. Credentials stay in that account's persistent shell home.
+For an external workstation:
+
+```bash
+aws configure
+aws configure set default.s3.addressing_style path
+aws configure set default.s3.signature_version s3v4
+export AWS_ENDPOINT_URL_S3=http://192.168.1.50:9000
+aws s3 mb s3://example-bucket --region ap-southeast-1
+aws s3 cp ./example.txt s3://example-bucket/example.txt
+aws s3 ls s3://example-bucket/
+aws s3 sync ./folder s3://example-bucket/folder/
+aws s3 presign s3://example-bucket/example.txt --expires-in 300
+aws s3api get-bucket-versioning --bucket example-bucket
+```
+
+Use `--endpoint-url http://<vm-ip>:9000` explicitly for `aws s3control`, or set
+`AWS_ENDPOINT_URL_S3_CONTROL`. S3 Control SDKs prefix the endpoint hostname with
+the 12-digit account ID. Use a hostname (for example `rivan.console`) and resolve
+both `rivan.console` and `<account-id>.rivan.console` to the VM's address in DNS
+or the client's hosts file. RivanShell supplies both internal aliases automatically.
+S3 Control serves account Public Access Block, access points and Batch Operations.
+Policies accept both `arn:aws:` and `arn:rivan:` resources.
+SigV4 header/query authentication supports signed hashes, unsigned payloads, and
+signed/unsigned aws-chunked uploads with checksum trailers. Bucket/object XML
+configuration APIs use the same authorization, Object Lock and storage paths as
+the console. See the [REST operation checklist](docs/workorders/F4.2-REST-CHECKLIST.md)
+for tested operations and explicit compatibility limits.

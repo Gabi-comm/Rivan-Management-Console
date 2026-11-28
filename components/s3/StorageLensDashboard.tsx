@@ -206,36 +206,40 @@ export function StorageLensDashboard({
         </Panel>
 
         <Panel title="Storage by storage class">
-          {overview.byStorageClass.length === 0 ? (
-            <p className="py-6 text-center text-sm text-muted">No objects stored yet.</p>
-          ) : (
-            <div className="mt-2 space-y-3">
-              {overview.byStorageClass.map((c, idx) => {
-                const pctOfTotal = overview.totalBytes > 0 ? (c.bytes / overview.totalBytes) * 100 : 0;
-                const barWidth = c.bytes > 0 ? Math.max(4, (c.bytes / maxClassBytes) * 100) : 0;
-                return (
-                  <div key={c.storageClass}>
-                    <div className="flex flex-wrap items-baseline justify-between gap-2 text-sm">
-                      <span className="font-medium text-[#0f141a]">{storageClassLabel(c.storageClass)}</span>
-                      <span className="text-xs text-muted">
-                        {formatNumber(c.objects)} {c.objects === 1 ? "object" : "objects"} ·{" "}
-                        <b className="text-[#0f141a]">{formatBytes(c.bytes)}</b> ({pctOfTotal.toFixed(1)}%)
-                      </span>
+          {(() => {
+            const activeClasses = overview.byStorageClass.filter((c) => c.objects > 0 || c.bytes > 0);
+            if (activeClasses.length === 0) {
+              return <p className="py-6 text-center text-sm text-muted">No objects stored yet.</p>;
+            }
+            return (
+              <div className="mt-2 space-y-3">
+                {activeClasses.map((c, idx) => {
+                  const pctOfTotal = overview.totalBytes > 0 ? (c.bytes / overview.totalBytes) * 100 : 0;
+                  const barWidth = c.bytes > 0 ? Math.max(4, (c.bytes / maxClassBytes) * 100) : 0;
+                  return (
+                    <div key={c.storageClass}>
+                      <div className="flex flex-wrap items-baseline justify-between gap-2 text-sm">
+                        <span className="font-medium text-[#0f141a]">{storageClassLabel(c.storageClass)}</span>
+                        <span className="text-xs text-muted">
+                          {formatNumber(c.objects)} {c.objects === 1 ? "object" : "objects"} ·{" "}
+                          <b className="text-[#0f141a]">{formatBytes(c.bytes)}</b> ({pctOfTotal.toFixed(1)}%)
+                        </span>
+                      </div>
+                      <div className="mt-1 h-2.5 w-full overflow-hidden rounded-full bg-[#e9ebed]">
+                        <div
+                          className="h-full rounded-full"
+                          style={{
+                            width: `${barWidth}%`,
+                            backgroundColor: CHART_COLORS[(idx + 1) % CHART_COLORS.length],
+                          }}
+                        />
+                      </div>
                     </div>
-                    <div className="mt-1 h-2.5 w-full overflow-hidden rounded-full bg-[#e9ebed]">
-                      <div
-                        className="h-full rounded-full"
-                        style={{
-                          width: `${barWidth}%`,
-                          backgroundColor: CHART_COLORS[(idx + 1) % CHART_COLORS.length],
-                        }}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+                  );
+                })}
+              </div>
+            );
+          })()}
         </Panel>
       </div>
 

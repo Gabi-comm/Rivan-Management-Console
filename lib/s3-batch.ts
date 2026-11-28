@@ -201,7 +201,7 @@ async function runJobs(account: Account): Promise<BatchJobView[]> {
               op = { op: "tags", ...base, tags: operation.tags };
               break;
             case "DeleteTags":
-              op = { op: "tags", ...base, tags: [] };
+              op = { op: "tags", ...base, tags: [], delete: true };
               break;
             case "ReplaceAcl":
               op = { op: "acl", ...base, acl: operation.acl };
@@ -210,7 +210,7 @@ async function runJobs(account: Account): Promise<BatchJobView[]> {
               op = { op: "restore", ...base, days: operation.days, tier: operation.tier };
               break;
             case "ObjectLockRetention":
-              op = { op: "retention", ...base, mode: operation.mode, retainUntil: operation.retainUntil };
+              op = { op: "retention", ...base, mode: operation.mode, retainUntil: operation.retainUntil, bypassGovernanceRetention: operation.bypassGovernanceRetention };
               break;
             case "ObjectLockLegalHold":
               op = { op: "legal-hold", ...base, legalHold: operation.legalHold };

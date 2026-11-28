@@ -102,6 +102,8 @@ export function UploadPropertiesSection({
   onLockRetainUntilChange,
   lockLegalHold,
   onLockLegalHoldChange,
+  doNotOverwrite,
+  onDoNotOverwriteChange,
   tags,
   onTagsChange,
   metadata,
@@ -126,6 +128,8 @@ export function UploadPropertiesSection({
   onLockRetainUntilChange: (v: string) => void;
   lockLegalHold: "" | "ON" | "OFF";
   onLockLegalHoldChange: (v: "" | "ON" | "OFF") => void;
+  doNotOverwrite: boolean;
+  onDoNotOverwriteChange: (v: boolean) => void;
   tags: Tag[];
   onTagsChange: (v: Tag[]) => void;
   metadata: UploadMetaRow[];
@@ -234,9 +238,31 @@ export function UploadPropertiesSection({
                     value={checksumExpected}
                     onChange={(e) => onChecksumExpectedChange(e.target.value)}
                   />
+                  <span className="mt-0.5 block text-[11px] font-normal text-muted">
+                    Single PUT uses base64; multipart uploads verify composite format (<code>base64-parts</code>).
+                  </span>
                 </label>
               )}
             </div>
+          </div>
+
+          <div className="border-t border-line pt-4">
+            <h3 className="font-bold">Conditional write</h3>
+            <label className="mt-2 flex cursor-pointer items-start gap-2 text-xs sm:text-sm">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                disabled={uploading}
+                checked={doNotOverwrite}
+                onChange={(e) => onDoNotOverwriteChange(e.target.checked)}
+              />
+              <span>
+                <span className="font-medium">Do not overwrite existing objects</span>{" "}
+                <span className="text-muted">
+                  (sends <code>If-None-Match: *</code>; fails with HTTP 412 if the destination key already exists)
+                </span>
+              </span>
+            </label>
           </div>
 
           {isOwner && bucket.objectLock.enabled && (

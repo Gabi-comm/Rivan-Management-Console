@@ -41,7 +41,7 @@ Status legend: ✅ done (Phases 1–5) · 🔜 planned (later phase)
 | Disk | 30 GB |
 | Network adapter | **Bridged** (Replicate physical network connection state) |
 | IP | **Static IPv4** set with netplan, outside the router's DHCP range |
-| Open ports | 22 (SSH), **80** (console), **8025** (Mailpit inbox), **20000–20999** (public RDS databases) |
+| Open ports | 22 (SSH), **80** (console), **9000** (S3 REST), **8025** (Mailpit inbox), **20000–20999** (public RDS databases) |
 | Software | Docker Engine 24+ with the Compose plugin, Git, OpenSSL |
 
 ### 2.3 Docker services
@@ -197,6 +197,10 @@ Status legend: ✅ done (Phases 1–5) · 🔜 planned (later phase)
 | FR-B16 | Lifecycle v2 migration, replication and scheduled CSV inventory | ✅ F4 |
 | FR-B17 | Access logging, notification/EventBridge history and request metrics | ✅ F4 |
 | FR-B18 | Batch Operations, completion reports and Access Analyzer findings | ✅ F4 |
+| FR-B19 | Root access keys (maximum two), one-time secret display, AES-256-GCM secret storage and lifecycle/last-use management | Implemented F4.2 |
+| FR-B20 | Path-style S3 REST on nginx :9000 → internal :9001, SigV4 header/query authentication and streaming payload/checksum modes | Implemented F4.2 |
+| FR-B21 | S3 XML core, multipart and bucket/object configuration APIs; S3 Control account BPA and access points | Implemented; limits in docs/workorders/F4.2-REST-CHECKLIST.md |
+| FR-B22 | AWS CLI v2 in RivanShell, account-local credentials, internal endpoint and path-style/SigV4 defaults | Implemented F4.2; Docker image execution requires Docker |
 | FR-X1 | Resources are scoped to the selected region (the S3 bucket list spans regions while each bucket keeps its region); billable resources have meters for cost and running services | ✅ VPC + EC2 + RDS + S3 |
 | FR-E2 | **EC2 Elastic IPs**: associate an Elastic IP with an instance (kept through stop/start, released on termination) and disassociate it | ✅ |
 | FR-X2 | A VPC, subnet or security group can't be deleted while an EC2 instance, DB instance or RDS proxy uses it; DB snapshots outlive the VPC | ✅ |
