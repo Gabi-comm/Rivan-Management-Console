@@ -6,6 +6,8 @@ The goal: one Ubuntu Server VM with its own IP on your LAN, so any browser on th
 ```
 Your PC / any LAN device ──http://192.168.1.50──▶ Nginx :80 ─┬─▶ web (Next.js :3000) ─▶ SQLite volume
                                                              ├─▶ /shell/ ─▶ shell-gateway :4000 ─▶ rivanshell-<id> containers
+                                                             └─▶ (web) ─▶ rds-agent :4100 ─▶ rivandb-<id> MySQL/MariaDB/PostgreSQL
+                          ──<vm-ip>:20000-20999──▶ public RDS databases
                           ──http://192.168.1.50:8025──▶ Mailpit (verification emails)
 ```
 
@@ -81,10 +83,17 @@ Leave `MAIL_INBOX_URL` and `SHELL_WS_URL` empty. The app works them out from the
 
 ```bash
 docker compose up -d --build
-docker compose ps          # nginx, web, shell-gateway, mailpit should be "running"
+docker compose ps          # nginx, web, shell-gateway, rds-agent, mailpit should be "running"
 ```
 
 The first build takes a few minutes (it also builds the `rivan/shell:ubuntu` image for RivanShell).
+
+Optional but recommended: download the database images now. Otherwise the first database of each
+engine waits for the download and may time out before it becomes healthy.
+
+```bash
+docker pull mysql:8.4 && docker pull mariadb:11.4 && docker pull postgres:17
+```
 
 ## 6. Open the firewall
 
@@ -92,6 +101,7 @@ The first build takes a few minutes (it also builds the `rivan/shell:ubuntu` ima
 sudo ufw allow OpenSSH
 sudo ufw allow 80/tcp
 sudo ufw allow 8025/tcp
+sudo ufw allow 20000:20999/tcp   # public RDS databases
 sudo ufw enable
 ```
 
@@ -101,6 +111,8 @@ From any PC on the LAN:
 
 - Console: **http://192.168.1.50**
 - Verification emails: **http://192.168.1.50:8025** (Mailpit inbox; the sign-up page links to it)
+- RDS: a **public** database is reached at `192.168.1.50:<port>` (the port is on its detail page).
+  A **private** one is reached from RivanShell at `rivandb-<id>` with `mysql` or `psql`.
 
 Optional friendly name: add `192.168.1.50  rivan.console` to `C:\Windows\System32\drivers\etc\hosts`
 on your PCs, then browse to `http://rivan.console`.
@@ -109,10 +121,11 @@ on your PCs, then browse to `http://rivan.console`.
 
 | Task | Command |
 |------|---------|
-| Logs | `docker compose logs -f web` (or `shell-gateway`, `nginx`) |
+| Logs | `docker compose logs -f web` (or `shell-gateway`, `rds-agent`, `nginx`) |
 | Update after `git pull` | `docker compose up -d --build` |
 | Back up accounts | `docker run --rm -v rivan-management-console_rivan-data:/data -v $PWD:/b alpine cp /data/rivan.db /b/` |
 | List RivanShell containers | `docker ps --filter label=rivan.role=shell` |
+| List RDS database containers | `docker ps --filter name=rivandb-` |
 | Stop everything | `docker compose down` (data volume is kept) |
 
 ## Security notes (lab use)
@@ -124,4 +137,6 @@ on your PCs, then browse to `http://rivan.console`.
   accepts 60-second tokens signed with `SESSION_SECRET` and only starts containers from the fixed
   `rivan/shell:ubuntu` image (non-root, no capabilities, 256 MB, 0.5 CPU, 128 processes).
   Keep `SESSION_SECRET` private.
+- **The RDS agent also mounts the Docker socket.** It has no published port; only the web
+  service reaches it, with 60-second tokens signed with `SESSION_SECRET`.
 - The site is plain HTTP. If you add TLS later, set `COOKIE_SECURE=true` in `.env`.

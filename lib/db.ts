@@ -103,7 +103,7 @@ CREATE INDEX IF NOT EXISTS ec2_resources_account ON ec2_resources(account_id, re
 const globalForDb = globalThis as unknown as { rivanDb?: DatabaseSync };
 
 function open(): DatabaseSync {
-  const file = resolve(process.env.DATABASE_PATH || "./data/rivan.db");
+  const file = resolve(/*turbopackIgnore: true*/ process.env.DATABASE_PATH || "./data/rivan.db");
   mkdirSync(dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
   db.exec("PRAGMA busy_timeout = 5000");

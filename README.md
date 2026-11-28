@@ -304,7 +304,7 @@ docker-compose.yml          Full stack
 | 1 | Landing, sign-up, sign-in, Console Home, header, RivanShell, cost engine, VMware deploy | ✅ Done |
 | 2 | **VPC**: CIDR, subnets, route tables, Internet/NAT gateways, security groups | ✅ Done |
 | 3 | **EC2**: launch wizard, instance types, AMIs, key pairs, start/stop/terminate | ✅ Done |
-| 4 | **RDS**: MySQL/PostgreSQL instances in private subnets | Planned |
+| 4 | **RDS**: MySQL/MariaDB/PostgreSQL instances, snapshots, backups; CloudWatch for RDS | ✅ Done |
 | 5 | **S3**: buckets and objects with real storage (MinIO) | Planned |
 
 Billable resources write `resources` rows, so cost, forecast and running-service notifications reflect
