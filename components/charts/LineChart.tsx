@@ -14,6 +14,8 @@ export function LineChart({
   max,
   height = 180,
   utc = false,
+  xAxis = "time",
+  integerY = false,
   empty = "No data points yet. Metrics are collected once a minute.",
 }: {
   series: Series[];
@@ -21,6 +23,8 @@ export function LineChart({
   max?: number;
   height?: number;
   utc?: boolean;
+  xAxis?: "time" | "date";
+  integerY?: boolean;
   empty?: string;
 }) {
   const [hover, setHover] = useState<number | null>(null);
@@ -31,14 +35,40 @@ export function LineChart({
   }
   const W = 600;
   const H = height;
-  const pad = { l: 44, r: 10, t: 10, b: 24 };
+  const pad = { l: unit.length > 1 ? 52 : 44, r: 10, t: 10, b: 24 };
   const t0 = Math.min(...all.map((p) => p.t));
   const t1 = Math.max(...all.map((p) => p.t));
-  const yMax = max ?? Math.max(1, ...all.map((p) => p.v)) * 1.15;
+  let yMax: number;
+  let ticks: number[];
+  if (integerY) {
+    const rawMax = max ?? Math.max(0, ...all.map((p) => p.v));
+    if (max !== undefined) {
+      yMax = Math.max(1, Math.ceil(max));
+      const step = Math.max(1, Math.ceil(yMax / 4));
+      ticks = [];
+      for (let v = 0; v < yMax; v += step) ticks.push(v);
+      if (ticks.at(-1) !== yMax) ticks.push(yMax);
+    } else if (rawMax <= 0) {
+      yMax = 4;
+      ticks = [0, 1, 2, 3, 4];
+    } else if (rawMax <= 3) {
+      yMax = Math.ceil(rawMax) + 1;
+      ticks = Array.from({ length: yMax + 1 }, (_, i) => i);
+    } else {
+      const step = Math.ceil(Math.ceil(rawMax * 1.15) / 4);
+      yMax = step * 4;
+      ticks = [0, step, step * 2, step * 3, yMax];
+    }
+  } else {
+    yMax = max ?? Math.max(1, ...all.map((p) => p.v)) * 1.15;
+    ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => yMax * f);
+  }
   const x = (t: number) => pad.l + ((t - t0) / Math.max(1, t1 - t0)) * (W - pad.l - pad.r);
   const y = (v: number) => pad.t + (1 - v / yMax) * (H - pad.t - pad.b);
-  const fmt = (t: number) => new Date(t).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: utc ? "UTC" : undefined });
-  const ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => yMax * f);
+  const fmt = (t: number) =>
+    xAxis === "date"
+      ? new Date(t).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: utc ? "UTC" : undefined })
+      : new Date(t).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: utc ? "UTC" : undefined });
   const hoverT = hover === null ? null : t0 + ((hover - pad.l) / (W - pad.l - pad.r)) * (t1 - t0);
   const nearest = (s: Series) =>
     hoverT === null ? null : s.points.reduce((a, b) => (Math.abs(b.t - hoverT) < Math.abs(a.t - hoverT) ? b : a), s.points[0]);
@@ -63,12 +93,21 @@ export function LineChart({
           <g key={v}>
             <line x1={pad.l} x2={W - pad.r} y1={y(v)} y2={y(v)} stroke="#e9ebed" />
             <text x={pad.l - 6} y={y(v) + 4} textAnchor="end" fontSize="10" fill="#656871">
-              {v >= 100 ? v.toFixed(0) : v.toFixed(1)}{unit}
+              {integerY ? Math.round(v).toLocaleString() : v >= 100 ? v.toFixed(0) : v.toFixed(1)}{unit}
             </text>
           </g>
         ))}
-        {[t0, (t0 + t1) / 2, t1].map((t) => (
-          <text key={t} x={x(t)} y={H - 6} textAnchor="middle" fontSize="10" fill="#656871">{fmt(t)}</text>
+        {[t0, (t0 + t1) / 2, t1].map((t, idx) => (
+          <text
+            key={idx}
+            x={x(t)}
+            y={H - 6}
+            textAnchor={xAxis === "date" ? (idx === 0 ? "start" : idx === 2 ? "end" : "middle") : "middle"}
+            fontSize="10"
+            fill="#656871"
+          >
+            {fmt(t)}
+          </text>
         ))}
         <g clipPath={`url(#${clip})`}>
           {series.map((s) => (
@@ -92,8 +131,8 @@ export function LineChart({
           return (
             <span key={s.label} className="inline-flex items-center gap-1.5">
               <span className="h-2 w-3 rounded-sm" style={{ background: s.color }} />
-              {s.label}: <b>{n.v.toFixed(1)}{unit}</b>
-              <span className="text-muted">at {fmt(n.t)}</span>
+              {s.label}: <b>{integerY ? Math.round(n.v).toLocaleString() : n.v.toFixed(1)}{unit}</b>
+              <span className="text-muted">{xAxis === "date" ? "on" : "at"} {fmt(n.t)}</span>
             </span>
           );
         })}

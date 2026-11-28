@@ -97,10 +97,12 @@ export function VpcTabs({
   vpc,
   withDetails,
   initialTab,
+  s3Buckets = [],
 }: {
   vpc: VpcView;
   withDetails?: boolean;
   initialTab?: string;
+  s3Buckets?: { name: string; region: string }[];
 }) {
   const tabs = withDetails ? TAB_LIST : TAB_LIST.slice(1);
   const [tab, setTab] = useState(initialTab && tabs.some((t) => t.id === initialTab) ? initialTab : tabs[0].id);
@@ -115,7 +117,7 @@ export function VpcTabs({
         )}
         {tab === "map" && <ResourceMapTab vpc={vpc} />}
         {tab === "cidrs" && <CidrsTab vpc={vpc} />}
-        {tab === "flow-logs" && <FlowLogsTab vpc={vpc} />}
+        {tab === "flow-logs" && <FlowLogsTab vpc={vpc} s3Buckets={s3Buckets} />}
         {tab === "tags" && <TagsTab vpc={vpc} />}
         {tab === "related" && <RelatedTab vpc={vpc} />}
         {tab === "integrations" && <IntegrationsTab vpc={vpc} />}
@@ -230,7 +232,7 @@ function EditCidrsModal({ vpc, onClose }: { vpc: VpcView; onClose: () => void })
 
 /* ---------------- Flow logs ---------------- */
 
-function FlowLogsTab({ vpc }: { vpc: VpcView }) {
+function FlowLogsTab({ vpc, s3Buckets }: { vpc: VpcView; s3Buckets: { name: string; region: string }[] }) {
   const router = useRouter();
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
@@ -325,12 +327,20 @@ function FlowLogsTab({ vpc }: { vpc: VpcView }) {
           {rows.length === 0 && <p className="py-4 text-center text-sm text-muted">No flow logs found</p>}
         </div>
       </Panel>
-      {creating && <CreateFlowLogModal vpc={vpc} onClose={() => setCreating(false)} />}
+      {creating && <CreateFlowLogModal vpc={vpc} s3Buckets={s3Buckets} onClose={() => setCreating(false)} />}
     </>
   );
 }
 
-function CreateFlowLogModal({ vpc, onClose }: { vpc: VpcView; onClose: () => void }) {
+function CreateFlowLogModal({
+  vpc,
+  s3Buckets,
+  onClose,
+}: {
+  vpc: VpcView;
+  s3Buckets: { name: string; region: string }[];
+  onClose: () => void;
+}) {
   const router = useRouter();
   const [form, setForm] = useState({
     name: "",
@@ -394,20 +404,90 @@ function CreateFlowLogModal({ vpc, onClose }: { vpc: VpcView; onClose: () => voi
         <fieldset>
           <legend className="text-sm font-bold">Destination</legend>
           <div className="mt-1 flex flex-wrap gap-4">
-            {radio("destinationType", "rivan-logs", "Send to Rivan Logs")}
-            {radio("destinationType", "s3", "Send to an S3 bucket")}
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="radio"
+                checked={form.destinationType === "rivan-logs"}
+                onChange={() => {
+                  setForm((f) => ({ ...f, destinationType: "rivan-logs", destinationName: "" }));
+                  setErrors({});
+                }}
+              />{" "}
+              Send to Rivan Logs
+            </label>
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="radio"
+                checked={form.destinationType === "s3"}
+                onChange={() => {
+                  setForm((f) => ({
+                    ...f,
+                    destinationType: "s3",
+                    destinationName: s3Buckets[0]?.name ?? "",
+                  }));
+                  setErrors({});
+                }}
+              />{" "}
+              Send to an S3 bucket
+            </label>
           </div>
         </fieldset>
-        <label className="block text-sm font-bold">
-          {form.destinationType === "s3" ? "S3 bucket name" : "Destination log group"}
-          <input
-            className={`${field} mt-1 font-normal ${errors.destinationName ? fieldError : ""}`}
-            value={form.destinationName}
-            onChange={(e) => set("destinationName", e.target.value)}
-            placeholder={form.destinationType === "s3" ? "my-flow-log-bucket" : "/rivan/vpc/flow-logs"}
-          />
-          {errors.destinationName && <span className="mt-1 block font-normal text-[#db0000]">{errors.destinationName}</span>}
-        </label>
+        {form.destinationType === "s3" ? (
+          <div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor="flow-log-s3-bucket" className="text-sm font-bold">
+                S3 bucket
+              </label>
+              <Link href="/console/s3/buckets/create" className="text-xs font-bold text-link hover:underline">
+                Create bucket
+              </Link>
+            </div>
+            <select
+              id="flow-log-s3-bucket"
+              className={`${field} mt-1 ${errors.destinationName ? fieldError : ""}`}
+              value={form.destinationName}
+              onChange={(e) => set("destinationName", e.target.value)}
+            >
+              {s3Buckets.length === 0 ? (
+                <option value="">No S3 buckets available</option>
+              ) : (
+                <>
+                  <option value="">Select an S3 bucket</option>
+                  {s3Buckets.map((b) => (
+                    <option key={b.name} value={b.name}>
+                      {b.name} ({b.region})
+                    </option>
+                  ))}
+                </>
+              )}
+            </select>
+            {errors.destinationName && (
+              <span className="mt-1 block text-xs text-[#db0000]">{errors.destinationName}</span>
+            )}
+            {s3Buckets.length === 0 && (
+              <p className="mt-1 text-xs text-muted">
+                No buckets found.{" "}
+                <Link href="/console/s3/buckets/create" className="text-link underline">
+                  Create a bucket
+                </Link>{" "}
+                to send flow logs to Amazon S3.
+              </p>
+            )}
+          </div>
+        ) : (
+          <label className="block text-sm font-bold">
+            Destination log group
+            <input
+              className={`${field} mt-1 font-normal ${errors.destinationName ? fieldError : ""}`}
+              value={form.destinationName}
+              onChange={(e) => set("destinationName", e.target.value)}
+              placeholder="/rivan/vpc/flow-logs"
+            />
+            {errors.destinationName && (
+              <span className="mt-1 block font-normal text-[#db0000]">{errors.destinationName}</span>
+            )}
+          </label>
+        )}
       </div>
     </Modal>
   );

@@ -426,6 +426,16 @@ async function route(req, res) {
     fs.rmSync(snapFile(id), { force: true });
     return send(res, 200, { ok: true });
   }
+  if (root === "snapshots" && id && !sub && m === "GET") {
+    if (!SNAP.test(id)) throw new BadRequest("bad snapshot id");
+    const file = snapFile(id);
+    let stat;
+    try { stat = await fs.promises.stat(file); }
+    catch (err) { if (err.code === "ENOENT") return send(res, 404, { error: "snapshot dump not found" }); throw err; }
+    res.writeHead(200, { "Content-Type": "application/gzip", "Content-Length": stat.size });
+    await pipeline(fs.createReadStream(file), res);
+    return;
+  }
   if (root !== "instances") return send(res, 404, { error: "not found" });
 
   if (!id && m === "POST") {
@@ -482,6 +492,8 @@ async function route(req, res) {
 http
   .createServer((req, res) => {
     route(req, res).catch((err) => {
+      // A dump stream can fail after headers are sent (including client aborts).
+      if (res.headersSent || res.destroyed) { res.destroy(err); return; }
       if (err instanceof BadRequest || err instanceof SyntaxError) return send(res, 400, { error: err.message });
       log("error", req.method, req.url, err.message);
       send(res, 500, { error: err.message });

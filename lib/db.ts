@@ -98,6 +98,54 @@ CREATE TABLE IF NOT EXISTS ec2_resources (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ec2_resources_account ON ec2_resources(account_id, region, type);
+
+CREATE TABLE IF NOT EXISTS s3_buckets (
+  name TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  region TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  data TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS s3_buckets_account ON s3_buckets(account_id);
+CREATE TABLE IF NOT EXISTS s3_objects (
+  id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  bucket TEXT NOT NULL REFERENCES s3_buckets(name),
+  key TEXT NOT NULL,
+  version_id TEXT,
+  is_latest INTEGER NOT NULL,
+  delete_marker INTEGER NOT NULL DEFAULT 0,
+  size INTEGER NOT NULL,
+  etag TEXT NOT NULL,
+  content_type TEXT NOT NULL,
+  storage_class TEXT NOT NULL,
+  metadata TEXT NOT NULL DEFAULT '{}',
+  tags TEXT NOT NULL DEFAULT '[]',
+  file_id TEXT,
+  created_at INTEGER NOT NULL,
+  noncurrent_since INTEGER
+);
+CREATE INDEX IF NOT EXISTS s3_objects_key ON s3_objects(bucket, key, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS s3_objects_latest ON s3_objects(bucket, key) WHERE is_latest = 1;
+CREATE UNIQUE INDEX IF NOT EXISTS s3_objects_version ON s3_objects(bucket, key, IFNULL(version_id, 'null'));
+CREATE INDEX IF NOT EXISTS s3_objects_account ON s3_objects(account_id);
+-- Absolute snapshots at each storage mutation; old history survives permanent deletion.
+CREATE TABLE IF NOT EXISTS s3_metric_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id TEXT NOT NULL,
+  bucket TEXT NOT NULL,
+  t INTEGER NOT NULL,
+  bytes INTEGER NOT NULL,
+  objects INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS s3_metric_history ON s3_metric_events(account_id, bucket, t);
+CREATE TABLE IF NOT EXISTS s3_export_tasks (
+  account_id TEXT NOT NULL,
+  region TEXT NOT NULL,
+  id TEXT NOT NULL,
+  data TEXT NOT NULL,
+  PRIMARY KEY (account_id, id)
+);
 `;
 
 const globalForDb = globalThis as unknown as { rivanDb?: DatabaseSync };

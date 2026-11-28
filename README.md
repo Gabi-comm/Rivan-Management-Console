@@ -68,13 +68,36 @@ NAT gateways and their Elastic IPs are metered hourly, so they appear in **Cost 
 EC2 instances are **simulated lab resources**: no real VM is started, so SSH/RDP to them will not
 connect. The **Connect** dialog shows the real-world workflow for practising connection setup.
 
-### Coming next
+### Phase 4: RDS (done)
 
-RDS → S3 dashboards (see [Roadmap](#roadmap)).
+| Area | What it does |
+|------|--------------|
+| **DB instances** | MySQL, MariaDB and PostgreSQL databases, networking, credentials, parameters, events and metrics |
+| **Snapshots** | Manual and automated snapshots, restores, retained backups and exports to S3 |
+
+RDS runs real database containers through the internal RDS agent on the VM. Without
+`RDS_AGENT_URL`, local development uses an explicitly labelled simulation.
+
+### Phase 5: S3 (done)
+
+| Area | What it does |
+|------|--------------|
+| **Buckets** | Globally unique names, region, tags, Block Public Access, policy, versioning, website and lifecycle |
+| **Objects** | Real streamed uploads/downloads, folders, copy, tags, metadata, storage classes and version history |
+| **Sharing** | Policy-controlled public access and expiring GET/PUT presigned URLs usable across the LAN |
+| **Metrics** | Account quota, region/class storage breakdowns and 14 daily BucketSizeBytes / NumberOfObjects points |
+| **Integrations** | VPC flow-log samples, RDS snapshot exports, cost meters and notifications |
 
 ---
 
 ## Architecture
+
+S3 stores real bytes at `dirname(DATABASE_PATH)/s3`, or `S3_DATA_DIR`. Docker keeps
+`/data/rivan.db` and `/data/s3` on the existing `rivan-data` volume; no separate
+object-storage service is needed. Each version uses a random 48-character file ID
+with two levels of directory fan-out. Bucket names and keys never become paths.
+Uploads stream to temporary files with MD5 ETags, then rename after completion.
+Failed streams remove partial files; permanent deletes remove bytes after commit.
 
 ```
  Any browser on the LAN
@@ -163,6 +186,10 @@ Set in `.env` (copy from [.env.example](.env.example)):
 |----------|---------|---------|
 | `SESSION_SECRET` | *(required in production)* | Signs session cookies and RivanShell tokens. 32+ random characters. |
 | `DATABASE_PATH` | `./data/rivan.db` | SQLite file. In Docker: `/data/rivan.db` on the `rivan-data` volume. |
+| `S3_DATA_DIR` | `dirname(DATABASE_PATH)/s3` | Object version files; Docker sets `/data/s3` on `rivan-data`. |
+| `S3_MAX_OBJECT_MB` | `100` | Per-upload limit in MiB, enforced while streaming. Raise Nginx `client_max_body_size` above this if changed (default `110m`). |
+| `S3_ACCOUNT_QUOTA_MB` | `1024` | Per-account quota in MiB, including all noncurrent versions. |
+| `RDS_AGENT_URL` | *(empty locally)* | Internal RDS agent; Compose sets `http://rds-agent:4100`. Empty means simulated RDS. |
 | `SMTP_HOST` / `SMTP_PORT` | `localhost` / `1025` | Mail server. In Docker: `mailpit` / `1025`. |
 | `MAIL_FROM` | `Rivan Console <no-reply@rivan.local>` | Sender of verification emails. |
 | `MAIL_INBOX_URL` | *(empty)* | Inbox link on the sign-up page. Empty = `http://<same host>:8025`. |
@@ -198,6 +225,14 @@ Shell gateway (set in `docker-compose.yml`): `SHELL_IMAGE`, `SHELL_NETWORK`, `SH
 Hourly prices live in `lib/pricing.ts`. Each resource stores its rate when it is created, so changing
 prices never rewrites past bills.
 
+S3 has one active meter per bucket and nonempty storage class. Every stored version
+counts; delete markers have no bytes. Standard costs $0.025/GiB-month, Standard-IA
+$0.0138/GiB-month and Glacier Instant Retrieval $0.005/GiB-month, divided by 730
+for hourly pricing with the regional multiplier. Size/class changes update an
+active meter in place while it is less than 60 seconds old, coalescing upload and
+delete bursts. Later changes close the old meter and open a new row with a unique
+ID. Empty classes close their meter immediately and have no active meter.
+
 EC2 charges use the same meter records:
 
 - **Compute**: per instance-hour while an instance is **pending** or **running**; Windows adds a
@@ -232,6 +267,63 @@ EC2 charges use the same meter records:
 | POST | `/api/ec2/key-pairs` | Create a key pair (one-time private key response) or import a public key |
 | DELETE | `/api/ec2/key-pairs/[id]` | Delete key pair metadata |
 | DELETE | `/api/ec2/volumes/[id]` | Delete an available volume and stop its meter |
+| POST | `/api/s3/buckets` | Create regional bucket; returns `{ name }` |
+| PATCH / DELETE | `/api/s3/buckets/[bucket]` | Versioning, tags, BPA, policy, website, lifecycle, empty / delete empty bucket |
+| GET | `/api/s3/buckets/[bucket]/objects?prefix=&versions=1&token=` | Delimiter folders and versions, 1000 entries per page |
+| PUT | `/api/s3/buckets/[bucket]/objects?key=` | Raw streamed body; `Content-Type`, `x-rivan-storage-class`, `x-rivan-meta-*` headers |
+| DELETE | `/api/s3/buckets/[bucket]/objects` | Delete up to 1000 keys or specific versions |
+| GET | `/api/s3/buckets/[bucket]/object?key=&versionId=&inline=1` | Authenticated download; attachment by default |
+| POST | `/api/s3/buckets/[bucket]/object-op` | Copy, tags or storage-class change |
+| POST | `/api/s3/presign` | Absolute GET/PUT URL, valid 60 seconds–7 days |
+| GET / HEAD / PUT / DELETE | `/s3/[bucket]/[...key]` | Presigned or policy-authorized access; single byte ranges and ETags |
+| GET | `/s3/[bucket]?list-type=2&prefix=&continuation-token=` | Policy-authorized listing as **JSON** (`ListObjectsResult`, not AWS XML) |
+| GET | `/s3-website/[bucket]/[...path]` | Public index/error documents (404), when website hosting is enabled |
+| POST / GET | `/api/rds/exports` | Start snapshot export / list regional tasks and settle due transitions |
+
+All `/api/s3` and `/api/rds/exports` requests require a session. Explicit
+`versionId=null` selects the null version; omit it to select latest. The API
+shapes are documented in `lib/s3-types.ts`.
+
+Under `next start`, downloads stream with chunked transfer because Next 16.4
+strips `Content-Length`; `x-rivan-object-size` preserves the full object size.
+
+Bucket policy subset: Version `2012-10-17`; Allow/Deny; Principal `*` or
+`{"AWS":"*"}` or AWS root account ARNs (`arn:rivan:iam::123456789012:root`,
+including arrays); actions `s3:GetObject`, `s3:PutObject`, `s3:ListBucket`,
+`s3:DeleteObject`, `s3:*` (string/array); resources naming this bucket
+(`arn:rivan:s3:::bucket`) or its object/prefix, with an optional trailing `*`
+(string/array). Conditions support only `IpAddress`/`NotIpAddress` with
+`aws:SourceIp` IPv4/IPv6 CIDRs (string/array). Unsupported fields are rejected
+with the statement index and field. Maximum 20 KB; explicit Deny wins. The
+signed-in owner is always allowed through the console API.
+
+An Allow with wildcard Principal is public unless every condition uses only
+`IpAddress` with fixed CIDRs at least as narrow as IPv4 `/8` or IPv6 `/32`.
+`NotIpAddress` and broader ranges such as `0.0.0.0/0` or `::/0` are public.
+`blockPublicPolicy` prevents saving public policies; `restrictPublicBuckets`
+ignores wildcard grants at request time. ACLs are unsupported; ownership is
+bucket-enforced. Presigns use an HMAC key derived from `SESSION_SECRET` and bind
+method, bucket, key, version and expiry. Lifecycle (up to 50 rules) settles on
+S3 access: expiration, Standard-IA transition and noncurrent expiration.
+Versioned expiration creates a delete marker.
+
+Website requests for a missing key redirect with HTTP 302 to its trailing-slash
+path when a readable directory index exists. Object links and presigns preserve
+literal `.` and `..` key segments: `%2E` escapes receive an extra transport encoding
+layer (`%252E`) with `keyEncoding=uri`, because URL parsers normalize `%2E` too.
+Next decodes once and the S3 handler removes the explicit extra layer before
+policy checks and signature verification. Literal percent-encoded text remains
+distinct from dot segments.
+
+VPC S3 flow logs write one **lab-generated** sample at creation, derived from
+instance IPs and security-group ports; they do not capture ongoing packets.
+Real RDS exports stream the agent's logical SQL gzip dump plus `export_info.json`.
+Simulated snapshots write `schema_summary.json` and `export_info.json` explicitly
+stating no SQL rows exist. Tasks progress STARTING → IN_PROGRESS → COMPLETE/FAILED
+on access. Real exports still streaming without a prepared dump after 15 minutes
+(the 10-minute agent timeout plus a margin) fail with an interrupted-export
+message. Failed exports retain successfully written objects for inspection and
+normal deletion.
 
 ---
 
@@ -249,6 +341,15 @@ SQLite tables (created automatically in `lib/db.ts`):
 | `notifications` | account events shown under the bell |
 | `vpc_resources` | account/region-scoped VPC networking resources and JSON details |
 | `ec2_resources` | account/region-scoped instances, public key pair metadata and volumes; state, VPC association and JSON details |
+| `s3_buckets` | Global name, account, region and JSON bucket settings |
+| `s3_objects` | Every version/marker, ETag, class, metadata/tags and random file ID |
+| `s3_metric_events` | Storage state after each mutation, retained after permanent object deletion |
+| `s3_export_tasks` | Account/region-scoped RDS export state, keys and result message |
+
+S3 metrics sample the last recorded storage state at each UTC day's end (today
+uses current state). Days before creation show zero. BucketSizeBytes counts all
+stored versions; NumberOfObjects counts latest non-marker objects. Lifecycle
+events take effect when lazily settled; no synthetic history is generated.
 
 ---
 
@@ -264,6 +365,10 @@ app/
   api/auth/*                Sign-up / sign-in API
   api/console/*             Console API
   api/ec2/*                 EC2 launch, instance actions, key pairs and volume API
+  api/s3/*                  S3 buckets, objects, settings, copy and presign API
+  api/rds/exports/           RDS snapshot export API
+  s3/[bucket]/              Public / presigned bytes and JSON listings
+  s3-website/[bucket]/       Sandboxed website documents
 components/
   landing/                  Navbar, Hero, HowItWorks, Sections
   auth/                     AuthShell, SecurityVerification (CAPTCHA modal)
@@ -273,6 +378,8 @@ components/
 lib/                        db, accounts, session, jwt, signup, mail, regions, services,
                             pricing, cost (+ tests), console-data, rate-limit
   ec2-*                     EC2 catalog, planning, store, shared settlement, SSH keys and tests
+  s3-*                      Types, store, disk streaming, policy, presign, HTTP, settlement and tests
+  rds-exports.ts            Real/simulated snapshot exports and lazy task settlement
 proxy.ts                    Route guard for /console, /signin, /signup
 shell-gateway/              RivanShell gateway + Ubuntu image (Dockerfiles, motd)
 nginx/default.conf          Reverse proxy
@@ -288,6 +395,18 @@ docker-compose.yml          Full stack
 - Sessions: httpOnly, SameSite=Lax cookie with a signed JWT (8 h). `/console` is guarded in
   `proxy.ts` and checked again against the database on every page.
 - Rate limits on sign-up and sign-in (per IP and per email).
+- Anonymous S3 routes are rate-limited. Every object byte response (public,
+  presigned, website and authenticated download) sends `X-Content-Type-Options:
+  nosniff`, `Cross-Origin-Resource-Policy: same-site` and `Content-Security-Policy:
+  sandbox allow-scripts allow-forms allow-popups allow-downloads`, without
+  `allow-same-origin`. Uploaded HTML cannot run with console privileges. Console
+  downloads default to attachment; `inline=1` is allowed for image/PDF/text types.
+- Presigned URLs are bearer credentials usable without cookies across the LAN.
+  Protect them until expiry. Rotating `SESSION_SECRET` invalidates existing URLs.
+- S3 uses local lab files without an external KMS or encryption service. The
+  SSE-S3 label is compatibility metadata; use encrypted VM storage when encryption
+  at rest is required. Quotas count stored versions; leave disk headroom for
+  concurrent temporary uploads. S3 routes bypass Proxy's request buffering.
 - EC2 key pair private keys are generated server-side, returned once with **Cache-Control: no-store**,
   and never stored. Only public keys, fingerprints and metadata are persisted; keep the download safe.
 - RivanShell containers: non-root, all capabilities dropped, `no-new-privileges`, 256 MB RAM,
@@ -304,8 +423,8 @@ docker-compose.yml          Full stack
 | 1 | Landing, sign-up, sign-in, Console Home, header, RivanShell, cost engine, VMware deploy | ✅ Done |
 | 2 | **VPC**: CIDR, subnets, route tables, Internet/NAT gateways, security groups | ✅ Done |
 | 3 | **EC2**: launch wizard, instance types, AMIs, key pairs, start/stop/terminate | ✅ Done |
-| 4 | **RDS**: MySQL/PostgreSQL instances in private subnets | Planned |
-| 5 | **S3**: buckets and objects with real storage (MinIO) | Planned |
+| 4 | **RDS**: MySQL/MariaDB/PostgreSQL, snapshots and monitoring | ✅ Done |
+| 5 | **S3**: real disk storage, versions, policies, websites and integrations | ✅ Done |
 
 Billable resources write `resources` rows, so cost, forecast and running-service notifications reflect
 their meters. VPC and EC2 settings live in their own resource tables.

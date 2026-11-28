@@ -3,6 +3,16 @@
 The goal: one Ubuntu Server VM with its own IP on your LAN, so any browser on the network can open
 `http://<vm-ip>` and use Rivan Console.
 
+S3 object bytes persist at `/data/s3` beside SQLite on the `rivan-data` volume.
+Back up that directory and the SQLite database together; RDS snapshot SQL dumps
+also live on the separate `rds-agent-data` volume. Defaults are 100 MiB per object
+and 1024 MiB per account, including noncurrent versions (`S3_MAX_OBJECT_MB` and
+`S3_ACCOUNT_QUOTA_MB`). Size the VM disk for all accounts plus temporary uploads.
+If raising the object limit, raise Nginx's `client_max_body_size` above it
+(currently `110m`) and reload/recreate Nginx. S3 upload routes bypass Next Proxy
+and Nginx request buffering. Use encrypted VM storage if encryption at rest is
+required; the console's SSE-S3 label is lab compatibility metadata.
+
 ```
 Your PC / any LAN device ──http://192.168.1.50──▶ Nginx :80 ─┬─▶ web (Next.js :3000) ─▶ SQLite volume
                                                              ├─▶ /shell/ ─▶ shell-gateway :4000 ─▶ rivanshell-<id> containers

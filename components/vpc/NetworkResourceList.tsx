@@ -227,7 +227,24 @@ export function NetworkResourceList({
                   )
                 )}
                 {tb.actions && (
-                  <ActionsMenu actions={spec.actions} selected={selected} onPick={(action) => setDialog({ kind: "action", action })} />
+                  <ActionsMenu
+                    actions={spec.actions}
+                    selected={selected}
+                    onPick={(action) => setDialog({ kind: "action", action })}
+                    extraLink={
+                      type === "rds-snapshot"
+                        ? {
+                            label: "Export to Amazon S3",
+                            enabled: !!selected && selected.state === "available",
+                            onSelect: () => {
+                              if (selected) {
+                                router.push(`/console/rds/exports?snapshot=${encodeURIComponent(selected.id)}`);
+                              }
+                            },
+                          }
+                        : undefined
+                    }
+                  />
                 )}
               </>
             )}
@@ -465,7 +482,17 @@ function ClientDownloads() {
 
 /* ---------------- Actions menu ---------------- */
 
-function ActionsMenu({ actions, selected, onPick }: { actions: ActionDef[]; selected: NetworkRow | null; onPick: (a: ActionDef) => void }) {
+function ActionsMenu({
+  actions,
+  selected,
+  onPick,
+  extraLink,
+}: {
+  actions: ActionDef[];
+  selected: NetworkRow | null;
+  onPick: (a: ActionDef) => void;
+  extraLink?: { label: string; enabled: boolean; onSelect: () => void };
+}) {
   const [open, setOpen] = useState(false);
   const ref = useDismiss<HTMLDivElement>(open, () => setOpen(false));
   return (
@@ -493,6 +520,21 @@ function ActionsMenu({ actions, selected, onPick }: { actions: ActionDef[]; sele
               </div>
             );
           })}
+          {extraLink && (
+            <div>
+              <div className="my-1 border-t border-line" />
+              <button
+                disabled={!extraLink.enabled}
+                onClick={() => {
+                  setOpen(false);
+                  extraLink.onSelect();
+                }}
+                className="block w-full px-3 py-1.5 text-left text-sm hover:bg-[#f3f3f7] disabled:text-[#8c8c94] disabled:hover:bg-white"
+              >
+                {extraLink.label}
+              </button>
+            </div>
+          )}
           {!selected && <p className="border-t border-line px-3 pt-1.5 text-xs text-muted">Select a row first.</p>}
         </div>
       )}

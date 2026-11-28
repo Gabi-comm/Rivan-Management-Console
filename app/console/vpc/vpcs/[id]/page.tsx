@@ -2,6 +2,7 @@ import { notFound } from "next/navigation";
 import { Breadcrumbs, Panel } from "@/components/vpc/ui";
 import { VpcActionsMenu, VpcDetailsGrid, VpcTabs } from "@/components/vpc/VpcDetails";
 import { requireAccount } from "@/lib/session";
+import { bucketNamesForAccount } from "@/lib/s3-store";
 import { getVpcView } from "@/lib/vpc-views";
 
 export async function generateMetadata({ params }: PageProps<"/console/vpc/vpcs/[id]">) {
@@ -15,6 +16,7 @@ export default async function VpcPage({ params, searchParams }: PageProps<"/cons
   const account = await requireAccount();
   const vpc = getVpcView(account.id, id);
   if (!vpc) notFound();
+  const s3Buckets = bucketNamesForAccount(account);
 
   return (
     <div>
@@ -32,7 +34,7 @@ export default async function VpcPage({ params, searchParams }: PageProps<"/cons
         <Panel title="Details">
           <VpcDetailsGrid vpc={vpc} />
         </Panel>
-        <VpcTabs vpc={vpc} initialTab={typeof tab === "string" ? tab : "map"} />
+        <VpcTabs vpc={vpc} initialTab={typeof tab === "string" ? tab : "map"} s3Buckets={s3Buckets} />
       </div>
     </div>
   );

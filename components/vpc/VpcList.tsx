@@ -49,7 +49,15 @@ export function RefreshButton({ onRefresh }: { onRefresh?: () => void }) {
   );
 }
 
-export function VpcList({ vpcs, filterVpc }: { vpcs: VpcView[]; filterVpc?: string }) {
+export function VpcList({
+  vpcs,
+  filterVpc,
+  s3Buckets = [],
+}: {
+  vpcs: VpcView[];
+  filterVpc?: string;
+  s3Buckets?: { name: string; region: string }[];
+}) {
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(filterVpc ?? (vpcs.length === 1 ? vpcs[0].id : null));
   const [paneOpen, setPaneOpen] = useState(true);
@@ -197,7 +205,7 @@ export function VpcList({ vpcs, filterVpc }: { vpcs: VpcView[]; filterVpc?: stri
             </div>
             {paneOpen && (
               <div className="mt-3">
-                <VpcTabs key={selected.id} vpc={selected} withDetails />
+                <VpcTabs key={selected.id} vpc={selected} withDetails s3Buckets={s3Buckets} />
               </div>
             )}
           </>

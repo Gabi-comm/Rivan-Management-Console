@@ -3,7 +3,7 @@
 Requirements for **Rivan Management Console** (Rivan Console), a self-hosted cloud platform for lab
 networks where users manage VPC, EC2, RDS and S3 resources from a browser.
 
-Status legend: ✅ done (Phases 1–3) · 🔜 planned (later phase)
+Status legend: ✅ done (Phases 1–5) · 🔜 planned (later phase)
 
 ---
 
@@ -14,8 +14,7 @@ Status legend: ✅ done (Phases 1–3) · 🔜 planned (later phase)
 | Goal | Give students and lab users an AWS-style console to practise cloud networking and services on their own infrastructure |
 | Users | Lab students, instructors, network/cloud engineers |
 | Deployment | One Ubuntu Server VM on VMware with its own static IP, reachable from any browser on the LAN |
-| In scope (Phases 1–3) | Landing page, account creation with email verification, sign-in, Console Home, header tools, RivanShell, cost and usage, VPC networking and simulated EC2 resources |
-| Planned (Phases 4–5) | RDS instances and S3 buckets/objects |
+| In scope (Phases 1–5) | Landing, accounts, console, RivanShell, cost, VPC networking, simulated EC2, real/simulated RDS and S3 disk storage |
 | Out of scope | Real EC2 virtual machines, billing payments, multi-user IAM |
 
 ---
@@ -176,9 +175,16 @@ Status legend: ✅ done (Phases 1–3) · 🔜 planned (later phase)
 |----|-------------|--------|
 | FR-V1 | **VPC**: create VPCs (CIDR), subnets, route tables, Internet Gateway, NAT Gateway, security groups | ✅ Phase 2 |
 | FR-E1 | **EC2**: dashboard, instances with state actions/Connect/Actions, launch wizard (AMI, instance type, key pair, subnet, security group, root volume), key pairs, volumes, instance types and AMI catalog | ✅ Phase 3 |
-| FR-D1 | **RDS**: create MySQL/PostgreSQL instances in private subnets; endpoint and port | 🔜 Phase 4 |
-| FR-B1 | **S3**: buckets, upload/download/delete objects with real storage | 🔜 Phase 5 |
-| FR-X1 | Resources are scoped to the selected region; billable resources have meters for cost and running services | ✅ VPC + EC2 · 🔜 RDS + S3 |
+| FR-D1 | **RDS**: MySQL/MariaDB/PostgreSQL instances in private subnets, endpoint and port | ✅ Phase 4 |
+| FR-B1 | **S3**: buckets, streamed upload/download/delete objects with real disk storage | ✅ Phase 5 |
+| FR-B2 | Global names, account/region scope, folders, prefixes and pagination | ✅ Phase 5 |
+| FR-B3 | Enabled/suspended versioning, markers, restore and permanent version deletion | ✅ Phase 5 |
+| FR-B4 | Block Public Access, validated policies, deny precedence and IP conditions | ✅ Phase 5 |
+| FR-B5 | HMAC GET/PUT presigns (60 seconds–7 days), policy-public objects and sandboxed websites | ✅ Phase 5 |
+| FR-B6 | Object copy, metadata, tags and three storage classes | ✅ Phase 5 |
+| FR-B7 | Lazy lifecycle rules, quotas, meters and 14-day storage metrics | ✅ Phase 5 |
+| FR-B8 | VPC lab flow logs and real/simulated RDS snapshot exports to S3 | ✅ Phase 5 |
+| FR-X1 | Account/region scope and meters for cost/running services; S3 bucket list spans regions while each bucket retains its region | ✅ VPC + EC2 + RDS + S3 |
 
 EC2 instances are **simulated lab resources**. No real VM is started, so SSH/RDP to an instance
 will not connect. The **Connect** dialog shows the real-world workflow for connection practice.
@@ -194,6 +200,15 @@ and never stored. Only public keys, fingerprints and metadata are persisted.
 ---
 
 ## 4. Non-functional requirements
+
+S3 defaults to `dirname(DATABASE_PATH)/s3` (`/data/s3` on Docker's `rivan-data`
+volume). Per-object maximum defaults to 100 MiB and per-account quota to 1024 MiB,
+including all versions. Uploads stream to random temporary file IDs with MD5
+ETags; keys never become filesystem paths. Nginx allows 110m and disables request
+buffering; S3 bypasses Proxy's request cloning. All byte responses carry `nosniff`
+and a sandbox CSP without `allow-same-origin`, including website error documents
+and console downloads. Policy limits, JSON listings, storage encryption limitations
+and export formats are documented in [README.md](README.md).
 
 | ID | Category | Requirement |
 |----|----------|-------------|
@@ -238,3 +253,23 @@ and never stored. Only public keys, fingerprints and metadata are persisted.
 - [ ] VPC/security group deletion rejects active instance dependencies and succeeds after termination completes, even without opening an EC2 page; the VPC dashboard also settles due transitions
 - [ ] Resources and key pairs stay scoped to their account and region, and private key material never appears in stored records
 - [ ] `npx next typegen`, `npx tsc --noEmit`, `npx eslint`, `npx vitest run` and `git diff --check` pass; tests run once per source file
+
+---
+
+## 7. Acceptance checklist (Phase 5: S3)
+
+- [ ] Create regional buckets; reject invalid/global duplicates and cross-account console access
+- [ ] Upload via UI and `curl --data-binary`; download identical bytes with MD5 ETag, length, type, ranges and conditional GET
+- [ ] Reject size/quota violations and remove partial files; quota includes noncurrent versions
+- [ ] Browse folders/prefixes/pages; traversal-like keys remain data and never address host files
+- [ ] Enable/suspend versioning, inspect markers, restore by deleting a marker and permanently delete versions
+- [ ] Empty all versions/markers before bucket deletion; empty storage has no active S3 meters
+- [ ] Reject invalid policies with precise errors; enforce deny precedence, IP conditions and BPA
+- [ ] Fetch presigned GET and upload with presigned PUT across the LAN without cookies; reject tampering/expiry
+- [ ] Serve policy-public website index/error documents with sandbox CSP and nosniff; downloads default to attachment
+- [ ] Copy objects, edit tags/classes and lazily settle lifecycle rules with correct meter changes
+- [ ] See 14-day history after permanent deletion, regional totals and storage-class totals
+- [ ] Write VPC flow logs to an owned bucket; inspect labelled lab records derived from actual instance configuration
+- [ ] Export RDS snapshots: real SQL gzip plus manifest, or honest simulated summary with no invented rows
+- [ ] Rebuild containers and confirm SQLite/S3 persist on `rivan-data`
+- [ ] `npx next typegen`, `npx tsc --noEmit`, `npx eslint`, `npx vitest run` and `git diff --check` pass

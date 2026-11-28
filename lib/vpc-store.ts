@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { db } from "./db";
 import { settle } from "./ec2-settle";
 import { addNotification } from "./console-data";
+import { writeFlowLog } from "./s3-flow-logs";
 import { cidrSize, contains, overlaps, parseCidr, validateBlock } from "./cidr";
 import { hourlyRate } from "./pricing";
 import type { VpcType } from "./vpc-catalog";
@@ -471,6 +472,12 @@ export function updateVpc(accountUuid: string, vpcId: string, change: VpcOp) {
         interval: Number(f.interval) as 60 | 600,
         createdAt: Date.now(),
       });
+      if (f.destinationType === "s3") {
+        const owner = db.prepare("SELECT account_id FROM accounts WHERE id = ?").get(accountUuid) as { account_id: string } | undefined;
+        if (!owner) throw new VpcInputError({ destinationName: "Account not found." });
+        try { writeFlowLog({ id: accountUuid, accountId: owner.account_id }, vpc, logs.at(-1)!); }
+        catch (e) { throw new VpcInputError({ destinationName: e instanceof Error ? e.message : "Could not write flow log to S3." }); }
+      }
       data.flowLogs = logs;
       break;
     }

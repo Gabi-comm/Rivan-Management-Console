@@ -1,18 +1,37 @@
-import { InfoBanner, RdsPage } from "@/components/rds/RdsStaticPages";
-import { StaticTable } from "@/components/vpc/StaticTable";
+import { ExportsManager, type SnapshotOption } from "@/components/rds/ExportsManager";
+import { RdsPage } from "@/components/rds/RdsStaticPages";
+import { engineLabel, list } from "@/lib/rds";
+import { listExportTasks } from "@/lib/rds-exports";
+import { bucketNamesForAccount } from "@/lib/s3-store";
+import { requireAccount } from "@/lib/session";
+import { parentRegion } from "@/lib/vpc-plan";
 
 export const metadata = { title: "Exports in Amazon S3" };
 
-export default function ExportsPage() {
+export default async function ExportsPage({ searchParams }: PageProps<"/console/rds/exports">) {
+  const sp = await searchParams;
+  const initialSnapshotId = typeof sp.snapshot === "string" ? sp.snapshot : undefined;
+
+  const account = await requireAccount();
+  const region = parentRegion(account.region);
+  const exports = listExportTasks(account, region);
+  const snapshots: SnapshotOption[] = list(account.id, region, "rds-snapshot").map((s) => ({
+    id: s.id,
+    name: s.name,
+    engine: engineLabel(s),
+    state: s.state,
+    kind: s.data.kind === "system" ? "System" : "Manual",
+  }));
+  const buckets = bucketNamesForAccount(account);
+
   return (
     <RdsPage crumb="Exports in Amazon S3">
-      <InfoBanner title="Exports need Rivan S3">Snapshot exports write Parquet files to an S3 bucket. They become available when Rivan S3 is released.</InfoBanner>
-      <StaticTable
-        title="Exports in Amazon S3"
-        columns={["Name", "Source type", "Status", "S3 bucket", "Source"]}
-        rows={[]}
-        empty="No exports created, create an export from a specific snapshot"
-        refresh
+      <ExportsManager
+        exports={exports}
+        snapshots={snapshots}
+        buckets={buckets}
+        region={region}
+        initialSnapshotId={initialSnapshotId}
       />
     </RdsPage>
   );

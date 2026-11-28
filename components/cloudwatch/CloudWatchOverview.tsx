@@ -6,15 +6,18 @@ import { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, Bell, CheckCircle2, ChevronDown, ChevronRight, FileText, LayoutDashboard, Maximize2, RotateCw, ScrollText, Sparkles } from "lucide-react";
 import { LineChart } from "@/components/charts/LineChart";
 import { useDismiss } from "@/components/console/useDismiss";
+import { CHART_COLORS, formatBytes, scaleByteSeries } from "@/components/s3/format";
 import { btn, field } from "@/components/vpc/styles";
 import type { MetricsResponse } from "@/lib/cloudwatch";
+import type { S3Metrics } from "@/lib/s3-types";
 
 const RANGES: [string, number][] = [["1h", 60], ["3h", 180], ["12h", 720], ["1d", 1440], ["1w", 10080]];
 
-export function CloudWatchOverview() {
+export function CloudWatchOverview({ s3Metrics }: { s3Metrics?: S3Metrics }) {
   const router = useRouter();
   const [minutes, setMinutes] = useState(180);
   const [utc, setUtc] = useState(true);
+  const [groupFilter, setGroupFilter] = useState("");
   const [data, setData] = useState<MetricsResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [actions, setActions] = useState(false);
@@ -37,6 +40,21 @@ export function CloudWatchOverview() {
 
   const instances = data?.instances ?? [];
   const inAlarm = instances.filter((i) => i.alarm === "ALARM").length;
+  const s3Buckets = s3Metrics?.buckets ?? [];
+  const totalS3Bytes = s3Buckets.reduce((sum, b) => sum + (b.points.at(-1)?.bytes ?? 0), 0);
+  const totalS3Objects = s3Buckets.reduce((sum, b) => sum + (b.points.at(-1)?.objects ?? 0), 0);
+  const s3SizeChart = scaleByteSeries(
+    s3Buckets.map((b, idx) => ({
+      label: b.name,
+      color: CHART_COLORS[idx % CHART_COLORS.length],
+      points: b.points.map((p) => ({ t: p.t, bytes: p.bytes })),
+    })),
+  );
+  const s3ObjectsSeries = s3Buckets.map((b, idx) => ({
+    label: b.name,
+    color: CHART_COLORS[idx % CHART_COLORS.length],
+    points: b.points.map((p) => ({ t: p.t, v: p.objects })),
+  }));
 
   const card = (icon: React.ReactNode, text: React.ReactNode, link: string, label: string) => (
     <div className="flex flex-col items-center rounded-xl border border-line bg-white px-5 py-5 text-center shadow-sm">
@@ -71,17 +89,24 @@ export function CloudWatchOverview() {
             <option value="overview">Overview</option>
             <option value="insights">Database Insights</option>
           </select>
-          <select className={`${field} w-64 italic`} defaultValue="" aria-label="Filter by resource group">
+          <select
+            className={`${field} w-64 ${groupFilter ? "" : "italic"}`}
+            value={groupFilter}
+            onChange={(e) => setGroupFilter(e.target.value)}
+            aria-label="Filter by resource group"
+          >
             <option value="">Filter by resource group</option>
             <option value="rds">RDS databases</option>
+            <option value="s3">S3 buckets</option>
           </select>
           <div ref={ref} className="relative ml-auto">
             <button className={btn} onClick={() => setActions((a) => !a)} aria-expanded={actions}>Actions <ChevronDown size={15} /></button>
             {actions && (
               <div className="absolute right-0 z-30 mt-1 w-56 rounded-lg border border-line bg-white py-1 shadow-lg">
                 <Link href="/console/cloudwatch/database-insights" className="block px-3 py-1.5 text-sm hover:bg-[#f3f3f7]">Open Database Insights</Link>
+                <Link href="/console/s3/storage-lens" className="block px-3 py-1.5 text-sm hover:bg-[#f3f3f7]">Open S3 Storage Lens</Link>
                 <Link href="/console/rds/events" className="block px-3 py-1.5 text-sm hover:bg-[#f3f3f7]">View RDS events</Link>
-                <button onClick={() => { setActions(false); load(); }} className="block w-full px-3 py-1.5 text-left text-sm hover:bg-[#f3f3f7]">Refresh data</button>
+                <button onClick={() => { setActions(false); load(); router.refresh(); }} className="block w-full px-3 py-1.5 text-left text-sm hover:bg-[#f3f3f7]">Refresh data</button>
               </div>
             )}
           </div>
@@ -100,7 +125,7 @@ export function CloudWatchOverview() {
           </div>
         </section>
 
-        {instances.length > 0 && (
+        {instances.length > 0 && groupFilter !== "s3" && (
           <section>
             <div className="flex flex-wrap items-center gap-3">
               <h2 className="text-lg font-semibold">Database instances</h2>
@@ -124,6 +149,66 @@ export function CloudWatchOverview() {
                 );
               })}
             </div>
+          </section>
+        )}
+
+        {groupFilter !== "rds" && (
+          <section>
+            <div className="flex flex-wrap items-center gap-3">
+              <h2 className="text-lg font-semibold">S3 storage</h2>
+              <span className="text-sm text-muted">
+                {s3Buckets.length} {s3Buckets.length === 1 ? "bucket" : "buckets"} · {formatBytes(totalS3Bytes)} ·{" "}
+                {totalS3Objects.toLocaleString()} {totalS3Objects === 1 ? "object" : "objects"}
+              </span>
+              <Link href="/console/s3/storage-lens" className="ml-auto text-sm font-semibold text-link underline">
+                Open S3 Storage Lens
+              </Link>
+            </div>
+            {s3Buckets.length === 0 ? (
+              <div className="mt-3 rounded-xl border border-line bg-white px-5 py-4 text-sm text-[#414d5c] shadow-sm">
+                No S3 buckets yet.{" "}
+                <Link href="/console/s3/buckets/create" className="font-semibold text-link underline">
+                  Create a bucket
+                </Link>{" "}
+                to track daily <code>BucketSizeBytes</code> and <code>NumberOfObjects</code> metrics here.
+              </div>
+            ) : (
+              <div className="mt-3 grid gap-4 lg:grid-cols-2">
+                <div className="rounded-xl border border-line bg-white px-4 py-3 shadow-sm">
+                  <div className="flex items-center justify-between gap-2 text-sm">
+                    <p className="font-bold">BucketSizeBytes ({s3SizeChart.unit.trim()})</p>
+                    <span className="text-xs text-muted">Total: {formatBytes(totalS3Bytes)}</span>
+                  </div>
+                  <div className="mt-2">
+                    <LineChart
+                      height={160}
+                      utc={utc}
+                      xAxis="date"
+                      integerY={s3SizeChart.unit === " B"}
+                      unit={s3SizeChart.unit}
+                      series={s3SizeChart.series}
+                      empty="No S3 storage metric points yet."
+                    />
+                  </div>
+                </div>
+                <div className="rounded-xl border border-line bg-white px-4 py-3 shadow-sm">
+                  <div className="flex items-center justify-between gap-2 text-sm">
+                    <p className="font-bold">NumberOfObjects</p>
+                    <span className="text-xs text-muted">Total: {totalS3Objects.toLocaleString()}</span>
+                  </div>
+                  <div className="mt-2">
+                    <LineChart
+                      height={160}
+                      utc={utc}
+                      xAxis="date"
+                      integerY
+                      series={s3ObjectsSeries}
+                      empty="No S3 object count metric points yet."
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
           </section>
         )}
 

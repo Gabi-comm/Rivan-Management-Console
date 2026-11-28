@@ -2,6 +2,7 @@ import Link from "next/link";
 import type { ReactNode } from "react";
 import { MANAGED_DOMAIN_LISTS, NETWORK_SPECS, managedListId, type DnsRule, type NetworkType, type Rule } from "@/lib/network-specs";
 import { RDS_FAMILIES, RDS_PARAMETERS, engineOfFamily } from "@/lib/rds-catalog";
+import { listExportTasks } from "@/lib/rds-exports";
 import { DnsFirewallLanding } from "./DnsFirewallLanding";
 import { StaticTable, type StaticRow } from "./StaticTable";
 import { requireAccount } from "@/lib/session";
@@ -554,7 +555,7 @@ export async function NetworkResourcePage({
       };
     });
 
-  const extra = extraTabs(type, region, ctx);
+  const extra = extraTabs(type, region, ctx, account);
   return (
     <div>
       <Breadcrumbs items={[rds ? { label: "RDS", href: "/console/rds" } : { label: "VPC", href: "/console/vpc" }, { label: BREADCRUMB[type] ?? spec.label }]} />
@@ -586,12 +587,23 @@ const BREADCRUMB: Partial<Record<NetworkType, string>> = {
 };
 
 /** Read-only tabs next to the main list (Domain lists, Firewalls, Snapshots, Parameter groups). */
-function extraTabs(type: NetworkType, region: string, ctx: Ctx) {
+function extraTabs(type: NetworkType, region: string, ctx: Ctx, account: { id: string; accountId: string }) {
   if (type === "rds-snapshot") {
     const system: StaticRow[] = ctx.all("rds-snapshot").filter((s) => s.data.kind === "system").map((s) => ({
       id: s.id,
       cells: [s.name, String(s.data.engineVersion), String(s.data.instanceName), local(s.createdAt), s.data.retained ? "Retained" : "Available", s.data.simulated ? "Simulated" : bytes(s.data.sizeBytes)],
       details: [["Engine", `${String(s.data.engine)} ${String(s.data.engineVersion)}`], ["Restore it", "Use Automated backups → Restore to point in time."]],
+    }));
+    const exportRows: StaticRow[] = listExportTasks(account, region).map((e) => ({
+      id: e.id,
+      cells: [e.id, e.sourceEngine, e.status, `s3://${e.bucket}/${e.prefix ? `${e.prefix}/` : ""}${e.id}/`, e.snapshotName],
+      details: [
+        ["Snapshot", e.snapshotName],
+        ["Status", e.status],
+        ["Message", e.message],
+        ["Created", when(e.createdAt)],
+        ["Completed", e.completedAt ? when(e.completedAt) : dash],
+      ],
     }));
     const empty = (id: string, label: string, title: string, text: string) => ({
       id, label, content: <StaticTable title={title} columns={["Snapshot name", "Engine version", "DB instance or cluster", "Snapshot creation time", "Status"]} rows={[]} empty={text} />,
@@ -609,7 +621,7 @@ function extraTabs(type: NetworkType, region: string, ctx: Ctx) {
         empty("backup", "Backup service", "Backup service snapshots", "No snapshots from a backup service"),
         {
           id: "exports", label: "Exports in Amazon S3",
-          content: <StaticTable title="Exports in Amazon S3" columns={["Name", "Source type", "Status", "S3 bucket", "Source"]} rows={[]} empty="No exports created" emptyHint="Exports need Rivan S3, which isn't available yet." />,
+          content: <StaticTable title="Exports in Amazon S3" columns={["Name", "Source type", "Status", "S3 bucket", "Source"]} rows={exportRows} empty="No exports created" emptyHint="Select a snapshot and choose Actions → Export to Amazon S3, or open Exports in Amazon S3." emptyLink={{ label: "Open Exports in Amazon S3", href: "/console/rds/exports" }} refresh />,
         },
       ],
     };

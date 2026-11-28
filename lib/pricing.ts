@@ -52,6 +52,8 @@ export const HOURLY_PRICES: Record<string, { service: CostService; rate: number 
   "rds:storage-gb": { service: "Relational Database Service", rate: 0.138 / 730 },
   // S3 (per GB-month → hourly)
   "s3:standard-gb": { service: "S3", rate: 0.025 / 730 },
+  "s3:standard-ia-gb": { service: "S3", rate: 0.0138 / 730 },
+  "s3:glacier-ir-gb": { service: "S3", rate: 0.005 / 730 },
 };
 
 const REGION_MULTIPLIER: Record<string, number> = {
