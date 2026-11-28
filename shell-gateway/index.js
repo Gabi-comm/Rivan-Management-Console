@@ -47,14 +47,33 @@ async function ensureNetwork() {
   }
 }
 
-async function ensureContainer(accountId, accountName) {
+/** Inspect a container, or null if it doesn't exist. */
+async function inspectOrNull(container) {
+  try {
+    return await container.inspect();
+  } catch (err) {
+    if (err.statusCode === 404) return null;
+    throw err;
+  }
+}
+
+/**
+ * The account's shell container. One built from an older rivan/shell image (before new tools
+ * such as psql were added) is recreated when no other tab uses it; the home volume is kept.
+ */
+async function ensureContainer(accountId, accountName, otherTabsOpen) {
   const name = `rivanshell-${accountId}`;
   let container = docker.getContainer(name);
-  let info;
-  try {
-    info = await container.inspect();
-  } catch (err) {
-    if (err.statusCode !== 404) throw err;
+  let info = await inspectOrNull(container);
+  if (info && !otherTabsOpen) {
+    const current = await docker.getImage(IMAGE).inspect().catch(() => null);
+    if (current && current.Id !== info.Image) {
+      await container.remove({ force: true });
+      log("recreating container on the new image", name);
+      info = null;
+    }
+  }
+  if (!info) {
     container = await docker.createContainer({
       name,
       Image: IMAGE,
@@ -101,7 +120,7 @@ async function attach(ws, claims) {
   activity.set(accountId, entry);
   entry.sockets.add(ws);
 
-  const container = await ensureContainer(accountId, String(claims.accountName || "rivan"));
+  const container = await ensureContainer(accountId, String(claims.accountName || "rivan"), entry.sockets.size > 1);
   const exec = await container.exec({
     Cmd: ["/bin/bash", "-l"],
     AttachStdin: true,
