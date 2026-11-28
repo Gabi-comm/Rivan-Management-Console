@@ -82,6 +82,27 @@ const CLASSES = {
   "db.t3.medium": { memMb: 1536, cpus: 2 },
 };
 
+/**
+ * Memory settings sized to each class's container limit. Engine defaults assume a bigger
+ * machine: MySQL 8.4 is OOM-killed under 384 MiB while InnoDB initializes. A parameter group
+ * can still override any of these.
+ */
+function tuning(engine, instanceClass) {
+  const memMb = CLASSES[instanceClass].memMb;
+  if (engine === "postgres") {
+    return { shared_buffers: `${Math.floor(memMb / 4)}MB`, max_connections: memMb < 1024 ? "50" : "100" };
+  }
+  const small = memMb < 1024;
+  return {
+    innodb_buffer_pool_size: `${small ? Math.floor(memMb / 6) : Math.floor(memMb / 3)}M`,
+    innodb_log_buffer_size: "8M",
+    max_connections: small ? "50" : "151",
+    // Performance Schema alone takes 150+ MiB; keep it off where memory is tight.
+    performance_schema: small ? "OFF" : "ON",
+    ...(engine === "mysql" && small ? { table_definition_cache: "400", table_open_cache: "200" } : {}),
+  };
+}
+
 // ---------------- Validation ----------------
 
 const ID = /^[a-z][a-z0-9-]{0,62}$/;
@@ -167,7 +188,7 @@ async function createContainer(s, hostPort) {
     name: containerName(s.id),
     Image: engine.images[s.version],
     Env: engine.env(s),
-    Cmd: engine.args(s.params ?? {}),
+    Cmd: engine.args({ ...tuning(s.engine, s.instanceClass), ...(s.params ?? {}) }),
     Labels: { "rivan.role": "rds", "rivan.db": s.id, "rivan.engine": s.engine },
     ExposedPorts: { [portKey]: {} },
     Healthcheck: { Test: ["CMD-SHELL", engine.health], Interval: 5e9, Timeout: 4e9, Retries: 60, StartPeriod: 10e9 },
