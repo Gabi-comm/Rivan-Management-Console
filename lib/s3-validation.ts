@@ -1,4 +1,5 @@
 import type { BlockPublicAccess, LifecycleRule, StorageClass } from "./s3-types";
+import { migrateLifecycle, type LegacyLifecycleRule } from "./s3-lifecycle";
 import type { Tag } from "./vpc-plan";
 
 export class S3Error extends Error {
@@ -6,6 +7,9 @@ export class S3Error extends Error {
     message: string,
     public status = 400,
     public errors?: Record<string, string>,
+    public code = /^(AccessDenied|InvalidObjectState|BadDigest|PreconditionFailed|RestoreAlreadyInProgress|NoSuchUpload|InvalidPartOrder|InvalidPart|EntityTooSmall|AccessControlListNotSupported|CORSForbidden)(?=:|$)/.exec(
+      message,
+    )?.[1] ?? (status === 403 ? "AccessDenied" : status === 404 ? "NoSuchKey" : "InvalidRequest"),
   ) {
     super(message);
   }
@@ -45,19 +49,24 @@ export function validateKey(key: string) {
     invalid("key", "Keys must be 1–1024 UTF-8 bytes without control characters.");
   }
 }
+
 export const DEFAULT_BPA: BlockPublicAccess = {
   blockPublicAcls: true,
   ignorePublicAcls: true,
   blockPublicPolicy: true,
   restrictPublicBuckets: true,
 };
+
 /** Validate and retain the four supported Block Public Access settings. */
 export function validateBpa(value: BlockPublicAccess) {
-  if (!value || Object.keys(DEFAULT_BPA).some(k => typeof value[k as keyof BlockPublicAccess] !== "boolean")) {
+  if (
+    !value ||
+    Object.keys(DEFAULT_BPA).some((k) => typeof value[k as keyof BlockPublicAccess] !== "boolean")
+  ) {
     invalid("blockPublicAccess", "All four Block Public Access settings must be booleans.");
   }
   return Object.fromEntries(
-    Object.keys(DEFAULT_BPA).map(k => [k, value[k as keyof BlockPublicAccess]]),
+    Object.keys(DEFAULT_BPA).map((k) => [k, value[k as keyof BlockPublicAccess]]),
   ) as BlockPublicAccess;
 }
 
@@ -86,30 +95,108 @@ export function validateTags(tags: Tag[], max = 50): Tag[] {
 
 /** Require a supported storage class. */
 export function validateStorageClass(value: string): StorageClass {
-  if (!["STANDARD", "STANDARD_IA", "GLACIER_IR"].includes(value)) {
+  if (
+    ![
+      "STANDARD",
+      "INTELLIGENT_TIERING",
+      "STANDARD_IA",
+      "ONEZONE_IA",
+      "GLACIER_IR",
+      "GLACIER",
+      "DEEP_ARCHIVE",
+    ].includes(value)
+  ) {
     invalid("storageClass", "Choose STANDARD, STANDARD_IA or GLACIER_IR.");
   }
   return value as StorageClass;
 }
 
-/** Validate lifecycle rule IDs, filters and nonnegative action ages. */
-export function validateLifecycle(rules: LifecycleRule[]) {
-  if (!Array.isArray(rules) || rules.length > 50) {
-    invalid("rules", "Use at most 50 lifecycle rules.");
-  }
+/** Validate lifecycle v2 rules and retain compatibility with stored Phase 5 rules. */
+export function validateLifecycle(input: (LifecycleRule | LegacyLifecycleRule)[]) {
+  if (!Array.isArray(input) || input.length > 50) invalid("rules", "Use at most 50 lifecycle rules.");
   const seen = new Set<string>();
-  for (const [i, r] of rules.entries()) {
-    if (!r || typeof r.id !== "string" || !r.id.trim() || r.id.length > 255 || seen.has(r.id)) {
-      invalid(`rules.${i}.id`, "Rule IDs must be unique, nonempty and at most 255 characters.");
-    }
+  return input.map((value, i) => {
+    const r = migrateLifecycle(value);
+    if (!r || typeof r.id !== "string" || !r.id.trim() || r.id.length > 255 || seen.has(r.id))
+      invalid(`rules.${i}.id`, "Rule IDs must be unique and nonempty.");
     seen.add(r.id);
-    if (typeof r.enabled !== "boolean" || typeof r.prefix !== "string" || Buffer.byteLength(r.prefix) > 1024) {
-      invalid(`rules.${i}`, "A rule needs an enabled boolean and a prefix up to 1024 bytes.");
+    if (
+      typeof r.enabled !== "boolean" ||
+      !r.filter ||
+      typeof r.filter.prefix !== "string" ||
+      Buffer.byteLength(r.filter.prefix) > 1024
+    )
+      invalid(`rules.${i}`, "Invalid lifecycle filter.");
+    validateTags(r.filter.tags, 10);
+    for (const size of [r.filter.objectSizeGreaterThan, r.filter.objectSizeLessThan]) {
+      if (size !== null && (!Number.isSafeInteger(size) || size < 0))
+        invalid("filter", "Size must be a nonnegative integer.");
     }
-    const days = [r.expirationDays, r.transitionToIaDays, r.noncurrentExpirationDays];
-    if (days.every(d => d === null) || days.some(d => d !== null && (!Number.isSafeInteger(d) || d < 0))) {
-      invalid(`rules.${i}`, "Specify at least one action; days must be non-negative integers or null.");
+    if (
+      r.filter.objectSizeGreaterThan !== null &&
+      r.filter.objectSizeLessThan !== null &&
+      r.filter.objectSizeGreaterThan >= r.filter.objectSizeLessThan
+    )
+      invalid("filter", "Invalid size interval.");
+    const ages = [
+      r.expirationDays,
+      r.abortIncompleteMultipartDays,
+      r.noncurrentExpiration?.noncurrentDays ?? null,
+    ];
+    if (!Array.isArray(r.transitions) || !Array.isArray(r.noncurrentTransitions))
+      invalid("rules", "Transitions must be arrays.");
+    for (const [transitions, noncurrent] of [
+      [r.transitions, false],
+      [r.noncurrentTransitions, true],
+    ] as const) {
+      let previous = -1;
+      let previousClass = -1;
+      const order = [
+        "STANDARD",
+        "INTELLIGENT_TIERING",
+        "STANDARD_IA",
+        "ONEZONE_IA",
+        "GLACIER_IR",
+        "GLACIER",
+        "DEEP_ARCHIVE",
+      ];
+      for (const transition of transitions) {
+        const days = "days" in transition ? transition.days : transition.noncurrentDays;
+        const storageClass = validateStorageClass(transition.storageClass);
+        ages.push(days);
+        if (days <= previous || order.indexOf(storageClass) <= previousClass || storageClass === "STANDARD")
+          invalid("transitions", "Transition ages and storage classes must increase.");
+        if (["STANDARD_IA", "ONEZONE_IA"].includes(storageClass) && days < 30 && "filter" in value)
+          invalid("transitions", "IA transitions require at least 30 days.");
+        if (
+          noncurrent &&
+          "newerNoncurrentVersions" in transition &&
+          transition.newerNoncurrentVersions !== null &&
+          (!Number.isInteger(transition.newerNoncurrentVersions) ||
+            transition.newerNoncurrentVersions < 1 ||
+            transition.newerNoncurrentVersions > 100)
+        )
+          invalid("transitions", "Retain 1?100 newer versions.");
+        previous = days;
+        previousClass = order.indexOf(storageClass);
+      }
     }
-  }
-  return rules;
+    if (
+      r.noncurrentExpiration?.newerNoncurrentVersions !== null &&
+      r.noncurrentExpiration?.newerNoncurrentVersions !== undefined &&
+      (!Number.isInteger(r.noncurrentExpiration.newerNoncurrentVersions) ||
+        r.noncurrentExpiration.newerNoncurrentVersions < 1 ||
+        r.noncurrentExpiration.newerNoncurrentVersions > 100)
+    )
+      invalid("rules", "Retain 1?100 newer versions.");
+    if (
+      (!r.expiredObjectDeleteMarker &&
+        !r.transitions.length &&
+        !r.noncurrentTransitions.length &&
+        ages.every((d) => d === null)) ||
+      ages.some((d) => d !== null && (!Number.isSafeInteger(d) || d < 0))
+    )
+      invalid(`rules.${i}`, "Specify at least one action; days must be non-negative integers.");
+    return r;
+  });
 }

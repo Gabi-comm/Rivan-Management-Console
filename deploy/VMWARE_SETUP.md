@@ -8,10 +8,14 @@ Back up that directory and the SQLite database together; RDS snapshot SQL dumps
 also live on the separate `rds-agent-data` volume. Defaults are 100 MiB per object
 and 1024 MiB per account, including noncurrent versions (`S3_MAX_OBJECT_MB` and
 `S3_ACCOUNT_QUOTA_MB`). Size the VM disk for all accounts plus temporary uploads.
-If raising the object limit, raise Nginx's `client_max_body_size` above it
-(currently `110m`) and reload/recreate Nginx. S3 upload routes bypass Next Proxy
-and Nginx request buffering. Use encrypted VM storage if encryption at rest is
-required; the console's SSE-S3 label is lab compatibility metadata.
+Multipart supports total objects above nginx's `110m` body limit. Single PUTs and
+parts use `S3_MAX_PART_MB` (default/cap 100 MiB). S3 routes bypass Next Proxy and
+nginx buffering. Newly written files and parts use AES-256-CTR with keys derived
+from `S3_MASTER_KEY`, falling back to `SESSION_SECRET`. Add a separate random
+`S3_MASTER_KEY` to `.env` before writing data if session secret rotation is needed;
+retain the effective key with backups. Phase 5 plaintext stays readable.
+`S3_RESTORE_SCALE=1` uses lab delays of 1/5/15 minutes for Glacier and 12/30 minutes
+for Deep Archive; lower positive values shorten demonstrations. Wave 1 adds no ports.
 
 ```
 Your PC / any LAN device ──http://192.168.1.50──▶ Nginx :80 ─┬─▶ web (Next.js :3000) ─▶ SQLite volume

@@ -7,7 +7,6 @@ import { dirname, resolve } from "node:path";
  * Rivan Console data store: Node's built-in SQLite (no native build, no extra
  * container). One file on disk, mounted as a Docker volume on the VM.
  */
-
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS accounts (
   id            TEXT PRIMARY KEY,
@@ -18,7 +17,6 @@ CREATE TABLE IF NOT EXISTS accounts (
   region        TEXT NOT NULL DEFAULT 'ap-southeast-1',
   created_at    INTEGER NOT NULL
 );
-
 CREATE TABLE IF NOT EXISTS signup_sessions (
   id              TEXT PRIMARY KEY,
   email           TEXT NOT NULL,
@@ -31,14 +29,12 @@ CREATE TABLE IF NOT EXISTS signup_sessions (
   attempts        INTEGER NOT NULL DEFAULT 0,
   created_at      INTEGER NOT NULL
 );
-
 CREATE TABLE IF NOT EXISTS service_visits (
   account_id TEXT NOT NULL,
   service    TEXT NOT NULL,
   visited_at INTEGER NOT NULL,
   PRIMARY KEY (account_id, service)
 );
-
 CREATE TABLE IF NOT EXISTS resources (
   id          TEXT PRIMARY KEY,
   account_id  TEXT NOT NULL,
@@ -52,7 +48,6 @@ CREATE TABLE IF NOT EXISTS resources (
   stopped_at  INTEGER
 );
 CREATE INDEX IF NOT EXISTS resources_account ON resources(account_id);
-
 CREATE TABLE IF NOT EXISTS usage_records (
   account_id TEXT NOT NULL,
   service    TEXT NOT NULL,
@@ -60,7 +55,6 @@ CREATE TABLE IF NOT EXISTS usage_records (
   amount     REAL NOT NULL,
   PRIMARY KEY (account_id, service, month)
 );
-
 CREATE TABLE IF NOT EXISTS notifications (
   id         TEXT PRIMARY KEY,
   account_id TEXT NOT NULL,
@@ -70,7 +64,6 @@ CREATE TABLE IF NOT EXISTS notifications (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS notifications_account ON notifications(account_id, created_at);
-
 -- Networking resources (VPC service). One row per VPC, subnet, route table, gateway…
 CREATE TABLE IF NOT EXISTS vpc_resources (
   id         TEXT PRIMARY KEY,           -- e.g. vpc-0a1b2c3d4e5f67890
@@ -85,7 +78,6 @@ CREATE TABLE IF NOT EXISTS vpc_resources (
 );
 CREATE INDEX IF NOT EXISTS vpc_resources_account ON vpc_resources(account_id, region, type);
 CREATE INDEX IF NOT EXISTS vpc_resources_vpc ON vpc_resources(vpc_id);
-
 CREATE TABLE IF NOT EXISTS ec2_resources (
   id         TEXT PRIMARY KEY,
   account_id TEXT NOT NULL,
@@ -98,7 +90,6 @@ CREATE TABLE IF NOT EXISTS ec2_resources (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ec2_resources_account ON ec2_resources(account_id, region, type);
-
 CREATE TABLE IF NOT EXISTS s3_buckets (
   name TEXT PRIMARY KEY,
   account_id TEXT NOT NULL,
@@ -147,7 +138,80 @@ CREATE TABLE IF NOT EXISTS s3_export_tasks (
   PRIMARY KEY (account_id, id)
 );
 `;
-
+// F4 state is additive: Phase 5 metadata and files retain their original meaning.
+const F4_SCHEMA = `
+CREATE TABLE IF NOT EXISTS s3_account_settings (
+  account_id TEXT PRIMARY KEY,
+  data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS s3_access_points (
+  name TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  alias TEXT NOT NULL UNIQUE,
+  data TEXT NOT NULL,
+  PRIMARY KEY(account_id,
+  name)
+);
+CREATE TABLE IF NOT EXISTS s3_multipart (
+  id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  bucket TEXT NOT NULL,
+  key TEXT NOT NULL,
+  initiated_at INTEGER NOT NULL,
+  data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS s3_parts (
+  upload_id TEXT NOT NULL,
+  part_number INTEGER NOT NULL,
+  file_id TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  etag TEXT NOT NULL,
+  checksum TEXT,
+  PRIMARY KEY(upload_id,
+  part_number)
+);
+CREATE TABLE IF NOT EXISTS s3_events (
+  id TEXT PRIMARY KEY,
+  bucket TEXT NOT NULL,
+  time INTEGER NOT NULL,
+  data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS s3_events_bucket ON s3_events(bucket, time);
+CREATE TABLE IF NOT EXISTS s3_request_metrics (
+  bucket TEXT NOT NULL,
+  filter_id TEXT NOT NULL,
+  t INTEGER NOT NULL,
+  data TEXT NOT NULL,
+  PRIMARY KEY(bucket,
+  filter_id,
+  t)
+);
+CREATE TABLE IF NOT EXISTS s3_access_logs (
+  id TEXT PRIMARY KEY,
+  bucket TEXT NOT NULL,
+  t INTEGER NOT NULL,
+  line TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS s3_batch_jobs (
+  id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS s3_batch_tasks (
+  job_id TEXT NOT NULL,
+  task_index INTEGER NOT NULL,
+  data TEXT NOT NULL,
+  result TEXT,
+  PRIMARY KEY(job_id,
+  task_index)
+);
+CREATE TABLE IF NOT EXISTS s3_analyzer_archives (
+  account_id TEXT NOT NULL,
+  bucket TEXT NOT NULL,
+  PRIMARY KEY(account_id,
+  bucket)
+);
+`;
 const globalForDb = globalThis as unknown as { rivanDb?: DatabaseSync };
 
 function open(): DatabaseSync {
@@ -164,6 +228,23 @@ export const db: DatabaseSync = globalForDb.rivanDb ?? (globalForDb.rivanDb = op
 // Re-apply on every module load (all statements are IF NOT EXISTS) so a dev server
 // that cached the connection before a schema change still gets new tables.
 db.exec(SCHEMA);
+db.exec(F4_SCHEMA);
+// Multiple Next workers can initialize the same database concurrently.
+// The schema check and ALTER must hold one write lock to avoid duplicate-column races.
+db.exec("BEGIN IMMEDIATE");
+try {
+  const objectColumns = db.prepare("PRAGMA table_info(s3_objects)").all() as { name: string }[];
+  if (!objectColumns.some((column) => column.name === "details")) {
+    db.exec("ALTER TABLE s3_objects ADD COLUMN details TEXT NOT NULL DEFAULT '{}'");
+  }
+  if (!objectColumns.some((column) => column.name === "encrypted")) {
+    db.exec("ALTER TABLE s3_objects ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0");
+  }
+  db.exec("COMMIT");
+} catch (error) {
+  db.exec("ROLLBACK");
+  throw error;
+}
 
 export function newId(): string {
   return crypto.randomUUID();

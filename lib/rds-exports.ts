@@ -43,7 +43,7 @@ export async function createExportTask(
     invalid("snapshotId", "Choose an available snapshot in this region.");
   }
   const bucket = getBucketView(account, input.bucket);
-  if (!bucket) {
+  if (!bucket || !bucket.isOwner) {
     invalid("bucket", "Choose an existing S3 bucket owned by this account.");
   }
   if (bucket.region !== region) {

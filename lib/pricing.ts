@@ -4,14 +4,8 @@
  * Phase 2+ services look up a rate here when a resource is created and store it on the row,
  * so later price edits never rewrite past bills.
  */
-
 export type CostService =
-  | "Relational Database Service"
-  | "EC2 - Compute"
-  | "Virtual Private Cloud"
-  | "EC2 - Other"
-  | "S3"
-  | "Others";
+  "Relational Database Service" | "EC2 - Compute" | "Virtual Private Cloud" | "EC2 - Other" | "S3" | "Others";
 
 /** Display order + colors for the Cost and usage chart (matches the console legend). */
 export const COST_SERVICES: { name: CostService; color: string }[] = [
@@ -52,10 +46,13 @@ export const HOURLY_PRICES: Record<string, { service: CostService; rate: number 
   "rds:storage-gb": { service: "Relational Database Service", rate: 0.138 / 730 },
   // S3 (per GB-month → hourly)
   "s3:standard-gb": { service: "S3", rate: 0.025 / 730 },
+  "s3:intelligent-tiering-gb": { service: "S3", rate: 0.025 / 730 },
+  "s3:onezone-ia-gb": { service: "S3", rate: 0.011 / 730 },
+  "s3:glacier-gb": { service: "S3", rate: 0.0045 / 730 },
+  "s3:deep-archive-gb": { service: "S3", rate: 0.002 / 730 },
   "s3:standard-ia-gb": { service: "S3", rate: 0.0138 / 730 },
   "s3:glacier-ir-gb": { service: "S3", rate: 0.005 / 730 },
 };
-
 const REGION_MULTIPLIER: Record<string, number> = {
   "us-east-1": 0.8,
   "us-east-2": 0.8,
@@ -73,3 +70,14 @@ export function hourlyRate(priceKey: string, region: string, quantity = 1): numb
   const mult = REGION_MULTIPLIER[base] ?? 1;
   return p.rate * mult * quantity;
 }
+
+/** Lab billing uses AWS minimum sizes/durations and per-GB retrieval charges. */
+export const S3_CLASS_PRICING = {
+  STANDARD: { minimumDays: 0, minimumBytes: 0, retrievalPerGb: 0 },
+  INTELLIGENT_TIERING: { minimumDays: 0, minimumBytes: 0, retrievalPerGb: 0 },
+  STANDARD_IA: { minimumDays: 30, minimumBytes: 128 * 1024, retrievalPerGb: 0.01 },
+  ONEZONE_IA: { minimumDays: 30, minimumBytes: 128 * 1024, retrievalPerGb: 0.01 },
+  GLACIER_IR: { minimumDays: 90, minimumBytes: 128 * 1024, retrievalPerGb: 0.03 },
+  GLACIER: { minimumDays: 90, minimumBytes: 40 * 1024, retrievalPerGb: 0.01 },
+  DEEP_ARCHIVE: { minimumDays: 180, minimumBytes: 40 * 1024, retrievalPerGb: 0.02 },
+};

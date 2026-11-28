@@ -10,3 +10,5 @@ export async function PATCH(req: Request, ctx: Context) {
 export async function DELETE(req: Request, ctx: Context) {
   return consoleS3(req, "bucket", (await ctx.params).bucket);
 }
+
+export { PATCH as GET };

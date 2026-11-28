@@ -1,20 +1,33 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AlertTriangle, ExternalLink } from "lucide-react";
 import type {
   DeleteObjectsInput,
   DeleteObjectsResult,
+  FolderSize,
   ObjectOp,
+  ObjectView,
   PresignInput,
   PresignResult,
   StorageClass,
 } from "@/lib/s3-types";
 import type { Tag } from "@/lib/vpc-plan";
-import { CopyButton, ErrorAlert, Modal, send } from "@/components/vpc/ui";
+import { CopyButton, ErrorAlert, Modal } from "@/components/vpc/ui";
 import { btn, btnPrimary, field, fieldError } from "@/components/vpc/styles";
-import { S3TagEditor } from "./S3Ui";
-import { dash, STORAGE_CLASSES, when } from "./format";
+import { buildMetadataPayload, MetadataRowsEditor, S3TagEditor, useOrigin, type MetadataRow } from "./S3Ui";
+import {
+  dash,
+  downloadObjectAs,
+  findSystemMetadataValue,
+  formatBytes,
+  formatNumber,
+  formatS3Error,
+  normalizeSystemMetadata,
+  s3Send,
+  STORAGE_CLASSES,
+  when,
+} from "./format";
 
 export type DeleteTarget = {
   key: string;
@@ -56,7 +69,7 @@ export function CreateFolderModal({
       const data = (await res.json().catch(() => ({}))) as { error?: string };
       setBusy(false);
       if (!res.ok) {
-        setError(data.error ?? "Couldn't create the folder.");
+        setError(formatS3Error(res.status, data.error, "Couldn't create the folder."));
         return;
       }
       onCreated();
@@ -101,7 +114,7 @@ export function CreateFolderModal({
           }}
         />
       </label>
-      <p className="mt-2 font-mono text-xs text-muted break-all">
+      <p className="mt-2 break-all font-mono text-xs text-muted">
         Destination: s3://{bucket}/{fullKey || `${prefix}<folder>/`}
       </p>
     </Modal>
@@ -112,17 +125,21 @@ export function DeleteObjectsModal({
   bucket,
   items,
   permanent,
+  objectLockEnabled = false,
+  isOwner = true,
   onClose,
   onDeleted,
 }: {
   bucket: string;
   items: DeleteTarget[];
-  /** True when unversioned or deleting explicit versionIds (requires typing "permanently delete"). */
   permanent: boolean;
+  objectLockEnabled?: boolean;
+  isOwner?: boolean;
   onClose: () => void;
   onDeleted: () => void;
 }) {
   const [confirm, setConfirm] = useState("");
+  const [bypassGovernance, setBypassGovernance] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [itemErrors, setItemErrors] = useState<{ key: string; message: string }[]>([]);
@@ -138,8 +155,9 @@ export function DeleteObjectsModal({
       objects: items.map((it) =>
         it.versionId !== undefined ? { key: it.key, versionId: it.versionId } : { key: it.key },
       ),
+      ...(isOwner && bypassGovernance ? { bypassGovernanceRetention: true } : {}),
     };
-    const res = await send(`/api/s3/buckets/${encodeURIComponent(bucket)}/objects`, "DELETE", body);
+    const res = await s3Send(`/api/s3/buckets/${encodeURIComponent(bucket)}/objects`, "DELETE", body);
     setBusy(false);
     if (!res.ok) {
       setError(res.error ?? "Couldn't delete the selected objects.");
@@ -147,7 +165,15 @@ export function DeleteObjectsModal({
     }
     const result = res as unknown as DeleteObjectsResult;
     if (result.errors?.length) {
-      setItemErrors(result.errors);
+      setItemErrors(
+        result.errors.map((e) => ({
+          key: e.key,
+          message:
+            e.code === "AccessDenied" && !/access denied/i.test(e.message)
+              ? `Access denied: ${e.message}`
+              : e.message,
+        })),
+      );
       if (!result.deleted?.length) return;
     }
     onDeleted();
@@ -224,6 +250,21 @@ export function DeleteObjectsModal({
         </table>
       </div>
 
+      {isOwner && objectLockEnabled && permanent && (
+        <label className="mt-3 flex cursor-pointer items-start gap-2 rounded-lg border border-line bg-[#f9f9fa] p-3 text-xs">
+          <input
+            type="checkbox"
+            className="mt-0.5"
+            checked={bypassGovernance}
+            onChange={(e) => setBypassGovernance(e.target.checked)}
+          />
+          <span>
+            <b className="text-[#0f141a]">Bypass governance retention</b> — Permanently delete object versions protected
+            by Object Lock in Governance mode (Compliance mode and Legal Hold cannot be bypassed).
+          </span>
+        </label>
+      )}
+
       {needsTypedConfirm && (
         <label className="mt-4 block text-sm">
           To confirm deletion, type <b>permanently delete</b>:
@@ -255,6 +296,7 @@ export function PresignModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<PresignResult | null>(null);
+  const origin = useOrigin();
 
   const maxMinutes = 7 * 24 * 60;
   const maxHours = 7 * 24;
@@ -280,7 +322,7 @@ export function PresignModal({
       method: "GET",
       expiresInSeconds: seconds,
     };
-    const res = await send("/api/s3/presign", "POST", body);
+    const res = await s3Send("/api/s3/presign", "POST", body);
     setBusy(false);
     if (!res.ok) {
       setError(res.error ?? "Couldn't create a presigned URL.");
@@ -294,9 +336,7 @@ export function PresignModal({
   }
 
   const fullUrl =
-    result && typeof window !== "undefined" && result.url.startsWith("/")
-      ? `${window.location.origin}${result.url}`
-      : result?.url ?? "";
+    result && origin && result.url.startsWith("/") ? `${origin}${result.url}` : result?.url ?? "";
 
   return (
     <Modal
@@ -349,7 +389,7 @@ export function PresignModal({
             <option value="hours">Hours</option>
           </select>
         </label>
-        <div className="text-xs text-muted pb-2">Up to 7 days (168 hours) · Method: GET</div>
+        <div className="pb-2 text-xs text-muted">Up to 7 days (168 hours) · Method: GET</div>
       </div>
 
       {result && (
@@ -358,7 +398,7 @@ export function PresignModal({
             <span className="font-bold text-[#0f141a]">Presigned URL</span>
             <span className="text-muted">Expires {when(result.expiresAt)}</span>
           </div>
-          <div className="mt-2 flex items-start gap-2 rounded-lg border border-line bg-white p-2.5 font-mono text-xs break-all">
+          <div className="mt-2 flex items-start gap-2 break-all rounded-lg border border-line bg-white p-2.5 font-mono text-xs">
             <span className="flex-1 select-all">{fullUrl}</span>
             <CopyButton value={fullUrl} label="Copy" />
           </div>
@@ -380,6 +420,7 @@ export function CopyObjectModal({
   sourceBucket,
   objectKey,
   versionId,
+  sourceObject,
   buckets,
   onClose,
   onCopied,
@@ -387,12 +428,41 @@ export function CopyObjectModal({
   sourceBucket: string;
   objectKey: string;
   versionId?: string | null;
+  sourceObject?: ObjectView;
   buckets: { name: string; region: string }[];
   onClose: () => void;
   onCopied: () => void;
 }) {
-  const [targetBucket, setTargetBucket] = useState(sourceBucket);
+  const bucketOptions = buckets.some((b) => b.name === sourceBucket)
+    ? buckets
+    : [{ name: sourceBucket, region: "current bucket" }, ...buckets];
+  const defaultDest = buckets.some((b) => b.name === sourceBucket)
+    ? sourceBucket
+    : (buckets[0]?.name ?? sourceBucket);
+
+  const [targetBucket, setTargetBucket] = useState(defaultDest);
   const [targetKey, setTargetKey] = useState(objectKey);
+  const [overrideClass, setOverrideClass] = useState(false);
+  const [storageClass, setStorageClass] = useState<StorageClass>("STANDARD");
+  const [metadataDirective, setMetadataDirective] = useState<"COPY" | "REPLACE">("COPY");
+  const [replaceRows, setReplaceRows] = useState<MetadataRow[]>(() => {
+    if (!sourceObject) return [{ kind: "system", key: "Content-Type", value: "application/octet-stream" }];
+    const ct = findSystemMetadataValue(sourceObject.systemMetadata, "Content-Type") ?? sourceObject.contentType;
+    const sys: MetadataRow[] = [
+      { kind: "system", key: "Content-Type", value: ct },
+      ...normalizeSystemMetadata(sourceObject.systemMetadata)
+        .filter(([k]) => k.toLowerCase() !== "content-type")
+        .map(([key, value]) => ({ kind: "system" as const, key, value })),
+    ];
+    const usr: MetadataRow[] = Object.entries(sourceObject.metadata ?? {}).map(([key, value]) => ({
+      kind: "user" as const,
+      key,
+      value,
+    }));
+    return [...sys, ...usr];
+  });
+  const [overrideTags, setOverrideTags] = useState(false);
+  const [tags, setTags] = useState<Tag[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -400,6 +470,15 @@ export function CopyObjectModal({
     if (!targetBucket || !targetKey.trim()) {
       setError("Choose a destination bucket and key.");
       return;
+    }
+    let replaced: { metadata: Record<string, string>; systemMetadata: Record<string, string> } | null = null;
+    if (metadataDirective === "REPLACE") {
+      const built = buildMetadataPayload(replaceRows);
+      if ("error" in built) {
+        setError(built.error);
+        return;
+      }
+      replaced = built;
     }
     setBusy(true);
     setError(null);
@@ -409,8 +488,12 @@ export function CopyObjectModal({
       ...(versionId !== undefined ? { versionId } : {}),
       targetBucket,
       targetKey: targetKey.trim().replace(/^\/+/, ""),
+      ...(overrideClass ? { storageClass } : {}),
+      metadataDirective,
+      ...(replaced ? { metadata: replaced.metadata, systemMetadata: replaced.systemMetadata } : {}),
+      ...(overrideTags ? { tags: tags.filter((t) => t.key.trim() !== "") } : {}),
     };
-    const res = await send(
+    const res = await s3Send(
       `/api/s3/buckets/${encodeURIComponent(sourceBucket)}/object-op`,
       "POST",
       body,
@@ -428,6 +511,7 @@ export function CopyObjectModal({
     <Modal
       title="Copy object"
       onClose={onClose}
+      wide
       footer={
         <>
           <button type="button" className={btn} onClick={onClose}>
@@ -449,22 +533,22 @@ export function CopyObjectModal({
           </>
         )}
       </p>
-      <div className="mt-4 space-y-4">
-        <label className="block text-sm font-bold">
+      <div className="mt-4 space-y-4 text-sm">
+        <label className="block font-bold">
           Destination bucket
           <select
             className={`${field} mt-1 font-normal`}
             value={targetBucket}
             onChange={(e) => setTargetBucket(e.target.value)}
           >
-            {buckets.map((b) => (
+            {bucketOptions.map((b) => (
               <option key={b.name} value={b.name}>
                 {b.name} ({b.region})
               </option>
             ))}
           </select>
         </label>
-        <label className="block text-sm font-bold">
+        <label className="block font-bold">
           Destination key (prefix + file name)
           <input
             className={`${field} mt-1 font-normal`}
@@ -473,157 +557,349 @@ export function CopyObjectModal({
             placeholder="archive/file.txt"
           />
         </label>
+
+        <div className="space-y-3 rounded-xl border border-line bg-[#f9f9fa] p-3.5">
+          <div>
+            <label className="flex cursor-pointer items-center gap-2 text-xs font-bold">
+              <input
+                type="checkbox"
+                checked={overrideClass}
+                onChange={(e) => setOverrideClass(e.target.checked)}
+              />
+              Specify destination storage class
+            </label>
+            {overrideClass && (
+              <select
+                aria-label="Destination storage class"
+                className={`${field} mt-1.5`}
+                value={storageClass}
+                onChange={(e) => setStorageClass(e.target.value as StorageClass)}
+              >
+                {STORAGE_CLASSES.map((sc) => (
+                  <option key={sc.value} value={sc.value}>
+                    {sc.label}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
+          <fieldset className="space-y-1.5 text-xs">
+            <legend className="font-bold">Metadata</legend>
+            <label className="flex cursor-pointer items-center gap-2">
+              <input
+                type="radio"
+                name="copy-meta-dir"
+                checked={metadataDirective === "COPY"}
+                onChange={() => setMetadataDirective("COPY")}
+              />
+              Copy existing metadata from source object
+            </label>
+            <label className="flex cursor-pointer items-center gap-2">
+              <input
+                type="radio"
+                name="copy-meta-dir"
+                checked={metadataDirective === "REPLACE"}
+                onChange={() => setMetadataDirective("REPLACE")}
+              />
+              Replace existing metadata with new metadata
+            </label>
+            {metadataDirective === "REPLACE" && (
+              <div className="pt-2">
+                <MetadataRowsEditor rows={replaceRows} onChange={setReplaceRows} disabled={busy} />
+              </div>
+            )}
+          </fieldset>
+
+          <div>
+            <label className="flex cursor-pointer items-center gap-2 text-xs font-bold">
+              <input
+                type="checkbox"
+                checked={overrideTags}
+                onChange={(e) => setOverrideTags(e.target.checked)}
+              />
+              Specify new object tags on copy
+            </label>
+            {overrideTags && (
+              <div className="mt-2">
+                <S3TagEditor tags={tags} onChange={setTags} max={10} />
+              </div>
+            )}
+          </div>
+        </div>
       </div>
     </Modal>
   );
 }
 
-export function EditStorageClassModal({
-  bucket,
+export function MoveObjectModal({
+  sourceBucket,
   objectKey,
-  current,
+  buckets,
   onClose,
-  onSaved,
+  onMoved,
 }: {
-  bucket: string;
+  sourceBucket: string;
   objectKey: string;
-  current: StorageClass;
+  buckets: { name: string; region: string }[];
   onClose: () => void;
-  onSaved: () => void;
+  onMoved: (targetBucket: string, targetKey: string) => void;
 }) {
-  const [storageClass, setStorageClass] = useState<StorageClass>(current);
+  const bucketOptions = buckets.some((b) => b.name === sourceBucket)
+    ? buckets
+    : [{ name: sourceBucket, region: "current bucket" }, ...buckets];
+  const defaultDest = buckets.some((b) => b.name === sourceBucket)
+    ? sourceBucket
+    : (buckets[0]?.name ?? sourceBucket);
+  const [targetBucket, setTargetBucket] = useState(defaultDest);
+  const [targetKey, setTargetKey] = useState(objectKey);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   async function submit() {
-    setBusy(true);
-    setError(null);
-    const body: ObjectOp = { op: "storage-class", key: objectKey, storageClass };
-    const res = await send(`/api/s3/buckets/${encodeURIComponent(bucket)}/object-op`, "POST", body);
-    setBusy(false);
-    if (!res.ok) {
-      setError(res.error ?? "Couldn't update storage class.");
+    const cleanedKey = targetKey.trim().replace(/^\/+/, "");
+    if (!targetBucket || !cleanedKey) {
+      setError("Choose a destination bucket and key.");
       return;
     }
-    onSaved();
+    if (targetBucket === sourceBucket && cleanedKey === objectKey) {
+      setError("Destination must differ from the source location.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    const body: ObjectOp = {
+      op: "move",
+      key: objectKey,
+      targetBucket,
+      targetKey: cleanedKey,
+    };
+    const res = await s3Send(
+      `/api/s3/buckets/${encodeURIComponent(sourceBucket)}/object-op`,
+      "POST",
+      body,
+    );
+    setBusy(false);
+    if (!res.ok) {
+      setError(res.error ?? "Couldn't move the object.");
+      return;
+    }
+    onMoved(targetBucket, cleanedKey);
     onClose();
   }
 
   return (
     <Modal
-      title="Edit storage class"
+      title="Move object"
       onClose={onClose}
       footer={
         <>
           <button type="button" className={btn} onClick={onClose}>
             Cancel
           </button>
-          <button type="button" className={btnPrimary} disabled={busy} onClick={submit}>
-            {busy ? "Saving…" : "Save changes"}
+          <button type="button" className={btnPrimary} disabled={busy || !targetKey.trim()} onClick={submit}>
+            {busy ? "Moving…" : "Move"}
           </button>
         </>
       }
     >
       <ErrorAlert message={error} />
       <p className="text-sm text-[#414d5c]">
-        Update the storage class for the latest version of <code className="break-all">{objectKey}</code>.
+        Copies the latest version of <code className="break-all">s3://{sourceBucket}/{objectKey}</code> to the
+        destination and deletes the source object.
       </p>
-      <fieldset className="mt-4 space-y-2">
-        <legend className="sr-only">Storage class</legend>
-        {STORAGE_CLASSES.map((sc) => (
-          <label
-            key={sc.value}
-            className={`flex cursor-pointer items-start gap-2.5 rounded-xl border p-3 text-sm ${
-              storageClass === sc.value ? "border-link bg-[#f0f7ff]" : "border-line hover:bg-[#f9f9fa]"
-            }`}
+      <div className="mt-4 space-y-4 text-sm">
+        <label className="block font-bold">
+          Destination bucket
+          <select
+            className={`${field} mt-1 font-normal`}
+            value={targetBucket}
+            onChange={(e) => setTargetBucket(e.target.value)}
           >
-            <input
-              type="radio"
-              name="edit-storage-class"
-              className="mt-0.5"
-              checked={storageClass === sc.value}
-              onChange={() => setStorageClass(sc.value)}
-            />
-            <span>
-              <span className="font-bold">{sc.label}</span>
-              <span className="mt-0.5 block text-xs text-[#414d5c]">{sc.description}</span>
-            </span>
-          </label>
-        ))}
-      </fieldset>
+            {bucketOptions.map((b) => (
+              <option key={b.name} value={b.name}>
+                {b.name} ({b.region})
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="block font-bold">
+          Destination key
+          <input
+            className={`${field} mt-1 font-normal`}
+            value={targetKey}
+            onChange={(e) => setTargetKey(e.target.value)}
+          />
+        </label>
+      </div>
     </Modal>
   );
 }
 
-export function EditObjectTagsModal({
-  bucket,
-  objectKey,
-  versionId,
-  currentTags,
+export function DownloadAsModal({
+  downloadUrl,
+  defaultFileName,
   onClose,
-  onSaved,
 }: {
-  bucket: string;
-  objectKey: string;
-  versionId?: string | null;
-  currentTags: Tag[];
+  downloadUrl: string;
+  defaultFileName: string;
   onClose: () => void;
-  onSaved: () => void;
 }) {
-  const [tags, setTags] = useState<Tag[]>(currentTags.map((t) => ({ ...t })));
-  const [errors, setErrors] = useState<Record<string, string>>({});
-  const [error, setError] = useState<string | null>(null);
+  const [filename, setFilename] = useState(defaultFileName);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   async function submit() {
-    setBusy(true);
-    setError(null);
-    setErrors({});
-    const body: ObjectOp = {
-      op: "tags",
-      key: objectKey,
-      ...(versionId !== undefined ? { versionId } : {}),
-      tags: tags.filter((t) => t.key.trim() !== "" || t.value.trim() !== ""),
-    };
-    const res = await send(`/api/s3/buckets/${encodeURIComponent(bucket)}/object-op`, "POST", body);
-    setBusy(false);
-    if (!res.ok) {
-      setErrors(res.errors ?? {});
-      setError(res.error ?? "Couldn't save tags.");
+    const clean = filename.trim();
+    if (!clean) {
+      setError("Enter a file name.");
       return;
     }
-    onSaved();
+    setBusy(true);
+    setError(null);
+    const res = await downloadObjectAs(downloadUrl, clean);
+    setBusy(false);
+    if (!res.ok) {
+      setError(res.error ?? "Download failed.");
+      return;
+    }
     onClose();
   }
 
   return (
     <Modal
-      title="Edit object tags"
+      title="Download as"
       onClose={onClose}
-      wide
       footer={
         <>
           <button type="button" className={btn} onClick={onClose}>
             Cancel
           </button>
-          <button type="button" className={btnPrimary} disabled={busy} onClick={submit}>
-            {busy ? "Saving…" : "Save changes"}
+          <button type="button" className={btnPrimary} disabled={busy || !filename.trim()} onClick={submit}>
+            {busy ? "Downloading…" : "Download"}
           </button>
         </>
       }
     >
       <ErrorAlert message={error} />
-      <p className="mb-3 text-sm text-[#414d5c]">
-        Tags for <code className="break-all">{objectKey}</code>
-        {versionId !== undefined && (
-          <>
-            {" "}
-            (version <code className="font-mono">{versionId ?? "null"}</code>)
-          </>
-        )}
-        .
+      <label className="block text-sm font-bold">
+        Save file as
+        <input
+          className={`${field} mt-1.5 font-normal`}
+          value={filename}
+          onChange={(e) => setFilename(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && filename.trim() && !busy) {
+              e.preventDefault();
+              submit();
+            }
+          }}
+        />
+      </label>
+    </Modal>
+  );
+}
+
+export function CalculateSizeModal({
+  bucket,
+  folderPrefixes,
+  selectedObjects,
+  fallbackPrefix,
+  onClose,
+}: {
+  bucket: string;
+  folderPrefixes: string[];
+  selectedObjects: { key: string; sizeBytes: number }[];
+  fallbackPrefix: string;
+  onClose: () => void;
+}) {
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [totalObjects, setTotalObjects] = useState(0);
+  const [totalBytes, setTotalBytes] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    async function compute() {
+      setLoading(true);
+      setError(null);
+      try {
+        const prefixesToQuery =
+          folderPrefixes.length > 0 || selectedObjects.length > 0
+            ? folderPrefixes
+            : [fallbackPrefix];
+
+        let objCount = selectedObjects.length;
+        let byteCount = selectedObjects.reduce((s, o) => s + o.sizeBytes, 0);
+
+        for (const p of prefixesToQuery) {
+          const qs = new URLSearchParams();
+          if (p) qs.set("prefix", p);
+          const res = await fetch(
+            `/api/s3/buckets/${encodeURIComponent(bucket)}/folder-size?${qs.toString()}`,
+            { cache: "no-store" },
+          );
+          const data = (await res.json().catch(() => ({}))) as Partial<FolderSize> & { error?: string };
+          if (!res.ok) {
+            if (active) setError(formatS3Error(res.status, data.error, "Couldn't calculate total size."));
+            return;
+          }
+          objCount += Number(data.objects ?? 0);
+          byteCount += Number(data.bytes ?? 0);
+        }
+
+        if (active) {
+          setTotalObjects(objCount);
+          setTotalBytes(byteCount);
+        }
+      } catch {
+        if (active) setError("Network error while calculating size.");
+      } finally {
+        if (active) setLoading(false);
+      }
+    }
+    compute();
+    return () => {
+      active = false;
+    };
+  }, [bucket, fallbackPrefix, folderPrefixes, selectedObjects]);
+
+  const scopeLabel =
+    folderPrefixes.length === 0 && selectedObjects.length === 0
+      ? fallbackPrefix
+        ? `s3://${bucket}/${fallbackPrefix}`
+        : `s3://${bucket}/`
+      : `${folderPrefixes.length} folder(s) and ${selectedObjects.length} object(s)`;
+
+  return (
+    <Modal
+      title="Calculate total size"
+      onClose={onClose}
+      footer={
+        <button type="button" className={btnPrimary} onClick={onClose}>
+          Close
+        </button>
+      }
+    >
+      <ErrorAlert message={error} />
+      <p className="text-xs text-[#414d5c]">
+        Scope: <code className="break-all font-mono">{scopeLabel}</code>
       </p>
-      <S3TagEditor tags={tags} onChange={setTags} errors={errors} max={10} />
+      {loading ? (
+        <p className="py-6 text-center text-sm text-muted">Calculating…</p>
+      ) : !error ? (
+        <div className="mt-4 grid gap-4 sm:grid-cols-2">
+          <div className="rounded-xl border border-line bg-[#f9f9fa] p-4">
+            <div className="text-xs font-bold uppercase tracking-wide text-muted">Total number of objects</div>
+            <div className="mt-1 text-2xl font-bold text-[#0f141a]">{formatNumber(totalObjects)}</div>
+          </div>
+          <div className="rounded-xl border border-line bg-[#f9f9fa] p-4">
+            <div className="text-xs font-bold uppercase tracking-wide text-muted">Total size</div>
+            <div className="mt-1 text-2xl font-bold text-[#0f141a]">{formatBytes(totalBytes)}</div>
+            <div className="mt-0.5 text-xs text-muted">{formatNumber(totalBytes)} bytes</div>
+          </div>
+        </div>
+      ) : null}
     </Modal>
   );
 }

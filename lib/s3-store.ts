@@ -3,17 +3,32 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { db } from "./db";
 import { addNotification } from "./console-data";
 import { REGIONS } from "./regions";
-import { hourlyRate } from "./pricing";
-import { parsePolicy, isPublicPolicy } from "./s3-policy";
+import { hourlyRate, S3_CLASS_PRICING } from "./pricing";
+import { parsePolicy, isPublicPolicy, type PolicyAction } from "./s3-policy";
+import { s3EarlyDeletionCost } from "./cost";
+import { canonicalUserId, privateAcl, normalizeAcl, publicAcl } from "./s3-acl";
+import { accountNumber, dataOf, effectiveBpa, encryptionConfig, type BucketData } from "./s3-config";
+import { assertDeletable, defaultLock, emptyLock, validateRetention } from "./s3-object-lock";
+import { readable, restoreRequest, accessTier } from "./s3-tiering";
+import { lifecycleMatches } from "./s3-lifecycle";
+import { applyBucketSettings } from "./s3-bucket-settings";
+import { requireAccess, canAccess } from "./s3-auth";
+import { emitEvent } from "./s3-events";
+import { settleReplication, replicationMetrics } from "./s3-replication";
+import { settleInventory } from "./s3-inventory";
+import { settleLogs } from "./s3-logging";
+import { abortDueMultipart, multipartUsage } from "./s3-multipart";
+import { validateWebsite } from "./s3-website";
 import { objectUrl } from "./s3-url";
 import {
   contentTypeFor,
   maxObjectBytes,
+  maxPartBytes,
+  copyStoredFile,
   quotaBytes,
   removeFile,
   writeBuffer,
   writeStream,
-  readFileStream,
   type StoredBytes,
 } from "./s3-storage";
 import {
@@ -39,16 +54,23 @@ import type {
   S3Metrics,
   S3Overview,
   StorageClass,
+  EncryptionConfig,
+  ChecksumAlgorithm,
+  CannedAcl,
 } from "./s3-types";
 import type { Tag } from "./vpc-plan";
-
 export { S3Error } from "./s3-validation";
+
 export type Account = { id: string; accountId: string };
-type BucketData = Pick<
-  BucketView,
-  "versioning" | "blockPublicAccess" | "policy" | "website" | "lifecycleRules" | "tags"
->;
-export type BucketRow = { name: string; account_id: string; region: string; created_at: number; data: string };
+
+export type BucketRow = {
+  name: string;
+  account_id: string;
+  region: string;
+  created_at: number;
+  data: string;
+};
+
 export type ObjectRow = {
   id: string;
   account_id: string;
@@ -66,11 +88,127 @@ export type ObjectRow = {
   file_id: string | null;
   created_at: number;
   noncurrent_since: number | null;
+  encrypted: number;
+  details: string;
 };
-const CLASSES: StorageClass[] = ["STANDARD", "STANDARD_IA", "GLACIER_IR"];
-const LABELS = { STANDARD: "Standard", STANDARD_IA: "Standard-IA", GLACIER_IR: "Glacier Instant Retrieval" };
-const PRICE = { STANDARD: "standard", STANDARD_IA: "standard-ia", GLACIER_IR: "glacier-ir" };
-const dataOf = (b: BucketRow): BucketData => JSON.parse(b.data);
+
+export const CLASSES: StorageClass[] = [
+  "STANDARD",
+  "INTELLIGENT_TIERING",
+  "STANDARD_IA",
+  "ONEZONE_IA",
+  "GLACIER_IR",
+  "GLACIER",
+  "DEEP_ARCHIVE",
+];
+const LABELS: Record<StorageClass, string> = {
+  STANDARD: "Standard",
+  INTELLIGENT_TIERING: "Intelligent-Tiering",
+  STANDARD_IA: "Standard-IA",
+  ONEZONE_IA: "One Zone-IA",
+  GLACIER_IR: "Glacier Instant Retrieval",
+  GLACIER: "Glacier Flexible Retrieval",
+  DEEP_ARCHIVE: "Glacier Deep Archive",
+};
+const PRICE: Record<StorageClass, string> = {
+  STANDARD: "standard",
+  INTELLIGENT_TIERING: "intelligent-tiering",
+  STANDARD_IA: "standard-ia",
+  ONEZONE_IA: "onezone-ia",
+  GLACIER_IR: "glacier-ir",
+  GLACIER: "glacier",
+  DEEP_ARCHIVE: "deep-archive",
+};
+export { dataOf } from "./s3-config";
+
+export type ObjectDetails = Pick<
+  ObjectView,
+  | "systemMetadata"
+  | "ownerId"
+  | "acl"
+  | "encryption"
+  | "checksum"
+  | "multipartParts"
+  | "objectLock"
+  | "replicationStatus"
+  | "restore"
+  | "tieringTier"
+  | "lastAccessed"
+> & { restoreDays?: number; classSince?: number; replicationCompletedAt?: number };
+
+const SYSTEM_METADATA_KEYS: Record<string, string> = {
+  "cache-control": "Cache-Control",
+  "content-disposition": "Content-Disposition",
+  "content-encoding": "Content-Encoding",
+  "content-language": "Content-Language",
+  expires: "Expires",
+  "x-amz-website-redirect-location": "x-amz-website-redirect-location",
+};
+
+function canonicalSystemMetadata(input: Record<string, string> | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!input || typeof input !== "object" || Array.isArray(input)) return out;
+  for (const [k, v] of Object.entries(input)) {
+    const canonical = SYSTEM_METADATA_KEYS[k.toLowerCase()];
+    if (canonical && typeof v === "string") {
+      out[canonical] = v;
+    }
+  }
+  return out;
+}
+
+export function detailsOf(row: ObjectRow): ObjectDetails {
+  const owner = accountNumber(row.account_id);
+  const parsed = JSON.parse(row.details || "{}") as Partial<ObjectDetails>;
+  return {
+    ownerId: canonicalUserId(owner),
+    acl: privateAcl(owner),
+    encryption: { type: "SSE-S3", kmsKeyArn: null, bucketKey: false },
+    checksum: null,
+    multipartParts: null,
+    objectLock: emptyLock(),
+    replicationStatus: null,
+    restore: null,
+    tieringTier: row.storage_class === "INTELLIGENT_TIERING" ? "FREQUENT_ACCESS" : null,
+    lastAccessed: row.created_at,
+    ...parsed,
+    systemMetadata: canonicalSystemMetadata(parsed.systemMetadata),
+  };
+}
+
+export function saveDetails(row: ObjectRow, details: ObjectDetails) {
+  row.details = JSON.stringify(details);
+  db.prepare("UPDATE s3_objects SET details = ? WHERE id = ?").run(row.details, row.id);
+}
+
+export function chargeUsage(accountId: string, amount: number) {
+  if (amount <= 0) return;
+  const month = new Date().toISOString().slice(0, 7);
+  db.prepare(
+    "INSERT INTO usage_records VALUES (?, 'S3', ?, ?) ON CONFLICT(account_id, service, month) DO UPDATE SET amount = amount + excluded.amount",
+  ).run(accountId, month, amount);
+}
+
+function settleBucket(account: Account, name: string) {
+  settleS3(account);
+  const bucket = rawBucket(name);
+  if (bucket && bucket.account_id !== account.id)
+    settleS3({ id: bucket.account_id, accountId: accountNumber(bucket.account_id) });
+}
+
+function accessible(
+  account: Account,
+  name: string,
+  action: `s3:${string}`,
+  key: string | null = null,
+  versionId?: string | null,
+): BucketRow {
+  const bucket = rawBucket(name);
+  if (!bucket) throw new S3Error("Bucket not found.", 404);
+  requireAccess(bucket, key, action, account, {}, versionId);
+  return rawBucket(name)!;
+}
+
 /** Run synchronous S3 state changes atomically. */
 export function transaction<T>(fn: () => T): T {
   db.exec("BEGIN IMMEDIATE");
@@ -98,9 +236,11 @@ function owned(account: Account, name: string): BucketRow {
   return b;
 }
 
-function objects(b: string): ObjectRow[] {
+export function objects(b: string): ObjectRow[] {
   return db
-    .prepare("SELECT * FROM s3_objects WHERE bucket = ? ORDER BY key COLLATE BINARY, created_at DESC, rowid DESC")
+    .prepare(
+      "SELECT * FROM s3_objects WHERE bucket = ? ORDER BY key COLLATE BINARY, created_at DESC, rowid DESC",
+    )
     .all(b) as ObjectRow[];
 }
 
@@ -124,8 +264,11 @@ export function rawObject(bucket: string, key: string, versionId?: string | null
   );
 }
 
-function objectView(r: ObjectRow): ObjectView {
+export function objectView(r: ObjectRow): ObjectView {
+  const details = detailsOf(r);
   return {
+    ...details,
+    readable: readable(r.storage_class, details.tieringTier, details.restore),
     bucket: r.bucket,
     key: r.key,
     versionId: r.version_id,
@@ -145,21 +288,22 @@ function objectView(r: ObjectRow): ObjectView {
 }
 
 function totals(b: string) {
-  return db
+  const row = db
     .prepare(
       `SELECT COALESCE(SUM(size), 0) AS bytes, COUNT(CASE WHEN delete_marker = 0 AND is_latest = 1 THEN 1 END) AS
        objects
        FROM s3_objects
        WHERE bucket = ?`,
     )
-    .get(b) as { bytes: number; objects: number };
+    .get(b) as { bytes: number; objects: number } | undefined;
+  return { bytes: Number(row?.bytes ?? 0), objects: Number(row?.objects ?? 0) };
 }
 
 function classBytes(b: string, c: StorageClass) {
   return (
     db
       .prepare(
-        `SELECT COALESCE(SUM(size), 0) AS n
+        `SELECT COALESCE(SUM(MAX(size, ${S3_CLASS_PRICING[c].minimumBytes})), 0) AS n
          FROM s3_objects
          WHERE bucket = ? AND storage_class = ? AND delete_marker = 0`,
       )
@@ -167,20 +311,49 @@ function classBytes(b: string, c: StorageClass) {
   ).n;
 }
 
-function accountBytes(account: Account) {
+export function accountBytes(account: Account) {
   return (
-    db.prepare("SELECT COALESCE(SUM(size), 0) AS n FROM s3_objects WHERE account_id = ?").get(account.id) as {
-      n: number;
-    }
-  ).n;
+    (
+      db
+        .prepare("SELECT COALESCE(SUM(size), 0) AS n FROM s3_objects WHERE account_id = ?")
+        .get(account.id) as {
+        n: number;
+      }
+    ).n + multipartUsage(account).bytes
+  );
 }
 
 /** Must run in the same transaction as the mutation so bills and metrics never drift. */
-function recordStorage(b: BucketRow, now = Date.now()) {
+function classRate(bucket: BucketRow, storageClass: StorageClass) {
+  if (storageClass !== "INTELLIGENT_TIERING")
+    return hourlyRate(
+      `s3:${PRICE[storageClass]}-gb`,
+      bucket.region,
+      classBytes(bucket.name, storageClass) / 1024 ** 3,
+    );
+  return objects(bucket.name)
+    .filter((r) => !r.delete_marker && r.storage_class === storageClass)
+    .reduce((sum, row) => {
+      const tier = detailsOf(row).tieringTier;
+      const key =
+        tier === "INFREQUENT_ACCESS"
+          ? "standard-ia"
+          : tier === "ARCHIVE_INSTANT_ACCESS"
+            ? "glacier-ir"
+            : tier === "ARCHIVE_ACCESS"
+              ? "glacier"
+              : tier === "DEEP_ARCHIVE_ACCESS"
+                ? "deep-archive"
+                : "standard";
+      return sum + hourlyRate(`s3:${key}-gb`, bucket.region, row.size / 1024 ** 3);
+    }, 0);
+}
+
+export function recordStorage(b: BucketRow, now = Date.now()) {
   for (const c of CLASSES) {
     const bytes = classBytes(b.name, c),
       type = `S3 ${LABELS[c]} storage`;
-    const rate = hourlyRate(`s3:${PRICE[c]}-gb`, b.region, bytes / 1024 ** 3);
+    const rate = classRate(b, c);
     const old = db
       .prepare(
         `SELECT id, hourly_rate, started_at
@@ -206,43 +379,106 @@ function recordStorage(b: BucketRow, now = Date.now()) {
     }
   }
   const t = totals(b.name);
-  db.prepare("INSERT INTO s3_metric_events (account_id, bucket, t, bytes, objects) VALUES (?, ?, ?, ?, ?)").run(
-    b.account_id,
-    b.name,
-    now,
-    t.bytes,
-    t.objects,
-  );
+  db.prepare(
+    "INSERT INTO s3_metric_events (account_id, bucket, t, bytes, objects) VALUES (?, ?, ?, ?, ?)",
+  ).run(b.account_id, b.name, now, t.bytes, t.objects);
 }
 
 function bucketView(account: Account, b: BucketRow): BucketView {
   const d = dataOf(b),
-    t = totals(b.name),
-    policy = d.policy ? parsePolicy(d.policy, b.name) : null;
+    bpa = effectiveBpa(b, d),
+    ownerId = accountNumber(b.account_id),
+    canonical = canonicalUserId(ownerId),
+    isOwner = b.account_id === account.id;
+  const policy = d.policy ? parsePolicy(d.policy, b.name) : null;
+  const aclPublic = d.objectOwnership !== "BucketOwnerEnforced" && !bpa.ignorePublicAcls && publicAcl(d.acl);
   const access =
-    isPublicPolicy(policy) && !d.blockPublicAccess.restrictPublicBuckets
+    (isPublicPolicy(policy) && !bpa.restrictPublicBuckets) || aclPublic
       ? "Public"
-      : Object.values(d.blockPublicAccess).some(v => !v)
+      : Object.values(bpa).some((v) => !v)
         ? "Objects can be public"
         : "Bucket and objects not public";
+
+  if (isOwner) {
+    const t = totals(b.name);
+    const count = db
+      .prepare("SELECT COUNT(*) AS n FROM s3_access_points WHERE json_extract(data, '$.bucket') = ?")
+      .get(b.name) as { n: number };
+    return {
+      ...d,
+      name: b.name,
+      region: b.region,
+      arn: `arn:rivan:s3:::${b.name}`,
+      ownerId,
+      canonicalUserId: canonical,
+      isOwner: true,
+      createdAt: b.created_at,
+      mfaDelete: "Disabled",
+      effectiveBlockPublicAccess: bpa,
+      access,
+      websiteUrl: d.website ? `/s3-website/${b.name}/` : null,
+      objectCount: t.objects,
+      versionCount: objects(b.name).filter((o) => !o.delete_marker).length,
+      sizeBytes: t.bytes,
+      hourlyRate: CLASSES.reduce((n, c) => n + classRate(b, c), 0),
+      accessPointCount: Number(count?.n ?? 0),
+      replicationMetrics: replicationMetrics(b),
+    };
+  }
+
+  // Non-owners only see each bucket configuration when their policy grants the matching s3:Get* action.
+  const can = (action: PolicyAction) => canAccess(b, null, action, account);
+  const canPolicy = can("s3:GetBucketPolicy");
+  const canAcl = can("s3:GetBucketAcl");
+  const canBpa = can("s3:GetBucketPublicAccessBlock");
+  const canWebsite = can("s3:GetBucketWebsite");
+  const canReplication = can("s3:GetReplicationConfiguration");
+  const canNotifications = can("s3:GetBucketNotification");
+  const canAccelerate =
+    can("s3:GetBucketAccelerateConfiguration") || can("s3:GetAccelerateConfiguration");
+
   return {
-    ...d,
     name: b.name,
     region: b.region,
     arn: `arn:rivan:s3:::${b.name}`,
-    ownerId: account.accountId,
+    ownerId,
+    canonicalUserId: canonical,
+    isOwner: false,
     createdAt: b.created_at,
-    objectOwnership: "BucketOwnerEnforced",
-    encryption: "SSE-S3",
-    access,
-    websiteUrl: d.website ? `/s3-website/${b.name}/` : null,
-    objectCount: t.objects,
-    versionCount: objects(b.name).filter(o => !o.delete_marker).length,
-    sizeBytes: t.bytes,
-    hourlyRate: CLASSES.reduce(
-      (n, c) => n + hourlyRate(`s3:${PRICE[c]}-gb`, b.region, classBytes(b.name, c) / 1024 ** 3),
-      0,
-    ),
+    versioning: can("s3:GetBucketVersioning") ? d.versioning : "Unversioned",
+    mfaDelete: "Disabled",
+    objectOwnership: can("s3:GetBucketOwnershipControls") ? d.objectOwnership : "BucketOwnerEnforced",
+    acl: canAcl ? d.acl : { ownerId: canonical, ownerDisplayName: ownerId, grants: [] },
+    encryption: can("s3:GetEncryptionConfiguration")
+      ? d.encryption
+      : { type: "SSE-S3", kmsKeyArn: null, bucketKey: false },
+    blockPublicAccess: canBpa ? d.blockPublicAccess : { ...DEFAULT_BPA },
+    effectiveBlockPublicAccess: canBpa ? bpa : { ...DEFAULT_BPA },
+    policy: canPolicy ? d.policy : null,
+    cors: can("s3:GetBucketCORS") ? d.cors : null,
+    access: canPolicy && canAcl && canBpa ? access : "Only authorized users of this account",
+    website: canWebsite ? d.website : null,
+    websiteUrl: canWebsite && d.website ? `/s3-website/${b.name}/` : null,
+    lifecycleRules: can("s3:GetLifecycleConfiguration") ? d.lifecycleRules : [],
+    replicationRules: canReplication ? d.replicationRules : [],
+    inventoryConfigs: can("s3:GetInventoryConfiguration") ? d.inventoryConfigs : [],
+    logging: can("s3:GetBucketLogging") ? d.logging : null,
+    notifications: canNotifications ? d.notifications : [],
+    eventBridge: canNotifications ? d.eventBridge : false,
+    intelligentTiering: can("s3:GetIntelligentTieringConfiguration") ? d.intelligentTiering : [],
+    metricsConfigs: can("s3:GetMetricsConfiguration") ? d.metricsConfigs : [],
+    objectLock: can("s3:GetBucketObjectLockConfiguration")
+      ? d.objectLock
+      : { enabled: false, defaultRetention: null },
+    transferAcceleration: canAccelerate ? d.transferAcceleration : null,
+    requesterPays: can("s3:GetBucketRequestPayment") ? d.requesterPays : false,
+    tags: can("s3:GetBucketTagging") ? d.tags : [],
+    objectCount: 0,
+    versionCount: 0,
+    sizeBytes: 0,
+    hourlyRate: 0,
+    accessPointCount: 0,
+    replicationMetrics: canReplication ? replicationMetrics(b) : [],
   };
 }
 
@@ -255,53 +491,85 @@ export function createBucket(account: Account, input: CreateBucketInput) {
   if (typeof input.versioning !== "boolean") {
     invalid("versioning", "Versioning must be a boolean.");
   }
-  if (!REGIONS.some(r => r.code === input.region)) {
+  if (!REGIONS.some((r) => r.code === input.region)) {
     invalid("region", "Choose a supported region.");
   }
+  const defaults = dataOf({ account_id: account.id, data: "{}" });
+  const copied = input.copySettingsFrom ? dataOf(owned(account, input.copySettingsFrom)) : null;
   const d: BucketData = {
-    versioning: input.versioning ? "Enabled" : "Unversioned",
+    ...defaults,
+    ...(copied ? { objectOwnership: copied.objectOwnership, encryption: copied.encryption } : {}),
+    objectOwnership: input.objectOwnership ?? copied?.objectOwnership ?? "BucketOwnerEnforced",
+    encryption: encryptionConfig(
+      input.encryption ?? copied?.encryption ?? defaults.encryption,
+      input.region,
+      account.accountId,
+    ),
+    objectLock: { enabled: !!input.objectLock, defaultRetention: null },
+    versioning: input.versioning || input.objectLock ? "Enabled" : "Unversioned",
     blockPublicAccess: validateBpa(input.blockPublicAccess ?? DEFAULT_BPA),
     policy: null,
     website: null,
     lifecycleRules: [],
     tags: validateTags(input.tags ?? []),
   };
+  if (!["BucketOwnerEnforced", "BucketOwnerPreferred", "ObjectWriter"].includes(d.objectOwnership))
+    invalid("objectOwnership", "Invalid Object Ownership.");
   transaction(() => {
     const existing = rawBucket(input.name);
     if (existing) {
       invalid(
         "name",
-        existing.account_id === account.id ? "You already own a bucket with this name" : "Bucket name already exists",
+        existing.account_id === account.id
+          ? "You already own a bucket with this name"
+          : "Bucket name already exists",
       );
     }
     if (
-      (db.prepare("SELECT COUNT(*) AS n FROM s3_buckets WHERE account_id = ?").get(account.id) as { n: number }).n >=
-      100
+      (
+        db.prepare("SELECT COUNT(*) AS n FROM s3_buckets WHERE account_id = ?").get(account.id) as {
+          n: number;
+        }
+      ).n >= 100
     ) {
       invalid("name", "An account can have at most 100 buckets.");
     }
     // A reused global bucket name starts fresh metrics for its new incarnation.
     db.prepare("DELETE FROM s3_metric_events WHERE bucket = ?").run(input.name);
-    db.prepare("INSERT INTO s3_buckets (name, account_id, region, created_at, data) VALUES (?, ?, ?, ?, ?)").run(
-      input.name,
-      account.id,
-      input.region,
-      Date.now(),
-      JSON.stringify(d),
-    );
+    for (const table of ["s3_events", "s3_request_metrics", "s3_access_logs", "s3_analyzer_archives"]) {
+      db.prepare(`DELETE FROM ${table} WHERE bucket = ?`).run(input.name);
+    }
+    db.prepare(
+      "INSERT INTO s3_buckets (name, account_id, region, created_at, data) VALUES (?, ?, ?, ?, ?)",
+    ).run(input.name, account.id, input.region, Date.now(), JSON.stringify(d));
     addNotification(account.id, "s3", `Bucket ${input.name} created in ${input.region}.`);
   });
   return { name: input.name };
 }
 
-function removeRow(r: ObjectRow, files: (string | null)[]) {
+export function removeRow(r: ObjectRow, files: (string | null)[], bypass = false) {
+  assertDeletable(detailsOf(r).objectLock, bypass);
+  const config = S3_CLASS_PRICING[r.storage_class];
+  const b = rawBucket(r.bucket)!;
+  const rate = hourlyRate(
+    `s3:${PRICE[r.storage_class]}-gb`,
+    b.region,
+    Math.max(r.size, config.minimumBytes) / 1024 ** 3,
+  );
+  if (!r.delete_marker)
+    chargeUsage(
+      r.account_id,
+      s3EarlyDeletionCost(rate, detailsOf(r).classSince ?? r.created_at, config.minimumDays, Date.now()),
+    );
   db.prepare("DELETE FROM s3_objects WHERE id = ?").run(r.id);
   files.push(r.file_id);
 }
 
 function restoreLatest(bucket: string, key: string) {
   const latest = db
-    .prepare("SELECT id FROM s3_objects WHERE bucket = ? AND key = ? ORDER BY created_at DESC, rowid DESC LIMIT 1")
+    .prepare(
+      "SELECT id FROM s3_objects WHERE bucket = ? AND key = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    )
     .get(bucket, key) as { id: string } | undefined;
   db.prepare("UPDATE s3_objects SET is_latest = 0 WHERE bucket = ? AND key = ?").run(bucket, key);
   if (latest) {
@@ -309,7 +577,7 @@ function restoreLatest(bucket: string, key: string) {
   }
 }
 
-function insertObject(
+export function insertObject(
   account: Account,
   b: BucketRow,
   key: string,
@@ -333,7 +601,7 @@ function insertObject(
   ).run(now, b.name, key);
   const r: ObjectRow = {
     id: randomUUID(),
-    account_id: account.id,
+    account_id: b.account_id,
     bucket: b.name,
     key,
     version_id: version,
@@ -348,6 +616,8 @@ function insertObject(
     file_id: stored?.fileId ?? null,
     created_at: now,
     noncurrent_since: null,
+    encrypted: stored?.encrypted ? 1 : 0,
+    details: "{}",
   };
   db.prepare(
     `INSERT INTO s3_objects (id, account_id, bucket, key, version_id, is_latest, delete_marker, size, etag,
@@ -371,6 +641,60 @@ function insertObject(
     r.created_at,
     r.noncurrent_since,
   );
+  db.prepare("UPDATE s3_objects SET encrypted = ? WHERE id = ?").run(r.encrypted, r.id);
+  const owner = accountNumber(b.account_id);
+  const objectOwner =
+    d.objectOwnership === "BucketOwnerEnforced" ||
+    (d.objectOwnership === "BucketOwnerPreferred" && opts.acl === "bucket-owner-full-control")
+      ? owner
+      : account.accountId;
+  const acl = normalizeAcl(opts.acl ?? "private", objectOwner, owner, effectiveBpa(b, d));
+  if (
+    d.objectOwnership === "BucketOwnerEnforced" &&
+    opts.acl &&
+    !["private", "bucket-owner-full-control"].includes(String(opts.acl))
+  )
+    throw new S3Error("AccessControlListNotSupported: ACLs are disabled.");
+  const baseRetention = defaultLock(d.objectLock, now);
+  const retention = opts.objectLock
+    ? {
+        ...baseRetention,
+        ...(opts.objectLock.mode ? opts.objectLock : { legalHold: opts.objectLock.legalHold }),
+      }
+    : baseRetention;
+  if (opts.objectLock && !d.objectLock.enabled) throw new S3Error("Object Lock is not enabled.");
+  if (opts.objectLock) validateRetention(emptyLock(), retention, false, now);
+  saveDetails(r, {
+    systemMetadata: opts.systemMetadata ?? {},
+    ownerId: canonicalUserId(objectOwner),
+    acl,
+    encryption: encryptionConfig(opts.encryption ?? d.encryption, b.region, owner),
+    checksum:
+      opts.checksumAlgorithm && stored?.checksum
+        ? {
+            algorithm: opts.checksumAlgorithm,
+            value: stored.checksum,
+            type: opts.multipartParts ? "COMPOSITE" : "FULL_OBJECT",
+          }
+        : null,
+    multipartParts: opts.multipartParts ?? null,
+    objectLock: retention,
+    replicationStatus: opts.replica
+      ? "REPLICA"
+      : d.replicationRules.some(
+            (rule) =>
+              rule.enabled &&
+              key.startsWith(rule.filter.prefix) &&
+              rule.filter.tags.every((t) =>
+                (opts.tags ?? []).some((v) => v.key === t.key && v.value === t.value),
+              ),
+          )
+        ? "PENDING"
+        : null,
+    restore: null,
+    tieringTier: r.storage_class === "INTELLIGENT_TIERING" ? "FREQUENT_ACCESS" : null,
+    lastAccessed: now,
+  });
   return r;
 }
 
@@ -380,12 +704,13 @@ function deleteOne(
   key: string,
   versionId: string | null | undefined,
   files: (string | null)[],
+  bypass = false,
 ) {
   validateKey(key);
   if (versionId !== undefined) {
     const r = rawObject(b.name, key, versionId);
     if (r) {
-      removeRow(r, files);
+      removeRow(r, files, bypass);
       if (r.is_latest) {
         restoreLatest(b.name, key);
       }
@@ -398,7 +723,7 @@ function deleteOne(
   }
   const r = rawObject(b.name, key);
   if (r) {
-    removeRow(r, files);
+    removeRow(r, files, bypass);
   }
   return { key, versionId: null, deleteMarker: false };
 }
@@ -419,8 +744,13 @@ export function updateBucket(account: Account, name: string, op: BucketOp) {
           !["Enabled", "Suspended"].includes(op.status) ||
           (d.versioning === "Unversioned" && op.status === "Suspended")
         ) {
-          invalid("status", "Enable versioning before suspending it. Versioning cannot return to Unversioned.");
+          invalid(
+            "status",
+            "Enable versioning before suspending it. Versioning cannot return to Unversioned.",
+          );
         }
+        if (d.objectLock.enabled && op.status === "Suspended")
+          throw new S3Error("Object Lock requires versioning to remain enabled.");
         d.versioning = op.status;
         break;
       case "tags":
@@ -432,29 +762,18 @@ export function updateBucket(account: Account, name: string, op: BucketOp) {
       case "policy": {
         if (op.policy !== null) {
           const p = parsePolicy(op.policy, name);
-          if (d.blockPublicAccess.blockPublicPolicy && isPublicPolicy(p)) {
-            throw new S3Error("Block Public Access: blockPublicPolicy prevents saving a public bucket policy.", 403);
+          if (effectiveBpa(b, d).blockPublicPolicy && isPublicPolicy(p)) {
+            throw new S3Error(
+              "Block Public Access: blockPublicPolicy prevents saving a public bucket policy.",
+              403,
+            );
           }
         }
         d.policy = op.policy;
         break;
       }
       case "website":
-        if (op.website !== null) {
-          if (
-            !op.website ||
-            typeof op.website.indexDocument !== "string" ||
-            !op.website.indexDocument ||
-            op.website.indexDocument.includes("/")
-          ) {
-            invalid("website", "Index document must be a file name.");
-          }
-          validateKey(op.website.indexDocument);
-          if (op.website.errorDocument !== null) {
-            validateKey(op.website.errorDocument);
-          }
-        }
-        d.website = op.website;
+        d.website = validateWebsite(op.website);
         break;
       case "lifecycle":
         d.lifecycleRules = validateLifecycle(op.rules);
@@ -466,7 +785,7 @@ export function updateBucket(account: Account, name: string, op: BucketOp) {
         recordStorage(b);
         break;
       default:
-        invalid("op", "Unknown bucket operation.");
+        if (!applyBucketSettings(b, d, op)) invalid("op", "Unknown bucket operation.");
     }
     db.prepare("UPDATE s3_buckets SET data = ? WHERE name = ?").run(JSON.stringify(d), name);
     addNotification(
@@ -487,6 +806,9 @@ export function deleteBucket(account: Account, name: string) {
       throw new S3Error("Bucket must be empty, including all versions and delete markers.");
     }
     recordStorage(b);
+    if (db.prepare("SELECT 1 FROM s3_multipart WHERE bucket = ?").get(name))
+      throw new S3Error("Abort incomplete multipart uploads before deleting the bucket.");
+    db.prepare("DELETE FROM s3_access_points WHERE json_extract(data, '$.bucket') = ?").run(name);
     db.prepare("DELETE FROM s3_buckets WHERE name = ?").run(name);
     addNotification(account.id, "s3", `Bucket ${name} deleted.`);
   });
@@ -499,14 +821,15 @@ export function listBucketViews(account: Account): BucketView[] {
     db
       .prepare("SELECT * FROM s3_buckets WHERE account_id = ? ORDER BY created_at DESC, rowid DESC")
       .all(account.id) as BucketRow[]
-  ).map(b => bucketView(account, b));
+  ).map((b) => bucketView(account, b));
 }
 
 /** Return an owned bucket's settings and current storage totals. */
 export function getBucketView(account: Account, name: string): BucketView | null {
   settleS3(account);
   const b = rawBucket(name);
-  return b?.account_id === account.id ? bucketView(account, b) : null;
+  if (b) settleS3({ id: b.account_id, accountId: accountNumber(b.account_id) });
+  return b && canAccess(b, null, "s3:ListBucket", account) ? bucketView(account, rawBucket(name)!) : null;
 }
 
 /** List owned bucket names and regions for integration selectors. */
@@ -521,19 +844,25 @@ export function getObjectView(
   key: string,
   versionId?: string | null,
 ): ObjectView | null {
-  settleS3(account);
-  owned(account, bucket);
+  settleBucket(account, bucket);
+  accessible(
+    account,
+    bucket,
+    versionId === undefined ? "s3:GetObject" : "s3:GetObjectVersion",
+    key,
+    versionId,
+  );
   const o = rawObject(bucket, key, versionId);
   return o ? objectView(o) : null;
 }
 
 /** List every retained version and delete marker for an owned key. */
 export function listObjectVersions(account: Account, bucket: string, key: string): ObjectView[] {
-  settleS3(account);
-  owned(account, bucket);
+  settleBucket(account, bucket);
+  accessible(account, bucket, "s3:ListBucketVersions");
   validateKey(key);
   return objects(bucket)
-    .filter(o => o.key === key)
+    .filter((o) => o.key === key)
     .map(objectView);
 }
 
@@ -541,12 +870,22 @@ export function listObjectVersions(account: Account, bucket: string, key: string
 export function listObjects(
   account: Account,
   bucket: string,
-  opts: { prefix?: string; versions?: boolean; token?: string | null; limit?: number },
+  opts: { prefix?: string; versions?: boolean; token?: string | null; limit?: number; search?: string },
 ): ListObjectsResult {
-  settleS3(account);
-  owned(account, bucket);
+  settleBucket(account, bucket);
+  const b = rawBucket(bucket);
+  if (!b) throw new S3Error("Bucket not found.", 404);
+  requireAccess(b, null, opts.versions ? "s3:ListBucketVersions" : "s3:ListBucket", account, {
+    "s3:prefix": opts.prefix ?? "",
+    "s3:delimiter": "/",
+    "s3:max-keys": opts.limit ?? 1000,
+  });
   const prefix = opts.prefix ?? "";
-  if (typeof prefix !== "string" || Buffer.byteLength(prefix) > 1024 || /[\u0000-\u001f\u007f]/.test(prefix)) {
+  if (
+    typeof prefix !== "string" ||
+    Buffer.byteLength(prefix) > 1024 ||
+    /[\u0000-\u001f\u007f]/.test(prefix)
+  ) {
     invalid("prefix", "Invalid prefix.");
   }
   const limit = opts.limit ?? 1000;
@@ -557,7 +896,11 @@ export function listObjects(
   const entries: Entry[] = [],
     seen = new Set<string>();
   for (const r of objects(bucket)) {
-    if (!r.key.startsWith(prefix) || (!opts.versions && (!r.is_latest || r.delete_marker))) {
+    if (
+      !r.key.startsWith(prefix) ||
+      (opts.search && !r.key.toLowerCase().includes(opts.search.toLowerCase())) ||
+      (!opts.versions && (!r.is_latest || r.delete_marker))
+    ) {
       continue;
     }
     const slash = r.key.indexOf("/", prefix.length);
@@ -588,7 +931,7 @@ export function listObjects(
     ) {
       invalid("token", "Continuation token does not match this listing.");
     }
-    const i = entries.findIndex(e => e.sort === token.last);
+    const i = entries.findIndex((e) => e.sort === token.last);
     if (i < 0) {
       invalid("token", "Listing changed; refresh to start again.");
     }
@@ -598,23 +941,38 @@ export function listObjects(
   return {
     bucket,
     prefix,
-    folders: page.filter(e => e.folder).map(e => ({ prefix: e.folder!, name: e.folder!.slice(prefix.length, -1) })),
-    objects: page.filter(e => e.object).map(e => objectView(e.object!)),
+    folders: page
+      .filter((e) => e.folder)
+      .map((e) => ({ prefix: e.folder!, name: e.folder!.slice(prefix.length, -1) })),
+    objects: page.filter((e) => e.object).map((e) => objectView(e.object!)),
     nextToken:
       offset + page.length < entries.length
-        ? Buffer.from(JSON.stringify({ bucket, prefix, versions: !!opts.versions, last: page.at(-1)!.sort })).toString(
-            "base64url",
-          )
+        ? Buffer.from(
+            JSON.stringify({ bucket, prefix, versions: !!opts.versions, last: page.at(-1)!.sort }),
+          ).toString("base64url")
         : null,
   };
 }
+
 export type PutOptions = {
   contentType?: string;
   storageClass?: StorageClass;
   metadata?: Record<string, string>;
   tags?: Tag[];
+  systemMetadata?: Record<string, string>;
+  encryption?: EncryptionConfig;
+  checksumAlgorithm?: ChecksumAlgorithm;
+  expectedChecksum?: string;
+  acl?: CannedAcl | import("./s3-types").Acl;
+  objectLock?: ObjectView["objectLock"];
+  ifMatch?: string;
+  ifNoneMatch?: string;
+  multipartParts?: number;
+  replica?: boolean;
+  replicaOwnerOverride?: boolean;
 };
-function putOptions(key: string, opts: PutOptions): PutOptions {
+
+export function putOptions(key: string, opts: PutOptions): PutOptions {
   const metadata = opts.metadata ?? {};
   if (
     !metadata ||
@@ -627,36 +985,94 @@ function putOptions(key: string, opts: PutOptions): PutOptions {
   ) {
     invalid("metadata", "Metadata must use valid header keys and string values, up to 2 KB total.");
   }
+  let contentType = opts.contentType;
+  let systemMetadata: Record<string, string> | undefined;
+  if (opts.systemMetadata !== undefined) {
+    if (
+      !opts.systemMetadata ||
+      typeof opts.systemMetadata !== "object" ||
+      Array.isArray(opts.systemMetadata) ||
+      Buffer.byteLength(JSON.stringify(opts.systemMetadata)) > 8192
+    ) {
+      invalid("systemMetadata", "Invalid system metadata.");
+    }
+    systemMetadata = {};
+    for (const [k, v] of Object.entries(opts.systemMetadata)) {
+      if (typeof v !== "string" || /[\r\n\u0000]/.test(v)) {
+        invalid("systemMetadata", "Invalid system metadata.");
+      }
+      const lower = k.toLowerCase();
+      if (lower === "content-type") {
+        if (v) contentType = v;
+        continue;
+      }
+      const canonical = SYSTEM_METADATA_KEYS[lower];
+      if (!canonical) {
+        invalid("systemMetadata", "Invalid system metadata.");
+      }
+      if (canonical === "x-amz-website-redirect-location" && v && !/^([/]|https?:[/][/])/.test(v)) {
+        invalid("systemMetadata", "Website redirects require an absolute path or HTTP(S) URL.");
+      }
+      systemMetadata[canonical] = v;
+    }
+  }
+  if (
+    opts.checksumAlgorithm &&
+    !["CRC32", "CRC32C", "CRC64NVME", "SHA1", "SHA256"].includes(opts.checksumAlgorithm)
+  )
+    invalid("checksum", "Unsupported checksum.");
   return {
     ...opts,
     metadata,
-    contentType: contentTypeFor(key, opts.contentType),
+    ...(systemMetadata !== undefined ? { systemMetadata } : {}),
+    contentType: contentTypeFor(key, contentType),
     storageClass: validateStorageClass(opts.storageClass ?? "STANDARD"),
     tags: validateTags(opts.tags ?? [], 10),
   };
 }
 
-function availableBytes(account: Account, b: BucketRow, key: string) {
-  const current = owned(account, b.name);
+export function availableBytes(account: Account, b: BucketRow, key: string) {
+  const current = b;
   return (
     quotaBytes() -
-    accountBytes(account) +
+    accountBytes({ id: b.account_id, accountId: accountNumber(b.account_id) }) +
     (dataOf(current).versioning !== "Enabled" ? (rawObject(b.name, key, null)?.size ?? 0) : 0)
   );
 }
 
-function commitPut(account: Account, name: string, key: string, stored: StoredBytes, opts: PutOptions) {
+export function commitPut(
+  account: Account,
+  name: string,
+  key: string,
+  stored: StoredBytes,
+  opts: PutOptions,
+) {
+  opts = putOptions(key, opts);
   const files: (string | null)[] = [];
   try {
     const result = transaction(() => {
-      const b = owned(account, name);
+      const b = accessible(account, name, "s3:PutObject", key);
+      const current = rawObject(name, key);
+      if (
+        (opts.ifNoneMatch === "*" && current && !current.delete_marker) ||
+        (opts.ifMatch && (!current || current.etag !== opts.ifMatch))
+      )
+        throw new S3Error("PreconditionFailed", 412);
       if (stored.size > availableBytes(account, b, key)) {
         throw new S3Error("Account storage quota exceeded.", 413);
       }
       const row = insertObject(account, b, key, stored, opts, files);
       recordStorage(b);
       addNotification(account.id, "s3", `Object s3://${name}/${key} uploaded (${stored.size} bytes).`);
-      return objectView(row);
+      const view = objectView(row);
+      if (!opts.replica)
+        emitEvent(
+          b,
+          view,
+          opts.multipartParts ? "ObjectCreated:CompleteMultipartUpload" : "ObjectCreated:Put",
+          account.accountId,
+        );
+      return view;
     });
     files.forEach(removeFile);
     return result;
@@ -674,11 +1090,14 @@ export async function putObjectStream(
   body: ReadableStream<Uint8Array> | null,
   opts: PutOptions = {},
 ): Promise<ObjectView> {
-  settleS3(account);
-  const b = owned(account, bucket);
+  settleBucket(account, bucket);
+  const b = accessible(account, bucket, "s3:PutObject", key);
   validateKey(key);
   opts = putOptions(key, opts);
-  const stored = await writeStream(body, () => availableBytes(account, b, key));
+  const stored = await writeStream(body, () => availableBytes(account, b, key), {
+    algorithm: opts.checksumAlgorithm,
+    expected: opts.expectedChecksum,
+  });
   return commitPut(account, bucket, key, stored, opts);
 }
 
@@ -688,10 +1107,10 @@ export function putObjectFromBuffer(
   bucket: string,
   key: string,
   body: Buffer | string,
-  opts: { contentType?: string; metadata?: Record<string, string> } = {},
+  opts: PutOptions = {},
 ): ObjectView {
-  settleS3(account);
-  const b = owned(account, bucket);
+  settleBucket(account, bucket);
+  const b = accessible(account, bucket, "s3:PutObject", key);
   validateKey(key);
   const options = putOptions(key, opts),
     bytes = Buffer.isBuffer(body) ? body : Buffer.from(body);
@@ -699,9 +1118,13 @@ export function putObjectFromBuffer(
 }
 
 /** Delete requested objects or versions and report per-object failures. */
-export function deleteObjects(account: Account, bucket: string, input: DeleteObjectsInput): DeleteObjectsResult {
-  settleS3(account);
-  owned(account, bucket);
+export function deleteObjects(
+  account: Account,
+  bucket: string,
+  input: DeleteObjectsInput,
+): DeleteObjectsResult {
+  settleBucket(account, bucket);
+  if (!rawBucket(bucket)) throw new S3Error("Bucket not found.", 404);
   if (!input || !Array.isArray(input.objects) || !input.objects.length || input.objects.length > 1000) {
     invalid("objects", "Select 1–1000 objects.");
   }
@@ -710,8 +1133,27 @@ export function deleteObjects(account: Account, bucket: string, input: DeleteObj
     const files: (string | null)[] = [];
     try {
       const result = transaction(() => {
-        const b = owned(account, bucket);
-        const result = deleteOne(account, b, item?.key, item?.versionId, files);
+        const b = accessible(
+          account,
+          bucket,
+          item?.versionId === undefined ? "s3:DeleteObject" : "s3:DeleteObjectVersion",
+          item?.key,
+          item?.versionId,
+        );
+        const bypass = !!input.bypassGovernanceRetention && b.account_id === account.id;
+        const result = deleteOne(account, b, item?.key, item?.versionId, files, bypass);
+        emitEvent(
+          b,
+          {
+            bucket,
+            key: item.key,
+            versionId: result.versionId,
+            sizeBytes: 0,
+            etag: null,
+          } as unknown as ObjectView,
+          result.deleteMarker ? "ObjectRemoved:DeleteMarkerCreated" : "ObjectRemoved:Delete",
+          account.accountId,
+        );
         recordStorage(b);
         return result;
       });
@@ -721,106 +1163,386 @@ export function deleteObjects(account: Account, bucket: string, input: DeleteObj
       if (!(e instanceof S3Error)) {
         throw e;
       }
-      out.errors.push({ key: item?.key ?? "", message: e.message });
+      out.errors.push({ key: item?.key ?? "", versionId: item?.versionId, code: e.code, message: e.message });
     }
   }
   return out;
 }
 
-/** Apply a validated copy, tags or storage-class operation. */
+/** Rewrite an object with independent encrypted bytes and normal version semantics. */
+export function copyObject(
+  account: Account,
+  source: ObjectRow,
+  targetBucket: string,
+  targetKey: string,
+  overrides: PutOptions = {},
+) {
+  if (!source.file_id || source.delete_marker) throw new S3Error("Object not found.", 404);
+  const details = detailsOf(source);
+  if (!readable(source.storage_class, details.tieringTier, details.restore) && !overrides.replica)
+    throw new S3Error("InvalidObjectState: restore the archived object first.", 403);
+  const target = accessible(
+    account,
+    targetBucket,
+    overrides.replica ? "s3:ReplicateObject" : "s3:PutObject",
+    targetKey,
+  );
+  validateKey(targetKey);
+  const stored = copyStoredFile(
+    source.file_id,
+    !!source.encrypted,
+    availableBytes(account, target, targetKey),
+  );
+  stored.etag = source.etag;
+  if (overrides.replica) {
+    const files: (string | null)[] = [];
+    try {
+      const row = transaction(() => {
+        const r = insertObject(
+          { id: target.account_id, accountId: accountNumber(target.account_id) },
+          target,
+          targetKey,
+          stored,
+          {
+            contentType: source.content_type,
+            storageClass: source.storage_class,
+            metadata: JSON.parse(source.metadata),
+            tags: JSON.parse(source.tags),
+            systemMetadata: details.systemMetadata,
+            ...overrides,
+          },
+          files,
+        );
+        const copied = detailsOf(r);
+        copied.objectLock = details.objectLock;
+        copied.checksum = details.checksum;
+        copied.multipartParts = details.multipartParts;
+        if (!overrides.replicaOwnerOverride && dataOf(target).objectOwnership !== "BucketOwnerEnforced") {
+          copied.ownerId = details.ownerId;
+          copied.acl = details.acl;
+        }
+        copied.replicationStatus = "REPLICA";
+        saveDetails(r, copied);
+        recordStorage(target);
+        return r;
+      });
+      files.forEach(removeFile);
+      return objectView(row);
+    } catch (e) {
+      removeFile(stored.fileId);
+      throw e;
+    }
+  }
+  stored.checksum = details.checksum?.value;
+  return commitPut(account, targetBucket, targetKey, stored, {
+    contentType: source.content_type,
+    storageClass: source.storage_class,
+    metadata: JSON.parse(source.metadata),
+    tags: JSON.parse(source.tags),
+    systemMetadata: details.systemMetadata,
+    checksumAlgorithm: details.checksum?.algorithm,
+    multipartParts: details.multipartParts ?? undefined,
+    ...overrides,
+  });
+}
+
+/** Apply object operations through the same policy and lock checks as HTTP requests. */
 export async function objectOperation(account: Account, bucket: string, op: ObjectOp): Promise<ObjectView> {
-  settleS3(account);
-  owned(account, bucket);
-  if (!op || typeof op !== "object") {
-    throw new S3Error("Invalid object operation.");
+  settleBucket(account, bucket);
+  if (!op || typeof op !== "object") throw new S3Error("Invalid object operation.");
+  const versionId = "versionId" in op ? op.versionId : undefined;
+  let action: `s3:${string}` = (
+    {
+      tags: "s3:PutObjectTagging",
+      "storage-class": "s3:PutObject",
+      copy: "s3:GetObject",
+      move: "s3:GetObject",
+      metadata: "s3:PutObject",
+      encryption: "s3:PutObject",
+      acl: "s3:PutObjectAcl",
+      restore: "s3:RestoreObject",
+      retention: "s3:PutObjectRetention",
+      "legal-hold": "s3:PutObjectLegalHold",
+    } as const
+  )[op.op];
+  if (!action) invalid("op", "Unknown object operation.");
+  if (versionId !== undefined) {
+    if (action === "s3:GetObject") action = "s3:GetObjectVersion";
+    if (action === "s3:PutObjectAcl") action = "s3:PutObjectVersionAcl";
+    if (action === "s3:PutObjectTagging") action = "s3:PutObjectVersionTagging";
   }
+  const b = accessible(account, bucket, action, op.key, versionId);
   const r = rawObject(bucket, op.key, "versionId" in op ? op.versionId : undefined);
-  if (!r || r.delete_marker || !r.file_id) {
-    throw new S3Error("Object not found.", 404);
-  }
-  if (op.op === "copy") {
-    owned(account, op.targetBucket);
-    validateKey(op.targetKey);
-    // A new stream creates independent bytes even if the source is overwritten later.
-    const { Readable } = await import("node:stream");
-    return putObjectStream(
+  if (!r || r.delete_marker || !r.file_id) throw new S3Error("Object not found.", 404);
+  const details = detailsOf(r);
+  if (op.op === "copy" || op.op === "move") {
+    requireAccess(
+      b,
+      op.key,
+      versionId === undefined ? "s3:GetObject" : "s3:GetObjectVersion",
       account,
+      {},
+      versionId,
+    );
+    const result = copyObject(
+      account,
+      r,
       op.targetBucket,
       op.targetKey,
-      Readable.toWeb(readFileStream(r.file_id)) as ReadableStream<Uint8Array>,
-      {
+      op.op === "copy"
+        ? {
+            storageClass: op.storageClass ?? r.storage_class,
+            metadata: op.metadataDirective === "REPLACE" ? (op.metadata ?? {}) : JSON.parse(r.metadata),
+            systemMetadata:
+              op.metadataDirective === "REPLACE" ? (op.systemMetadata ?? {}) : details.systemMetadata,
+            tags: op.tags ?? JSON.parse(r.tags),
+          }
+        : {},
+    );
+    if (op.op === "move") {
+      const removed = deleteObjects(account, bucket, { objects: [{ key: op.key }] });
+      if (removed.errors.length) throw new S3Error(removed.errors[0].message, 403);
+    }
+    emitEvent(rawBucket(op.targetBucket)!, result, "ObjectCreated:Copy", account.accountId);
+    return result;
+  }
+  if (["metadata", "encryption", "storage-class"].includes(op.op)) {
+    requireAccess(
+      b,
+      op.key,
+      versionId === undefined ? "s3:GetObject" : "s3:GetObjectVersion",
+      account,
+      {},
+      versionId,
+    );
+    const overrides: PutOptions =
+      op.op === "metadata"
+        ? { metadata: op.metadata, systemMetadata: op.systemMetadata }
+        : op.op === "encryption"
+          ? { encryption: op.encryption }
+          : op.op === "storage-class"
+            ? { storageClass: validateStorageClass(op.storageClass) }
+            : {};
+    return copyObject(
+      account,
+      r,
+      bucket,
+      op.key,
+      putOptions(op.key, {
         contentType: r.content_type,
         storageClass: r.storage_class,
         metadata: JSON.parse(r.metadata),
+        systemMetadata: details.systemMetadata,
         tags: JSON.parse(r.tags),
-      },
+        ...overrides,
+      }),
     );
   }
   transaction(() => {
-    if (op.op === "tags") {
-      db.prepare("UPDATE s3_objects SET tags = ? WHERE id = ?").run(JSON.stringify(validateTags(op.tags, 10)), r.id);
-    } else if (op.op === "storage-class") {
-      db.prepare("UPDATE s3_objects SET storage_class = ? WHERE id = ?").run(
-        validateStorageClass(op.storageClass),
-        r.id,
-      );
-      recordStorage(owned(account, bucket));
-    } else {
-      invalid("op", "Unknown object operation.");
+    switch (op.op) {
+      case "tags":
+        db.prepare("UPDATE s3_objects SET tags = ? WHERE id = ?").run(
+          JSON.stringify(validateTags(op.tags, 10)),
+          r.id,
+        );
+        emitEvent(b, objectView(r), "ObjectTagging:Put", account.accountId);
+        break;
+      case "acl":
+        if (dataOf(b).objectOwnership === "BucketOwnerEnforced")
+          throw new S3Error("AccessControlListNotSupported: ACLs are disabled.");
+        emitEvent(b, objectView(r), "ObjectAcl:Put", account.accountId);
+        details.acl = normalizeAcl(
+          op.acl,
+          details.acl.ownerDisplayName,
+          accountNumber(b.account_id),
+          effectiveBpa(b, dataOf(b)),
+        );
+        break;
+      case "restore":
+        details.restore = restoreRequest(
+          r.storage_class,
+          details.tieringTier,
+          op.days,
+          op.tier,
+          details.restore,
+        );
+        details.restoreDays = op.days;
+        emitEvent(b, objectView(r), "ObjectRestore:Post", account.accountId);
+        break;
+      case "retention": {
+        if (!dataOf(b).objectLock.enabled) throw new S3Error("Object Lock is not enabled.");
+        const next = { ...details.objectLock, mode: op.mode, retainUntil: op.retainUntil };
+        validateRetention(
+          details.objectLock,
+          next,
+          !!op.bypassGovernanceRetention && account.id === b.account_id,
+        );
+        details.objectLock = next;
+        break;
+      }
+      case "legal-hold":
+        if (!dataOf(b).objectLock.enabled || typeof op.legalHold !== "boolean")
+          throw new S3Error("Object Lock is not enabled or invalid legal hold.");
+        details.objectLock.legalHold = op.legalHold;
+        break;
+      default:
+        invalid("op", "Unknown object operation.");
     }
+    saveDetails(r, details);
   });
   return objectView(rawObject(bucket, op.key, r.version_id)!);
 }
+const settlingAccounts = new Set<string>();
 
-/** Apply due lifecycle actions and reconcile storage meters. */
+/** Correctness depends on access-driven settlement, never process timers. */
 export function settleS3(account: Account, now = Date.now()) {
-  const buckets = db.prepare("SELECT * FROM s3_buckets WHERE account_id = ?").all(account.id) as BucketRow[];
-  for (const b of buckets) {
-    const rules = dataOf(b).lifecycleRules.filter(r => r.enabled);
-    if (!rules.length) {
-      continue;
+  if (settlingAccounts.has(account.id)) return;
+  settlingAccounts.add(account.id);
+  try {
+    const buckets = db
+      .prepare(
+        `SELECT * FROM s3_buckets b WHERE account_id = ? OR EXISTS (
+      SELECT 1 FROM json_each(b.data, '$.replicationRules') rule
+      WHERE json_extract(rule.value, '$.destinationAccountId') = ? AND json_extract(rule.value, '$.enabled') = 1
+    )`,
+      )
+      .all(account.id, account.accountId) as BucketRow[];
+    for (const b of buckets) {
+      const foreign = b.account_id !== account.id;
+      if (foreign && settlingAccounts.has(b.account_id)) continue;
+      if (foreign) settlingAccounts.add(b.account_id);
+      try {
+        const bucketAccount = { id: b.account_id, accountId: accountNumber(b.account_id) };
+        const data = dataOf(b);
+        const rules = data.lifecycleRules.filter((r) => r.enabled);
+        const files: (string | null)[] = [];
+        transaction(() => {
+          let changed = false;
+          for (const row of objects(b.name)) {
+            const details = detailsOf(row);
+            if (
+              details.restore?.ongoing &&
+              details.restore.readyAt !== null &&
+              now >= details.restore.readyAt
+            ) {
+              details.restore = {
+                ...details.restore,
+                ongoing: false,
+                expiresAt: details.restore.readyAt + (details.restoreDays ?? 1) * 86400_000,
+                readyAt: null,
+              };
+              emitEvent(b, objectView(row), "ObjectRestore:Completed", "s3.amazonaws.com");
+            }
+            if (details.restore?.expiresAt && now >= details.restore.expiresAt) {
+              details.restore = null;
+              emitEvent(b, objectView(row), "ObjectRestore:Delete", "s3.amazonaws.com");
+            }
+            if (row.storage_class === "INTELLIGENT_TIERING" && row.size >= 128 * 1024) {
+              const tier = accessTier(
+                (now - (details.lastAccessed ?? row.created_at)) / 86400_000,
+                data.intelligentTiering,
+                objectView(row),
+              );
+              if (tier !== details.tieringTier) {
+                changed = true;
+                emitEvent(b, objectView(row), "IntelligentTiering", "s3.amazonaws.com");
+              }
+              details.tieringTier = tier;
+            }
+            saveDetails(row, details);
+            const matching = rules.filter((rule) => lifecycleMatches(rule, objectView(row)));
+            const due = (days: number | null, start: number) =>
+              days !== null && now >= start + days * 86400_000;
+            if (row.delete_marker) {
+              if (
+                row.is_latest &&
+                matching.some((r) => r.expiredObjectDeleteMarker) &&
+                !objects(b.name).some((o) => o.key === row.key && o.id !== row.id)
+              ) {
+                removeRow(row, files);
+                changed = true;
+              }
+              continue;
+            }
+            const noncurrent = objects(b.name).filter(
+              (o) => o.key === row.key && !o.is_latest && !o.delete_marker,
+            );
+            const newer = Math.max(
+              0,
+              noncurrent.findIndex((o) => o.id === row.id),
+            );
+            try {
+              if (
+                !row.is_latest &&
+                matching.some(
+                  (rule) =>
+                    rule.noncurrentExpiration &&
+                    due(rule.noncurrentExpiration.noncurrentDays, row.noncurrent_since ?? row.created_at) &&
+                    newer >= (rule.noncurrentExpiration.newerNoncurrentVersions ?? 0),
+                )
+              ) {
+                removeRow(row, files);
+                emitEvent(b, objectView(row), "LifecycleExpiration:Delete", "s3.amazonaws.com");
+                changed = true;
+                continue;
+              }
+              if (row.is_latest && matching.some((rule) => due(rule.expirationDays, row.created_at))) {
+                deleteOne(bucketAccount, b, row.key, undefined, files);
+                emitEvent(
+                  b,
+                  objectView(row),
+                  data.versioning === "Unversioned"
+                    ? "LifecycleExpiration:Delete"
+                    : "LifecycleExpiration:DeleteMarkerCreated",
+                  "s3.amazonaws.com",
+                );
+                changed = true;
+                continue;
+              }
+            } catch (error) {
+              if (!(error instanceof S3Error) || error.status !== 403) throw error;
+            }
+            // AWS does not transition objects smaller than 128 KiB.
+            if (row.size < 128 * 1024) continue;
+            const transitions = matching
+              .flatMap((rule) =>
+                row.is_latest
+                  ? rule.transitions
+                      .filter((t) => due(t.days, row.created_at))
+                      .map((t) => ({ age: t.days, storageClass: t.storageClass }))
+                  : rule.noncurrentTransitions
+                      .filter(
+                        (t) =>
+                          due(t.noncurrentDays, row.noncurrent_since ?? row.created_at) &&
+                          newer >= (t.newerNoncurrentVersions ?? 0),
+                      )
+                      .map((t) => ({ age: t.noncurrentDays, storageClass: t.storageClass })),
+              )
+              .sort((a, b) => b.age - a.age);
+            if (transitions[0] && transitions[0].storageClass !== row.storage_class) {
+              db.prepare("UPDATE s3_objects SET storage_class = ? WHERE id = ?").run(
+                transitions[0].storageClass,
+                row.id,
+              );
+              details.classSince = now;
+              saveDetails(row, details);
+              emitEvent(b, objectView(row), "LifecycleTransition", "s3.amazonaws.com");
+              changed = true;
+            }
+          }
+          if (changed) recordStorage(b, now);
+        });
+        files.forEach(removeFile);
+        abortDueMultipart(b, rules, now);
+        settleReplication(bucketAccount, b);
+        settleInventory(bucketAccount, b, now);
+        settleLogs(bucketAccount, b, now);
+      } finally {
+        if (foreign) settlingAccounts.delete(b.account_id);
+      }
     }
-    const files: (string | null)[] = [];
-    transaction(() => {
-      let expired = 0,
-        changed = false;
-      for (const r of objects(b.name)) {
-        if (r.delete_marker) {
-          continue;
-        }
-        const matching = rules.filter(rule => r.key.startsWith(rule.prefix));
-        const due = (days: number | null, start: number) => days !== null && now >= start + days * 86400_000;
-        if (
-          !r.is_latest &&
-          matching.some(rule => due(rule.noncurrentExpirationDays, r.noncurrent_since ?? r.created_at))
-        ) {
-          removeRow(r, files);
-          expired++;
-          changed = true;
-          continue;
-        }
-        if (!r.is_latest) {
-          continue;
-        }
-        if (matching.some(rule => due(rule.expirationDays, r.created_at))) {
-          deleteOne(account, b, r.key, undefined, files);
-          expired++;
-          changed = true;
-          continue;
-        }
-        if (r.storage_class === "STANDARD" && matching.some(rule => due(rule.transitionToIaDays, r.created_at))) {
-          db.prepare("UPDATE s3_objects SET storage_class = 'STANDARD_IA' WHERE id = ?").run(r.id);
-          changed = true;
-        }
-      }
-      if (changed) {
-        recordStorage(b, now);
-      }
-      if (expired) {
-        addNotification(account.id, "s3", `Lifecycle: ${expired} object version(s) expired in ${b.name}.`);
-      }
-    });
-    files.forEach(removeFile);
+  } finally {
+    settlingAccounts.delete(account.id);
   }
 }
 
@@ -840,22 +1562,25 @@ export function s3Overview(account: Account): S3Overview {
     totalBytes: buckets.reduce((n, b) => n + b.sizeBytes, 0),
     hourlyRate: buckets.reduce((n, b) => n + b.hourlyRate, 0),
     byRegion: [...byRegion.values()],
-    byStorageClass: CLASSES.map(c => {
+    byStorageClass: CLASSES.map((c) => {
       const t = db
         .prepare(
           `SELECT COALESCE(SUM(size), 0) AS bytes, COUNT(*) AS objects
            FROM s3_objects
            WHERE account_id = ? AND storage_class = ? AND delete_marker = 0`,
         )
-        .get(account.id, c) as { bytes: number; objects: number };
-      return { storageClass: c, ...t };
+        .get(account.id, c) as { bytes: number; objects: number } | undefined;
+      return { storageClass: c, bytes: Number(t?.bytes ?? 0), objects: Number(t?.objects ?? 0) };
     }),
     largestBuckets: [...buckets]
       .sort((a, b) => b.sizeBytes - a.sizeBytes)
       .slice(0, 10)
-      .map(b => ({ name: b.name, region: b.region, bytes: b.sizeBytes, objects: b.objectCount })),
+      .map((b) => ({ name: b.name, region: b.region, bytes: b.sizeBytes, objects: b.objectCount })),
     quotaBytes: quotaBytes(),
     maxObjectBytes: maxObjectBytes(),
+    maxPartBytes: maxPartBytes(),
+    requests24h: overviewRequests(account),
+    incompleteMultipartUploads: multipartUsage(account),
   };
 }
 
@@ -865,7 +1590,7 @@ export function s3Metrics(account: Account): S3Metrics {
     day = 86400_000,
     today = Math.floor(now / day) * day;
   return {
-    buckets: listBucketViews(account).map(b => ({
+    buckets: listBucketViews(account).map((b) => ({
       name: b.name,
       region: b.region,
       points: Array.from({ length: 14 }, (_, i) => {
@@ -898,14 +1623,36 @@ export function s3GatewayEndpoints(
     )
     .all(account.id, region) as { id: string; vpc_id: string; vpc_name: string | null; data: string }[];
   return rows
-    .filter(r => {
+    .filter((r) => {
       const d = JSON.parse(r.data);
-      return d.serviceName === `com.rivan.${region}.s3` && (d.endpointType === "Gateway" || d.type === "Gateway");
+      return (
+        d.serviceName === `com.rivan.${region}.s3` && (d.endpointType === "Gateway" || d.type === "Gateway")
+      );
     })
-    .map(r => ({
+    .map((r) => ({
       id: r.id,
       vpcId: r.vpc_id,
       vpcName: r.vpc_name || r.vpc_id,
       routeTableIds: JSON.parse(r.data).routeTableIds ?? [],
     }));
+}
+
+function overviewRequests(account: Account): S3Overview["requests24h"] {
+  const rows = db
+    .prepare(
+      "SELECT m.data FROM s3_request_metrics m JOIN s3_buckets b ON b.name = m.bucket WHERE b.account_id = ? AND m.filter_id = 'EntireBucket' AND m.t >= ?",
+    )
+    .all(account.id, Date.now() - 86400_000) as { data: string }[];
+  const result = { get: 0, put: 0, delete: 0, list: 0, head: 0, bytesDownloaded: 0, bytesUploaded: 0 };
+  for (const row of rows) {
+    const p = JSON.parse(row.data);
+    result.get += p.getRequests;
+    result.put += p.putRequests;
+    result.delete += p.deleteRequests;
+    result.list += p.listRequests;
+    result.head += p.headRequests;
+    result.bytesDownloaded += p.bytesDownloaded;
+    result.bytesUploaded += p.bytesUploaded;
+  }
+  return result;
 }

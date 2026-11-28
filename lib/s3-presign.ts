@@ -22,10 +22,20 @@ export function signObject(
   key: string,
   versionId: string | null | undefined,
   expires: number,
+  principal?: string,
 ) {
   // undefined (latest) and null (the null version) are distinct signed targets.
   return createHmac("sha256", signingKey())
-    .update(JSON.stringify([method, bucket, key, versionId === undefined ? { latest: true } : versionId, expires]))
+    .update(
+      JSON.stringify([
+        method,
+        bucket,
+        key,
+        versionId === undefined ? { latest: true } : versionId,
+        expires,
+        ...(principal ? [principal] : []),
+      ]),
+    )
     .digest("hex");
 }
 
@@ -38,6 +48,7 @@ export function verifyPresign(
   expires: string | null,
   signature: string | null,
   now = Date.now(),
+  principal?: string,
 ) {
   if (!expires || !/^\d+$/.test(expires) || !signature || !/^[a-f0-9]{64}$/.test(signature)) {
     return false;
@@ -53,12 +64,12 @@ export function verifyPresign(
   }
   return timingSafeEqual(
     Buffer.from(signature, "hex"),
-    Buffer.from(signObject(method, bucket, key, versionId, expiry), "hex"),
+    Buffer.from(signObject(method, bucket, key, versionId, expiry, principal), "hex"),
   );
 }
 
 /** Build a LAN-accessible signed URL for an exact GET or PUT target. */
-export function presignUrl(req: Request, input: PresignInput): PresignResult {
+export function presignUrl(req: Request, input: PresignInput, principal?: string): PresignResult {
   if (
     !["GET", "PUT"].includes(input.method) ||
     !Number.isInteger(input.expiresInSeconds) ||
@@ -84,7 +95,11 @@ export function presignUrl(req: Request, input: PresignInput): PresignResult {
   if (input.versionId !== undefined) {
     url.searchParams.set("versionId", input.versionId ?? "null");
   }
+  if (principal) url.searchParams.set("principal", principal);
   url.searchParams.set("expires", String(expiresAt));
-  url.searchParams.set("signature", signObject(input.method, input.bucket, input.key, input.versionId, expiresAt));
+  url.searchParams.set(
+    "signature",
+    signObject(input.method, input.bucket, input.key, input.versionId, expiresAt, principal),
+  );
   return { url: url.toString(), expiresAt };
 }

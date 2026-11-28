@@ -4,6 +4,8 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
+  Archive,
   Check,
   Copy,
   Download,
@@ -11,6 +13,7 @@ import {
   FileText,
   Folder,
   FolderPlus,
+  Lock,
   RotateCw,
   Trash2,
   Upload,
@@ -21,18 +24,31 @@ import { FilterBar } from "@/components/vpc/VpcDetails";
 import { ErrorAlert, Toggle } from "@/components/vpc/ui";
 import { btn, btnPrimary } from "@/components/vpc/styles";
 import {
+  EditObjectEncryptionModal,
+  EditObjectLegalHoldModal,
+  EditObjectMetadataModal,
+  EditObjectRetentionModal,
+  EditObjectTagsModal,
+  EditStorageClassModal,
+  InitiateRestoreModal,
+  MakePublicAclModal,
+} from "./ObjectEditModals";
+import {
+  CalculateSizeModal,
   CopyObjectModal,
   CreateFolderModal,
   DeleteObjectsModal,
-  EditObjectTagsModal,
-  EditStorageClassModal,
+  DownloadAsModal,
+  MoveObjectModal,
   PresignModal,
   type DeleteTarget,
 } from "./ObjectModals";
 import {
-  bucketHref,
   dash,
+  downloadObjectAs,
   formatBytes,
+  formatS3Error,
+  isArchiveStorageClass,
   objectDownloadUrl,
   objectPageHref,
   objectTypeLabel,
@@ -44,14 +60,36 @@ type RowItem =
   | { id: string; kind: "folder"; folder: FolderView }
   | { id: string; kind: "object"; obj: ObjectView };
 
+type ModalKind =
+  | "folder"
+  | "delete"
+  | "presign"
+  | "copy"
+  | "move"
+  | "download-as"
+  | "calc-size"
+  | "restore"
+  | "storage-class"
+  | "encryption"
+  | "metadata"
+  | "tags"
+  | "make-public"
+  | "retention"
+  | "legal-hold"
+  | null;
+
 export function BucketObjectsTab({
   bucket,
+  isOwner = true,
   initialResult,
+  initialError = null,
   initialVersions,
   buckets,
 }: {
   bucket: BucketView;
+  isOwner?: boolean;
   initialResult: ListObjectsResult;
+  initialError?: string | null;
   initialVersions: boolean;
   buckets: { name: string; region: string }[];
 }) {
@@ -65,11 +103,9 @@ export function BucketObjectsTab({
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(initialError);
   const [copiedKey, setCopiedKey] = useState<"uri" | "url" | null>(null);
-  const [modal, setModal] = useState<
-    "folder" | "delete" | "presign" | "copy" | "storage-class" | "tags" | null
-  >(null);
+  const [modal, setModal] = useState<ModalKind>(null);
   const selectAllRef = useRef<HTMLInputElement>(null);
 
   const syncUrl = useCallback(
@@ -103,7 +139,7 @@ export function BucketObjectsTab({
           error?: string;
         };
         if (!res.ok) {
-          setError(data.error ?? "Couldn't load objects.");
+          setError(formatS3Error(res.status, data.error, "Couldn't load objects."));
           return;
         }
         if (token) {
@@ -165,19 +201,24 @@ export function BucketObjectsTab({
           );
         }
         const rel = r.obj.key.startsWith(prefix) ? r.obj.key.slice(prefix.length) : r.obj.key;
-        return (
-          rel.toLowerCase().includes(trimmedFilter) ||
-          r.obj.key.toLowerCase().includes(trimmedFilter)
-        );
+        return rel.toLowerCase().includes(trimmedFilter) || r.obj.key.toLowerCase().includes(trimmedFilter);
       })
     : allRows;
 
   const selectedRows = allRows.filter((r) => selectedIds.includes(r.id));
   const selectedSingle = selectedRows.length === 1 ? selectedRows[0] : null;
   const selectedSingleObj =
-    selectedSingle?.kind === "object" && !selectedSingle.obj.deleteMarker
-      ? selectedSingle.obj
-      : null;
+    selectedSingle?.kind === "object" && !selectedSingle.obj.deleteMarker ? selectedSingle.obj : null;
+  const singleUnrestored = !!selectedSingleObj && !selectedSingleObj.readable;
+  const canRestoreSingle =
+    !!selectedSingleObj &&
+    (isArchiveStorageClass(selectedSingleObj.storageClass) ||
+      selectedSingleObj.tieringTier === "ARCHIVE_ACCESS" ||
+      selectedSingleObj.tieringTier === "DEEP_ARCHIVE_ACCESS");
+  const canMakePublicAcl =
+    !!selectedSingleObj &&
+    bucket.objectOwnership !== "BucketOwnerEnforced" &&
+    !bucket.effectiveBlockPublicAccess.blockPublicAcls;
 
   const visibleSelectedCount = visibleRows.filter((r) => selectedIds.includes(r.id)).length;
   const allVisibleSelected = visibleRows.length > 0 && visibleSelectedCount === visibleRows.length;
@@ -223,9 +264,7 @@ export function BucketObjectsTab({
   }
 
   const deleteTargets: DeleteTarget[] = selectedRows.map((r) => {
-    if (r.kind === "folder") {
-      return { key: r.folder.prefix, isFolder: true };
-    }
+    if (r.kind === "folder") return { key: r.folder.prefix, isFolder: true };
     return showVersions
       ? { key: r.obj.key, versionId: r.obj.versionId, deleteMarker: r.obj.deleteMarker }
       : { key: r.obj.key };
@@ -236,39 +275,172 @@ export function BucketObjectsTab({
     showVersions ||
     deleteTargets.some((t) => t.versionId !== undefined);
 
+  const singleDownloadHref = selectedSingleObj
+    ? objectDownloadUrl(bucket.name, selectedSingleObj.key, {
+        versionId: showVersions ? selectedSingleObj.versionId : undefined,
+      })
+    : "";
+  const singleOpenHref = selectedSingleObj
+    ? objectDownloadUrl(bucket.name, selectedSingleObj.key, {
+        versionId: showVersions ? selectedSingleObj.versionId : undefined,
+        inline: true,
+      })
+    : "";
+
+  async function handleDownloadSingle() {
+    if (!selectedSingleObj || singleUnrestored) return;
+    if (isOwner) {
+      const a = document.createElement("a");
+      a.href = singleDownloadHref;
+      a.download = "";
+      a.click();
+      return;
+    }
+    setError(null);
+    const filename = selectedSingleObj.key.split("/").pop() || "download";
+    const res = await downloadObjectAs(singleDownloadHref, filename);
+    if (!res.ok) {
+      setError(res.error ?? "Couldn't download object.");
+    }
+  }
+
   const actionItems: MenuItem[] = [
+    {
+      id: "download",
+      label: "Download",
+      disabled: !selectedSingleObj || singleUnrestored,
+      onSelect: handleDownloadSingle,
+    },
+    {
+      id: "download-as",
+      label: "Download as",
+      disabled: !selectedSingleObj || singleUnrestored,
+      onSelect: () => setModal("download-as"),
+    },
+    {
+      id: "open",
+      label: "Open",
+      disabled: !selectedSingleObj || singleUnrestored,
+      onSelect: () => window.open(singleOpenHref, "_blank", "noopener,noreferrer"),
+    },
     {
       id: "presign",
       label: "Share with a presigned URL",
-      disabled: !selectedSingleObj,
+      disabled: !selectedSingleObj || singleUnrestored,
       onSelect: () => setModal("presign"),
+    },
+    {
+      id: "calc-size",
+      label: "Calculate total size",
+      dividerBefore: true,
+      onSelect: () => setModal("calc-size"),
     },
     {
       id: "copy",
       label: "Copy",
-      disabled: !selectedSingleObj,
+      disabled: !selectedSingleObj || singleUnrestored,
       onSelect: () => setModal("copy"),
     },
     {
-      id: "storage-class",
-      label: "Edit storage class",
-      disabled: !selectedSingleObj || !selectedSingleObj.isLatest,
-      dividerBefore: true,
-      onSelect: () => setModal("storage-class"),
+      id: "move",
+      label: "Move",
+      disabled: !selectedSingleObj || !selectedSingleObj.isLatest || singleUnrestored,
+      onSelect: () => setModal("move"),
+    },
+    ...(isOwner
+      ? ([
+          {
+            id: "restore",
+            label: "Initiate restore",
+            disabled: !canRestoreSingle,
+            dividerBefore: true,
+            onSelect: () => setModal("restore"),
+          },
+          {
+            id: "storage-class",
+            label: "Edit storage class",
+            disabled: !selectedSingleObj || !selectedSingleObj.isLatest,
+            dividerBefore: true,
+            onSelect: () => setModal("storage-class"),
+          },
+          {
+            id: "encryption",
+            label: "Edit server-side encryption",
+            disabled: !selectedSingleObj || !selectedSingleObj.isLatest || singleUnrestored,
+            onSelect: () => setModal("encryption"),
+          },
+          {
+            id: "metadata",
+            label: "Edit metadata",
+            disabled: !selectedSingleObj || !selectedSingleObj.isLatest || singleUnrestored,
+            onSelect: () => setModal("metadata"),
+          },
+          {
+            id: "tags",
+            label: "Edit tags",
+            disabled: !selectedSingleObj,
+            onSelect: () => setModal("tags"),
+          },
+          {
+            id: "make-public",
+            label: "Make public using ACL",
+            disabled: !canMakePublicAcl,
+            dividerBefore: true,
+            onSelect: () => setModal("make-public"),
+          },
+        ] satisfies MenuItem[])
+      : []),
+    {
+      id: "copy-uri",
+      label: "Copy S3 URI",
+      disabled: !selectedSingle,
+      dividerBefore: !isOwner,
+      onSelect: () => copyValue("uri"),
     },
     {
-      id: "tags",
-      label: "Edit tags",
+      id: "copy-url",
+      label: "Copy URL",
       disabled: !selectedSingleObj,
-      onSelect: () => setModal("tags"),
+      onSelect: () => copyValue("url"),
+    },
+    ...(isOwner
+      ? ([
+          {
+            id: "retention",
+            label: "Edit Object Lock retention",
+            disabled: !selectedSingleObj || !bucket.objectLock.enabled,
+            dividerBefore: true,
+            onSelect: () => setModal("retention"),
+          },
+          {
+            id: "legal-hold",
+            label: "Edit legal hold",
+            disabled: !selectedSingleObj || !bucket.objectLock.enabled,
+            onSelect: () => setModal("legal-hold"),
+          },
+        ] satisfies MenuItem[])
+      : []),
+    {
+      id: "delete",
+      label: "Delete",
+      disabled: selectedRows.length === 0,
+      danger: true,
+      dividerBefore: true,
+      onSelect: () => setModal("delete"),
     },
   ];
 
-  // Build prefix breadcrumbs: bucket / folder / sub
   const prefixParts = prefix ? prefix.replace(/\/+$/, "").split("/").filter(Boolean) : [];
   const uploadHref = `/console/s3/buckets/${encodeURIComponent(bucket.name)}/upload${
     prefix ? `?prefix=${encodeURIComponent(prefix)}` : ""
   }`;
+
+  const selectedFolderPrefixes = selectedRows
+    .filter((r): r is Extract<RowItem, { kind: "folder" }> => r.kind === "folder")
+    .map((r) => r.folder.prefix);
+  const selectedObjectsForSize = selectedRows
+    .filter((r): r is Extract<RowItem, { kind: "object" }> => r.kind === "object" && !r.obj.deleteMarker)
+    .map((r) => ({ key: r.obj.key, sizeBytes: r.obj.sizeBytes }));
 
   return (
     <section className="rounded-2xl border border-line bg-white px-5 py-4 shadow-sm">
@@ -296,12 +468,7 @@ export function BucketObjectsTab({
           >
             <RotateCw size={15} className={loading ? "animate-spin" : ""} />
           </button>
-          <button
-            type="button"
-            className={btn}
-            disabled={!selectedSingle}
-            onClick={() => copyValue("uri")}
-          >
+          <button type="button" className={btn} disabled={!selectedSingle} onClick={() => copyValue("uri")}>
             {copiedKey === "uri" ? (
               <>
                 <Check size={14} className="text-[#00802f]" aria-hidden /> Copied URI
@@ -312,12 +479,7 @@ export function BucketObjectsTab({
               </>
             )}
           </button>
-          <button
-            type="button"
-            className={btn}
-            disabled={!selectedSingleObj}
-            onClick={() => copyValue("url")}
-          >
+          <button type="button" className={btn} disabled={!selectedSingleObj} onClick={() => copyValue("url")}>
             {copiedKey === "url" ? (
               <>
                 <Check size={14} className="text-[#00802f]" aria-hidden /> Copied URL
@@ -328,35 +490,45 @@ export function BucketObjectsTab({
               </>
             )}
           </button>
-          {selectedSingleObj ? (
-            <a
-              href={objectDownloadUrl(bucket.name, selectedSingleObj.key, {
-                versionId: showVersions ? selectedSingleObj.versionId : undefined,
-              })}
-              download
-              className={btn}
-            >
-              <Download size={14} aria-hidden /> Download
-            </a>
+          {selectedSingleObj && !singleUnrestored ? (
+            isOwner ? (
+              <a href={singleDownloadHref} download className={btn}>
+                <Download size={14} aria-hidden /> Download
+              </a>
+            ) : (
+              <button type="button" className={btn} onClick={handleDownloadSingle}>
+                <Download size={14} aria-hidden /> Download
+              </button>
+            )
           ) : (
-            <button type="button" className={btn} disabled>
+            <button
+              type="button"
+              className={btn}
+              disabled
+              title={
+                singleUnrestored
+                  ? "Objects in Glacier Flexible Retrieval or Glacier Deep Archive must be restored before downloading."
+                  : undefined
+              }
+            >
               <Download size={14} aria-hidden /> Download
             </button>
           )}
-          {selectedSingleObj ? (
-            <a
-              href={objectDownloadUrl(bucket.name, selectedSingleObj.key, {
-                versionId: showVersions ? selectedSingleObj.versionId : undefined,
-                inline: true,
-              })}
-              target="_blank"
-              rel="noreferrer"
-              className={btn}
-            >
+          {selectedSingleObj && !singleUnrestored ? (
+            <a href={singleOpenHref} target="_blank" rel="noreferrer" className={btn}>
               <ExternalLink size={14} aria-hidden /> Open
             </a>
           ) : (
-            <button type="button" className={btn} disabled>
+            <button
+              type="button"
+              className={btn}
+              disabled
+              title={
+                singleUnrestored
+                  ? "Objects in Glacier Flexible Retrieval or Glacier Deep Archive must be restored before opening."
+                  : undefined
+              }
+            >
               <ExternalLink size={14} aria-hidden /> Open
             </button>
           )}
@@ -371,7 +543,8 @@ export function BucketObjectsTab({
           <DropdownMenu
             label="Actions"
             items={actionItems}
-            footerHint={!selectedSingleObj ? "Select a single object to use actions." : undefined}
+            widthClass="w-64"
+            footerHint={!selectedSingleObj ? "Select a single object for object-specific actions." : undefined}
           />
           <button type="button" className={btn} onClick={() => setModal("folder")}>
             <FolderPlus size={14} aria-hidden /> Create folder
@@ -382,9 +555,32 @@ export function BucketObjectsTab({
         </div>
       </div>
 
+      {singleUnrestored && selectedSingleObj && (
+        <div
+          role="status"
+          className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border-l-4 border-[#d4a017] bg-[#fffce9] px-3.5 py-2 text-xs text-[#664900]"
+        >
+          <span className="flex items-center gap-2">
+            <AlertTriangle size={14} className="shrink-0" aria-hidden />
+            <span>
+              <b>{selectedSingleObj.key}</b> is stored in <b>{storageClassLabel(selectedSingleObj.storageClass)}</b>{" "}
+              and is not currently readable.{" "}
+              {selectedSingleObj.restore?.ongoing
+                ? `Restore in progress (${selectedSingleObj.restore.tier} tier).`
+                : "Initiate a restore before opening or downloading."}
+            </span>
+          </span>
+          {isOwner && !selectedSingleObj.restore?.ongoing && (
+            <button type="button" className={btn} onClick={() => setModal("restore")}>
+              Initiate restore
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Prefix breadcrumb + Show versions toggle */}
       <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-[#f9f9fa] px-3.5 py-2 text-sm">
-        <nav aria-label="Object prefix path" className="flex flex-wrap items-center gap-1.5 min-w-0">
+        <nav aria-label="Object prefix path" className="flex min-w-0 flex-wrap items-center gap-1.5">
           <button
             type="button"
             onClick={() => navigatePrefix("")}
@@ -401,12 +597,12 @@ export function BucketObjectsTab({
               <span key={target} className="flex items-center gap-1.5">
                 <span className="text-black/40">/</span>
                 {isLast ? (
-                  <span className="font-semibold text-[#0f141a] break-all">{part}</span>
+                  <span className="break-all font-semibold text-[#0f141a]">{part}</span>
                 ) : (
                   <button
                     type="button"
                     onClick={() => navigatePrefix(target)}
-                    className="text-link hover:underline break-all"
+                    className="break-all text-link hover:underline"
                   >
                     {part}
                   </button>
@@ -421,15 +617,11 @@ export function BucketObjectsTab({
 
       <div className="mt-3">
         <ErrorAlert message={error} />
-        <FilterBar
-          value={filter}
-          onChange={setFilter}
-          placeholder="Find objects by prefix"
-        />
+        <FilterBar value={filter} onChange={setFilter} placeholder="Find objects by prefix" />
       </div>
 
       <div className="mt-2 overflow-x-auto">
-        <table className="w-full min-w-[740px] text-sm">
+        <table className="w-full min-w-[760px] text-sm">
           <thead>
             <tr className="border-b border-[#c6c6cd] text-left">
               <th className="w-10 py-2 pl-3">
@@ -444,18 +636,12 @@ export function BucketObjectsTab({
               </th>
               <th className="whitespace-nowrap px-3 py-2 font-bold">Name</th>
               {showVersions && (
-                <th className="whitespace-nowrap border-l border-line px-3 py-2 font-bold">
-                  Version ID
-                </th>
+                <th className="whitespace-nowrap border-l border-line px-3 py-2 font-bold">Version ID</th>
               )}
               <th className="whitespace-nowrap border-l border-line px-3 py-2 font-bold">Type</th>
-              <th className="whitespace-nowrap border-l border-line px-3 py-2 font-bold">
-                Last modified
-              </th>
+              <th className="whitespace-nowrap border-l border-line px-3 py-2 font-bold">Last modified</th>
               <th className="whitespace-nowrap border-l border-line px-3 py-2 font-bold">Size</th>
-              <th className="whitespace-nowrap border-l border-line px-3 py-2 font-bold">
-                Storage class
-              </th>
+              <th className="whitespace-nowrap border-l border-line px-3 py-2 font-bold">Storage class</th>
             </tr>
           </thead>
           <tbody>
@@ -467,9 +653,7 @@ export function BucketObjectsTab({
                     key={row.id}
                     onClick={() => toggleOne(row.id)}
                     className={`cursor-pointer border-b border-line ${
-                      on
-                        ? "bg-[#f0f7ff] outline outline-2 -outline-offset-2 outline-link"
-                        : "hover:bg-[#f9f9fa]"
+                      on ? "bg-[#f0f7ff] outline outline-2 -outline-offset-2 outline-link" : "hover:bg-[#f9f9fa]"
                     }`}
                   >
                     <td className="py-2 pl-3">
@@ -505,14 +689,13 @@ export function BucketObjectsTab({
 
               const obj = row.obj;
               const displayName = obj.key.startsWith(prefix) ? obj.key.slice(prefix.length) : obj.key;
+              const isLocked = Boolean(obj.objectLock.mode || obj.objectLock.legalHold);
               return (
                 <tr
                   key={row.id}
                   onClick={() => toggleOne(row.id)}
                   className={`cursor-pointer border-b border-line ${
-                    on
-                      ? "bg-[#f0f7ff] outline outline-2 -outline-offset-2 outline-link"
-                      : "hover:bg-[#f9f9fa]"
+                    on ? "bg-[#f0f7ff] outline outline-2 -outline-offset-2 outline-link" : "hover:bg-[#f9f9fa]"
                   }`}
                 >
                   <td className="py-2 pl-3">
@@ -525,17 +708,13 @@ export function BucketObjectsTab({
                     />
                   </td>
                   <td className="whitespace-nowrap px-3 py-2">
-                    <span className="inline-flex items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5">
                       <FileText size={15} className="shrink-0 text-muted" aria-hidden />
                       {obj.deleteMarker ? (
                         <span className="text-muted line-through">{displayName || obj.key}</span>
                       ) : (
                         <Link
-                          href={objectPageHref(
-                            bucket.name,
-                            obj.key,
-                            showVersions ? obj.versionId : undefined,
-                          )}
+                          href={objectPageHref(bucket.name, obj.key, showVersions ? obj.versionId : undefined)}
                           onClick={(e) => e.stopPropagation()}
                           className="font-medium text-link underline decoration-1 underline-offset-2 hover:text-[#065299]"
                         >
@@ -550,6 +729,22 @@ export function BucketObjectsTab({
                       {showVersions && obj.isLatest && !obj.deleteMarker && (
                         <span className="rounded-full bg-[#e6f2ff] px-2 py-0.5 text-[11px] font-semibold text-link">
                           Latest
+                        </span>
+                      )}
+                      {!obj.deleteMarker && !obj.readable && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-[#fffce9] px-2 py-0.5 text-[11px] font-semibold text-[#7a5b00]">
+                          <Archive size={11} aria-hidden />
+                          {obj.restore?.ongoing ? "Restoring" : "Archived"}
+                        </span>
+                      )}
+                      {!obj.deleteMarker && obj.readable && obj.restore && (
+                        <span className="rounded-full bg-[#f2fcf3] px-2 py-0.5 text-[11px] font-semibold text-[#006424]">
+                          Restored
+                        </span>
+                      )}
+                      {!obj.deleteMarker && isLocked && (
+                        <span title="Object Lock protected" className="text-link">
+                          <Lock size={13} aria-label="Object Lock protected" />
                         </span>
                       )}
                     </span>
@@ -616,7 +811,7 @@ export function BucketObjectsTab({
         )}
       </div>
 
-      {/* Sibling modals */}
+      {/* Modals */}
       {modal === "folder" && (
         <CreateFolderModal
           bucket={bucket.name}
@@ -630,6 +825,8 @@ export function BucketObjectsTab({
           bucket={bucket.name}
           items={deleteTargets}
           permanent={isPermanentDelete}
+          objectLockEnabled={bucket.objectLock.enabled}
+          isOwner={isOwner}
           onClose={() => setModal(null)}
           onDeleted={() => {
             setSelectedIds([]);
@@ -645,14 +842,52 @@ export function BucketObjectsTab({
           onClose={() => setModal(null)}
         />
       )}
+      {modal === "download-as" && selectedSingleObj && (
+        <DownloadAsModal
+          downloadUrl={singleDownloadHref}
+          defaultFileName={selectedSingleObj.key.split("/").pop() || "download"}
+          onClose={() => setModal(null)}
+        />
+      )}
+      {modal === "calc-size" && (
+        <CalculateSizeModal
+          bucket={bucket.name}
+          folderPrefixes={selectedFolderPrefixes}
+          selectedObjects={selectedObjectsForSize}
+          fallbackPrefix={prefix}
+          onClose={() => setModal(null)}
+        />
+      )}
       {modal === "copy" && selectedSingleObj && (
         <CopyObjectModal
           sourceBucket={bucket.name}
           objectKey={selectedSingleObj.key}
           versionId={showVersions ? selectedSingleObj.versionId : undefined}
+          sourceObject={selectedSingleObj}
           buckets={buckets}
           onClose={() => setModal(null)}
           onCopied={refresh}
+        />
+      )}
+      {modal === "move" && selectedSingleObj && (
+        <MoveObjectModal
+          sourceBucket={bucket.name}
+          objectKey={selectedSingleObj.key}
+          buckets={buckets}
+          onClose={() => setModal(null)}
+          onMoved={() => {
+            setSelectedIds([]);
+            refresh();
+          }}
+        />
+      )}
+      {modal === "restore" && selectedSingleObj && (
+        <InitiateRestoreModal
+          bucket={bucket.name}
+          obj={selectedSingleObj}
+          versionId={showVersions ? selectedSingleObj.versionId : undefined}
+          onClose={() => setModal(null)}
+          onRestored={refresh}
         />
       )}
       {modal === "storage-class" && selectedSingleObj && (
@@ -660,6 +895,25 @@ export function BucketObjectsTab({
           bucket={bucket.name}
           objectKey={selectedSingleObj.key}
           current={selectedSingleObj.storageClass}
+          onClose={() => setModal(null)}
+          onSaved={refresh}
+        />
+      )}
+      {modal === "encryption" && selectedSingleObj && (
+        <EditObjectEncryptionModal
+          bucket={bucket.name}
+          region={bucket.region}
+          accountId={bucket.ownerId}
+          objectKey={selectedSingleObj.key}
+          current={selectedSingleObj.encryption}
+          onClose={() => setModal(null)}
+          onSaved={refresh}
+        />
+      )}
+      {modal === "metadata" && selectedSingleObj && (
+        <EditObjectMetadataModal
+          bucket={bucket.name}
+          obj={selectedSingleObj}
           onClose={() => setModal(null)}
           onSaved={refresh}
         />
@@ -674,9 +928,33 @@ export function BucketObjectsTab({
           onSaved={refresh}
         />
       )}
-
-      {/* Keep bucketHref imported cleanly for navigation helpers */}
-      <span className="sr-only" data-bucket-href={bucketHref(bucket.name)} />
+      {modal === "make-public" && selectedSingleObj && (
+        <MakePublicAclModal
+          bucket={bucket.name}
+          objectKey={selectedSingleObj.key}
+          versionId={showVersions ? selectedSingleObj.versionId : undefined}
+          onClose={() => setModal(null)}
+          onSaved={refresh}
+        />
+      )}
+      {modal === "retention" && selectedSingleObj && (
+        <EditObjectRetentionModal
+          bucket={bucket.name}
+          obj={selectedSingleObj}
+          versionId={showVersions ? selectedSingleObj.versionId : undefined}
+          onClose={() => setModal(null)}
+          onSaved={refresh}
+        />
+      )}
+      {modal === "legal-hold" && selectedSingleObj && (
+        <EditObjectLegalHoldModal
+          bucket={bucket.name}
+          obj={selectedSingleObj}
+          versionId={showVersions ? selectedSingleObj.versionId : undefined}
+          onClose={() => setModal(null)}
+          onSaved={refresh}
+        />
+      )}
     </section>
   );
 }

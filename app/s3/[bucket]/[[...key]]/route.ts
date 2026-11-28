@@ -6,4 +6,4 @@ async function handle(req: Request, ctx: Context) {
   const p = await ctx.params;
   return publicS3(req, p.bucket, p.key ?? []);
 }
-export { handle as GET, handle as HEAD, handle as PUT, handle as DELETE };
+export { handle as GET, handle as HEAD, handle as PUT, handle as DELETE, handle as OPTIONS };

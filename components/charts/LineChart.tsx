@@ -93,7 +93,7 @@ export function LineChart({
           <g key={v}>
             <line x1={pad.l} x2={W - pad.r} y1={y(v)} y2={y(v)} stroke="#e9ebed" />
             <text x={pad.l - 6} y={y(v) + 4} textAnchor="end" fontSize="10" fill="#656871">
-              {integerY ? Math.round(v).toLocaleString() : v >= 100 ? v.toFixed(0) : v.toFixed(1)}{unit}
+              {integerY ? Math.round(v).toLocaleString("en-US") : v >= 100 ? v.toFixed(0) : v.toFixed(1)}{unit}
             </text>
           </g>
         ))}
@@ -131,7 +131,7 @@ export function LineChart({
           return (
             <span key={s.label} className="inline-flex items-center gap-1.5">
               <span className="h-2 w-3 rounded-sm" style={{ background: s.color }} />
-              {s.label}: <b>{integerY ? Math.round(n.v).toLocaleString() : n.v.toFixed(1)}{unit}</b>
+              {s.label}: <b>{integerY ? Math.round(n.v).toLocaleString("en-US") : n.v.toFixed(1)}{unit}</b>
               <span className="text-muted">{xAxis === "date" ? "on" : "at"} {fmt(n.t)}</span>
             </span>
           );
