@@ -1,5 +1,6 @@
 "use client";
 
+import { copyText } from "@/lib/clipboard";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useState, type ReactNode } from "react";
 import { ChevronDown, ExternalLink, Info, Plus, X } from "lucide-react";
@@ -94,7 +95,7 @@ export function NetworkResourceList({
 
   function copyArns() {
     const arns = (selected ? [selected] : visible).map((r) => r.arn).join("\n");
-    navigator.clipboard?.writeText(arns).catch(() => {});
+    copyText(arns);
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   }

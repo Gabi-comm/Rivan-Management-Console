@@ -21,6 +21,7 @@ import {
   s3Send,
   when,
 } from "./format";
+import { copyText } from "@/lib/clipboard";
 
 export function BucketList({
   buckets,
@@ -50,7 +51,7 @@ export function BucketList({
 
   function copyArn() {
     if (!selected) return;
-    navigator.clipboard?.writeText(selected.arn).catch(() => {});
+    copyText(selected.arn);
     setCopiedArn(true);
     setTimeout(() => setCopiedArn(false), 1500);
   }

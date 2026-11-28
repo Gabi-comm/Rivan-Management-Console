@@ -74,7 +74,19 @@ Build root access-key management and RivanShell AWS CLI support:
 4. Resolve failures, commit the completed implementation, fetch remote changes, merge into `main`, push `origin main`, and compare `git rev-parse HEAD` with `git ls-remote origin refs/heads/main`. Do not force-push or overwrite unrelated remote changes.
 5. Use existing Git authentication for publication. The user explicitly asked to avoid the unsupported authentication feature; do not invoke it again. If Git push cannot authenticate, record the exact blocker without requesting secrets in chat or implying that publication succeeded.
 
-## Current publication record
+## Latest recovery handoff (2026-11-28)
+
+- Current instruction: hand off the interrupted execution tasks and publish the completed work. Do not restart F4.2 implementation or launch replacement agents during this recovery.
+- Tasks 1-4 above remain the execution backlog, in dependency order. F4.1 is implemented; F4.2 has no verified implementation output.
+- Recovered original credential brief: `lib/s3-access-keys.ts` was assigned to export `resolveS3AccessKey(accessKeyId: string): { account: Account; secretAccessKey: string } | null` and `markS3AccessKeyUsed(accessKeyId: string): void`. That child owned database additions, credential API/UI, and account-menu integration; shell/Docker/nginx were excluded from that particular assignment. The suggested `lib/access-keys.ts` contract in Task 1 is a reconstructed proposal, not a landed interface. Reconcile and agree the actual module contract before Task 2 starts; do not assume either exists.
+- The recovered credential child ended with an individual provider quota error. Access Keys/Shell and REST Core child records are idle with no verified delivered implementation. Resume from the briefs and inspect the tree before claiming completion.
+- Original credential assignment and failure: [F4.2 S3 security credentials](t3-thread://v2/73d3d7de-0847-4a94-aa0a-55e2595efa76/thread:delegated-task:command%3Amcp%3A2c7d3a7a-76c5-4e71-8665-b44620466303%3Adelegate-task%3Ae46cf86a-a2f2-4546-9748-e30bcdf5b54d).
+- Sequential recovery direction: [Resume Subagent Tasks and Merge](t3-thread://v2/73d3d7de-0847-4a94-aa0a-55e2595efa76/d8fddd8c-6525-459c-816e-170a2643c197).
+- Found an in-progress merge of remote `07293e4` (`copy bug fixed`) into local `main`. Resolved the single `BucketList.tsx` import conflict by retaining the full F4.1 format imports and the remote `copyText` import. All other remote clipboard changes remain staged for the merge.
+- Fresh recovery verification: `git diff --cached --check` and `npx tsc --noEmit` passed after resolving the conflict. Previous build/test results below apply to the earlier combined tree; no fresh browser acceptance is claimed.
+- Earlier publication attempts reported GitHub HTTP 403 for the supplied credential. This does not establish that the user's account lacks collaborator access. Retry with available Git authentication; record the actual result without repeating unsupported provider authentication requests.
+
+## Earlier publication record
 
 - Handoff expanded with the interrupted task briefs; F4.2 remains pending.
 - Local `main` was fast-forwarded to remote `2e42ac7`, then `f4-s3-parity` was merged without conflicts as `434751ef96947f11349e874d1fae0ce2bf658a5e` (`Merge F4.1 S3 feature parity into main`).
