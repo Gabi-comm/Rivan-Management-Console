@@ -48,6 +48,15 @@ export const SERVICES: ServiceInfo[] = [
     keywords: ["storage", "bucket", "object", "files"],
   },
   {
+    slug: "cloudwatch",
+    name: "CloudWatch",
+    short: "CloudWatch",
+    description: "Monitor resources and applications: metrics, alarm states and Database Insights",
+    category: "Management & Governance",
+    color: "#e7157b",
+    keywords: ["monitoring", "metrics", "alarms", "dashboard", "insights", "observability", "cpu"],
+  },
+  {
     slug: "billing",
     name: "Billing and Cost Management",
     short: "Billing",
