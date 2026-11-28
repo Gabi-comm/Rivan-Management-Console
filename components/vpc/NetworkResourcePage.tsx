@@ -1,8 +1,10 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
-import { NETWORK_SPECS, type NetworkType, type Rule } from "@/lib/network-specs";
+import { MANAGED_DOMAIN_LISTS, NETWORK_SPECS, managedListId, type DnsRule, type NetworkType, type Rule } from "@/lib/network-specs";
+import { DnsFirewallLanding } from "./DnsFirewallLanding";
+import { StaticTable, type StaticRow } from "./StaticTable";
 import { requireAccount } from "@/lib/session";
-import { buildOptions } from "@/lib/vpc-network";
+import { buildOptions, resourceGroupMembers } from "@/lib/vpc-network";
 import { parentRegion } from "@/lib/vpc-plan";
 import { listResources, namesById, type VpcResource } from "@/lib/vpc-store";
 import { arnFor } from "@/lib/vpc-views";
@@ -20,7 +22,13 @@ const count = (v: unknown, noun: string) => {
 const when = (ms: number) => new Date(ms).toISOString().slice(0, 16).replace("T", " ") + " UTC";
 const cap = (s: string) => (s === dash ? s : s.charAt(0).toUpperCase() + s.slice(1));
 
-type Ctx = { names: Map<string, string>; owner: string; all: (t: string) => VpcResource[] };
+type Ctx = {
+  names: Map<string, string>;
+  owner: string;
+  all: (t: string) => VpcResource[];
+  listNames: Map<string, string>;
+  members: (group: VpcResource) => VpcResource[];
+};
 
 const vpcLink = (id: unknown, ctx: Ctx): ReactNode =>
   typeof id === "string" && id ? (
@@ -39,7 +47,7 @@ const rulesText = (v: unknown) =>
 
 type View = { columns: string[]; cells: (r: VpcResource, c: Ctx) => ReactNode[]; details?: (r: VpcResource, c: Ctx) => [string, string][] };
 
-const VIEWS: Record<NetworkType, View> = {
+const VIEWS: Record<string, View> = {
   igw: {
     columns: ["Name", "Internet gateway ID", "State", "VPC ID", "Owner"],
     cells: (r, c) => [r.name || dash, r.id, status(r), vpcLink(r.vpcId, c), c.owner],
@@ -89,7 +97,7 @@ const VIEWS: Record<NetworkType, View> = {
     columns: ["Name", "Security group ID", "Security group name", "VPC ID", "Description", "Owner", "Inbound rules count", "Outbound rules count"],
     cells: (r, c) => [
       r.name && r.name !== r.data.groupName ? r.name : dash, r.id, d(r, "groupName"), vpcLink(r.vpcId, c), d(r, "description"), c.owner,
-      `${(r.data.inbound as unknown[])?.length ?? 0} Permission entries`, `${(r.data.outbound as unknown[])?.length ?? 0} Permission entries`,
+      count(r.data.inbound, "Permission entry").replace("entrys", "entries"), count(r.data.outbound, "Permission entry").replace("entrys", "entries"),
     ],
     details: (r) => [["Inbound rules", rulesText(r.data.inbound)], ["Outbound rules", rulesText(r.data.outbound)]],
   },
@@ -153,14 +161,171 @@ const VIEWS: Record<NetworkType, View> = {
   },
 };
 
+const dnsRulesText = (v: unknown, lists: Map<string, string>) =>
+  ((v as DnsRule[]) ?? [])
+    .map((x) => `${x.priority}  ${x.name}: ${x.action === "AUTO_ALLOWLIST" ? "Automated Allowlist" : `${x.action} ${lists.get(x.domainListId) ?? x.domainListId}`}${x.action === "BLOCK" ? ` (${x.blockResponse ?? "NODATA"}${x.overrideDomain ? ` → ${x.overrideDomain}` : ""})` : ""}`)
+    .join("\n") || "No rules";
+
+const MORE_VIEWS: Record<string, View> = {
+  "dns-rule-group": {
+    columns: ["Name", "ID", "Rules", "Associated VPCs", "Status", "Owner", "Created"],
+    cells: (r, c) => [r.name, r.id, String(((r.data.rules as unknown[]) ?? []).length), count(r.data.vpcIds, "VPC"), status(r), c.owner, when(r.createdAt)],
+    details: (r, c) => [["Description", d(r, "description")], ["Rules", dnsRulesText(r.data.rules, c.listNames)], ["Associated VPCs", d(r, "vpcIds")]],
+  },
+  "dns-domain-list": {
+    columns: ["Name", "ID", "Domains"],
+    cells: (r) => [r.name, r.id, String(((r.data.domains as unknown[]) ?? []).length)],
+    details: (r) => [["Domains", ((r.data.domains as string[]) ?? []).join("\n") || dash]],
+  },
+  firewall: {
+    columns: ["Name", "Status", "Configuration sync state", "VPC", "Firewall policy", "Endpoints", "Delete protection"],
+    cells: (r, c) => [r.name, status(r), d(r, "syncState"), vpcLink(r.vpcId, c), d(r, "policyId"), String(((r.data.endpoints as unknown[]) ?? []).length), r.data.deleteProtection ? "On" : "Off"],
+    details: (r, c) => [
+      ["Description", d(r, "description")],
+      [
+        "Endpoint associations (other VPCs)",
+        c.all("vpc-endpoint-association").filter((a) => a.data.firewallId === r.id).map((a) => `${String(a.vpcId)}, ${String(a.data.az)}: ${String(a.data.endpointId)}`).join("\n") || "None",
+      ],
+      ["Firewall endpoints", ((r.data.endpoints as { az: string; subnetId: string; endpointId: string }[]) ?? []).map((e) => `${e.az}: ${e.endpointId} in ${e.subnetId}`).join("\n") || dash],
+      ["Next step", "Point your route tables at the firewall endpoints so traffic passes through the firewall."],
+    ],
+  },
+  "firewall-policy": {
+    columns: ["Name", "Policy version", "Policy mode", "Firewall default action", "Managed by"],
+    cells: (r) => [
+      r.name, d(r, "version"), "Classic",
+      `Stateless: ${cap(d(r, "statelessDefault"))}${r.data.ruleOrder === "strict" ? `, stateful: ${d(r, "statefulDefault")}` : ""}`, "Self",
+    ],
+    details: (r) => [
+      ["Description", d(r, "description")],
+      ["Rule order", r.data.ruleOrder === "strict" ? "Strict order" : "Action order"],
+      ["Stateless rule groups", d(r, "statelessRuleGroupIds")],
+      ["Stateful rule groups", d(r, "statefulRuleGroupIds")],
+      ["TLS inspection", d(r, "tlsInspectionId")],
+    ],
+  },
+  "nfw-rule-group": {
+    columns: ["Name", "Type", "Format", "Capacity", "Rules", "Used by policies", "Created"],
+    cells: (r, c) => [
+      r.name, r.data.ruleGroupType === "STATELESS" ? "Stateless" : "Stateful",
+      r.data.ruleGroupType === "STATELESS" ? dash : r.data.format === "domain-list" ? `Domain list (${r.data.domainAction === "ALLOWLIST" ? "allow" : "deny"})` : r.data.format === "suricata" ? "Suricata" : "Standard",
+      d(r, "capacity"),
+      String(Array.isArray(r.data.parsed) ? r.data.parsed.length : Array.isArray(r.data.domains) ? r.data.domains.length : Number(r.data.ruleCount ?? 0)),
+      String(c.all("firewall-policy").filter((p) => JSON.stringify(p.data).includes(`"${r.id}"`)).length),
+      when(r.createdAt),
+    ],
+    details: (r) => [
+      ["Description", d(r, "description")],
+      ["Rules", String(r.data.statelessRules ?? r.data.standardRules ?? r.data.suricataRules ?? ((r.data.domains as string[]) ?? []).join("\n")) || "No rules"],
+      ...(r.data.format === "domain-list"
+        ? ([["Inspects", [r.data.inspectHttp && "HTTP host header", r.data.inspectTls && "TLS SNI"].filter(Boolean).join(", ") || dash]] as [string, string][])
+        : []),
+    ],
+  },
+  "nfw-resource-group": {
+    columns: ["Name", "Members", "Tag filters", "Resource types", "Created"],
+    cells: (r, c) => [
+      r.name,
+      String(c.members(r).length),
+      ((r.data.tagFilters as { key: string; value: string }[]) ?? []).map((t) => `${t.key}=${t.value}`).join(", ") || dash,
+      kindsText(r),
+      when(r.createdAt),
+    ],
+    details: (r, c) => [
+      ["Description", d(r, "description")],
+      ["Members", c.members(r).map((m) => `${m.id}${m.name ? ` (${m.name})` : ""}`).join("\n") || "No resources match yet. Resources join as soon as they carry every tag."],
+      ["Resource types", kindsText(r)],
+    ],
+  },
+  "vpc-endpoint-association": {
+    columns: ["Endpoint association ID", "Firewall", "VPC", "Subnet", "Availability Zone", "Firewall endpoint ID", "Status", "Description"],
+    cells: (r, c) => [
+      r.id, `${d(r, "firewallId")}${c.names.get(String(r.data.firewallId)) ? ` | ${c.names.get(String(r.data.firewallId))}` : ""}`,
+      vpcLink(r.vpcId, c), d(r, "subnetId"), d(r, "az"), d(r, "endpointId"), status(r), d(r, "description"),
+    ],
+    details: () => [["Next step", "Point the VPC's route tables at the firewall endpoint so its traffic is inspected."]],
+  },
+  "tls-inspection": {
+    columns: ["Name", "Status", "Certificates", "Scope", "Associated policies", "Created"],
+    cells: (r, c) => [
+      r.name, status(r),
+      `${((r.data.certificateArns as string[]) ?? []).length} server${r.data.caCertificateArn ? ", 1 CA" : ""}`,
+      `${str(r.data.destinationCidrs)} : ${str(r.data.destinationPorts)}`,
+      String(c.all("firewall-policy").filter((p) => p.data.tlsInspectionId === r.id).length),
+      when(r.createdAt),
+    ],
+    details: (r) => [
+      ["Description", d(r, "description")],
+      ["Server certificates", ((r.data.certificateArns as string[]) ?? []).join("\n") || dash],
+      ["CA certificate", d(r, "caCertificateArn")],
+      ["Source ranges", d(r, "sourceCidrs")],
+      ["Destination ranges", d(r, "destinationCidrs")],
+      ["Destination ports", d(r, "destinationPorts")],
+      ["Revocation check", r.data.revocationCheck ? `On (revoked: ${String(r.data.revokedAction)}, unknown: ${String(r.data.unknownAction)})` : "Off"],
+    ],
+  },
+  "container-association": {
+    columns: ["Name", "State", "Type", "CIDRs", "Description"],
+    cells: (r) => [r.name, status(r), d(r, "clusterType"), d(r, "cidrs"), d(r, "description")],
+    details: (r) => [["Cluster", d(r, "clusterName")], ["Firewall", d(r, "firewallId")]],
+  },
+  cgw: {
+    columns: ["Name", "Customer gateway ID", "State", "BGP ASN", "IP address", "Type", "Certificate ARN"],
+    cells: (r) => [r.name || dash, r.id, status(r), d(r, "bgpAsn"), d(r, "ipAddress"), d(r, "gatewayType"), d(r, "certificateArn")],
+    details: (r) => [["Device", d(r, "deviceName")]],
+  },
+  vgw: {
+    columns: ["Name", "Virtual private gateway ID", "State", "VPC attachment state", "Type", "VPC", "Rivan ASN"],
+    cells: (r, c) => [r.name || dash, r.id, status(r), cap(d(r, "attachment")), d(r, "gatewayType"), vpcLink(r.vpcId, c), d(r, "asn")],
+  },
+  "vpn-concentrator": {
+    columns: ["Name", "VPN Concentrator ID", "Transit gateway ID", "Transit gateway attachment ID", "State", "Type"],
+    cells: (r) => [r.name || dash, r.id, d(r, "transitGatewayId"), d(r, "attachmentId"), status(r), d(r, "concentratorType")],
+  },
+  vpn: {
+    columns: ["Name", "VPN ID", "State", "Virtual private gateway", "Transit gateway", "VPN Concentrator ID", "Customer gateway", "Customer gateway address", "Routing"],
+    cells: (r) => [r.name || dash, r.id, status(r), d(r, "vgwId"), dash, d(r, "concentratorId"), d(r, "cgwId"), d(r, "customerIp"), cap(d(r, "routing"))],
+    details: (r) => [
+      ["Tunnels", ((r.data.tunnels as { outsideIp: string; insideCidr: string; status: string }[]) ?? []).map((t, i) => `Tunnel ${i + 1}: ${t.outsideIp}, inside ${t.insideCidr}, ${t.status}`).join("\n")],
+      ["Static routes", d(r, "staticRoutes")],
+      ["Tunnel status", "Tunnels come up once your device connects. Download the configuration to set it up."],
+    ],
+  },
+  "client-vpn": {
+    columns: ["Name", "Client VPN endpoint ID", "State", "VPC ID", "Transit Gateway ID", "Client CIDR"],
+    cells: (r, c) => [r.name || dash, r.id, status(r), vpcLink(r.vpcId, c), dash, d(r, "clientCidr")],
+    details: (r) => [
+      ["DNS name", d(r, "dnsName")],
+      ["Transport", `${String(r.data.transport).toUpperCase()} ${d(r, "vpnPort")}, split-tunnel ${r.data.splitTunnel ? "on" : "off"}`],
+      ["Authentication", r.data.authType === "mutual" ? "Mutual (certificates)" : "User-based"],
+      ["Target networks", ((r.data.associations as { subnetId: string; az: string }[]) ?? []).map((a) => `${a.subnetId} (${a.az})`).join("\n") || "None yet. Associate a subnet so clients can connect."],
+      ["Authorization rules", ((r.data.authorizationRules as { destination: string; group: string }[]) ?? []).map((a) => `${a.destination}: ${a.group}`).join("\n") || "None yet. Add a rule to let clients reach the VPC."],
+    ],
+  },
+};
+
+const kindsText = (r: VpcResource) =>
+  [r.data.includeInstances && "EC2 instances", r.data.includeSubnets && "Subnets", r.data.includeEndpoints && "VPC endpoints"]
+    .filter(Boolean)
+    .join(", ") || dash;
+
 function subnetsUsing(r: VpcResource, c: Ctx) {
   return c.all("subnet").filter((s) => s.data.networkAclId === r.id).map((s) => s.id);
 }
 
 /** Shared server body for every networking list page (see lib/network-specs.ts). */
-export async function NetworkResourcePage({ type, vpcFilter }: { type: NetworkType; vpcFilter?: string }) {
+export async function NetworkResourcePage({
+  type,
+  vpcFilter,
+  showList,
+}: {
+  type: NetworkType;
+  vpcFilter?: string;
+  /** Rule groups show the DNS Firewall overview until the first one exists; this skips it. */
+  showList?: boolean;
+}) {
   const spec = NETWORK_SPECS[type];
-  const view = VIEWS[type];
+  const view = VIEWS[type] ?? MORE_VIEWS[type];
   const account = await requireAccount();
   const region = parentRegion(account.region);
   const cache = new Map<string, VpcResource[]>();
@@ -168,7 +333,26 @@ export async function NetworkResourcePage({ type, vpcFilter }: { type: NetworkTy
     if (!cache.has(t)) cache.set(t, listResources(account.id, region, t as VpcType));
     return cache.get(t)!;
   };
-  const ctx: Ctx = { names: namesById(account.id), owner: account.accountId, all };
+  const listNames = new Map<string, string>([
+    ...MANAGED_DOMAIN_LISTS.map((m) => [managedListId(region, m.key), m.name] as [string, string]),
+    ...all("dns-domain-list").map((l) => [l.id, l.name] as [string, string]),
+  ]);
+  const ctx: Ctx = {
+    names: namesById(account.id),
+    owner: account.accountId,
+    all,
+    listNames,
+    members: (g) => resourceGroupMembers(account.id, region, g),
+  };
+
+  if (type === "dns-rule-group" && !showList && all(type).length === 0) {
+    return (
+      <div>
+        <Breadcrumbs items={[{ label: "VPC", href: "/console/vpc" }, { label: "DNS Firewall" }]} />
+        <DnsFirewallLanding />
+      </div>
+    );
+  }
 
   const rows: NetworkRow[] = all(type)
     .filter((r) => {
@@ -180,6 +364,9 @@ export async function NetworkResourcePage({ type, vpcFilter }: { type: NetworkTy
       const data = { ...r.data };
       if (type === "nacl") data.subnetIds = subnetsUsing(r, ctx);
       if (type === "sg" && data.groupName === "default") data.default = true;
+      if (type === "nfw-resource-group") {
+        data.tagFilters = ((r.data.tagFilters as { key: string; value: string }[]) ?? []).map((t) => `${t.key}=${t.value}`).join("\n");
+      }
       return {
         id: r.id,
         name: r.name,
@@ -198,9 +385,10 @@ export async function NetworkResourcePage({ type, vpcFilter }: { type: NetworkTy
       };
     });
 
+  const extra = extraTabs(type, region, ctx);
   return (
     <div>
-      <Breadcrumbs items={[{ label: "VPC", href: "/console/vpc" }, { label: spec.label }]} />
+      <Breadcrumbs items={[{ label: "VPC", href: "/console/vpc" }, { label: BREADCRUMB[type] ?? spec.label }]} />
       <div className="px-4 pb-10 pt-4 sm:px-6">
         <NetworkResourceList
           type={type}
@@ -208,8 +396,96 @@ export async function NetworkResourcePage({ type, vpcFilter }: { type: NetworkTy
           rows={rows}
           options={buildOptions(account, region)}
           note={vpcFilter && spec.vpcScoped ? `Showing resources in ${vpcFilter}.` : undefined}
+          {...extra}
         />
       </div>
     </div>
   );
+}
+
+const BREADCRUMB: Partial<Record<NetworkType, string>> = {
+  "dns-rule-group": "DNS Firewall: Rule groups",
+  "dns-domain-list": "DNS Firewall: Domain lists",
+  firewall: "Network Firewall: Firewalls",
+  "firewall-policy": "Network Firewall: Firewall policies",
+  "container-association": "Network Firewall: Container associations",
+  "nfw-rule-group": "Network Firewall: Rule groups",
+  "tls-inspection": "Network Firewall: TLS inspection configurations",
+  "nfw-resource-group": "Network Firewall: Resource groups",
+  "vpc-endpoint-association": "Network Firewall: VPC endpoint associations",
+  "vpn-concentrator": "VPN Concentrators",
+};
+
+/** Read-only tabs next to the main list (Domain lists, Firewalls). */
+function extraTabs(type: NetworkType, region: string, ctx: Ctx) {
+  if (type === "dns-domain-list") {
+    const managed: StaticRow[] = MANAGED_DOMAIN_LISTS.map((m) => ({
+      id: managedListId(region, m.key),
+      cells: [m.name, managedListId(region, m.key)],
+      details: [["Description", m.description], ["Domains", m.domains.join("\n")], ["Managed by", "Rivan"]],
+    }));
+    const auto: StaticRow[] = ctx.all("dns-rule-group").flatMap((g) =>
+      ((g.data.rules as (DnsRule & { autoAllowlist?: { id: string; domains: string[] } })[]) ?? [])
+        .filter((r) => r.action === "AUTO_ALLOWLIST" && r.autoAllowlist)
+        .map((r) => ({
+          id: r.autoAllowlist!.id,
+          cells: [`${g.name}-${r.name}`, r.autoAllowlist!.id, "Learning", g.id],
+          details: [["Learned domains", r.autoAllowlist!.domains.join("\n") || "None yet"], ["Rule group", `${g.name} (${g.id})`]] as [string, string][],
+        })),
+    );
+    return {
+      title: "Owned domain lists",
+      mainTabLabel: "Owned domain lists",
+      cardDescription: "You create and maintain these domain lists.",
+      tabs: [
+        {
+          id: "managed",
+          label: "Rivan managed domain lists",
+          content: (
+            <StaticTable title="Rivan managed domain lists" description="Rivan creates and maintains these domain lists for you." columns={["Name", "ID"]} rows={managed} empty="No domain lists" />
+          ),
+        },
+        {
+          id: "auto",
+          label: "Automated Allowlists",
+          content: (
+            <StaticTable
+              title="Automated Allowlists"
+              description="DNS Firewall creates and maintains these domain lists from your VPCs' DNS queries."
+              columns={["Name", "ID", "Status", "Rule group ID"]}
+              rows={auto}
+              empty="No Automated Allowlists"
+              emptyHint="Automated Allowlists are created together with an Automated Allowlist rule in a rule group."
+              emptyLink={{ label: "Go to rule groups", href: "/console/vpc/dns-firewall-rule-groups?list=1" }}
+            />
+          ),
+        },
+      ],
+    };
+  }
+  if (type === "firewall") {
+    return {
+      title: "Firewalls",
+      mainTabLabel: "Network firewalls",
+      tabs: [
+        {
+          id: "internet",
+          label: "Internet firewalls",
+          badge: "NSM managed",
+          content: (
+            <StaticTable
+              title="Internet firewalls"
+              description="Generated by Network Security Manager from Internet Protection deployments. Change them in Network Security Manager."
+              columns={["Firewall name", "Status", "Configuration sync state", "Enforcement mode", "Policy mode", "Protected VPC", "Associated policy"]}
+              rows={[]}
+              empty="No Internet firewalls"
+              refresh
+              externalCreate={{ label: "Create in Network Security Manager", why: "Network Security Manager isn't available in Rivan Console yet." }}
+            />
+          ),
+        },
+      ],
+    };
+  }
+  return {};
 }

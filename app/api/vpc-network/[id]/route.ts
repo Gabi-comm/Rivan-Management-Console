@@ -20,8 +20,8 @@ export async function PATCH(req: Request, ctx: RouteContext<"/api/vpc-network/[i
   if (!body || typeof body.action !== "string") return Response.json({ error: "Invalid request." }, { status: 400 });
   const values = body.values && typeof body.values === "object" ? (body.values as Record<string, unknown>) : {};
   try {
-    await runNetworkAction(account, id, body.action, values);
-    return Response.json({ ok: true });
+    const message = await runNetworkAction(account, id, body.action, values);
+    return Response.json({ ok: true, message: message ?? null });
   } catch (err) {
     return errorResponse(err, "network-action");
   }
