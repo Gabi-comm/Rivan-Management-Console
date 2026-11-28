@@ -188,8 +188,8 @@ export const EC2_NAV: Ec2NavSection[] = [
   {
     title: "Network & Security",
     items: [
-      { label: "Security Groups", href: "/console/vpc/security-groups" },
-      { label: "Elastic IPs", href: "/console/vpc/elastic-ips" },
+      { label: "Security Groups", href: "/console/ec2/security-groups" },
+      { label: "Elastic IPs", href: "/console/ec2/elastic-ips" },
       { label: "Key Pairs", href: "/console/ec2/key-pairs" },
     ],
   },

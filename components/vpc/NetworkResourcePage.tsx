@@ -5,6 +5,7 @@ import { RDS_FAMILIES, RDS_PARAMETERS, engineOfFamily } from "@/lib/rds-catalog"
 import { DnsFirewallLanding } from "./DnsFirewallLanding";
 import { StaticTable, type StaticRow } from "./StaticTable";
 import { requireAccount } from "@/lib/session";
+import { instancesBySecurityGroup } from "@/lib/ec2-store";
 import { buildOptions, resourceGroupMembers } from "@/lib/vpc-network";
 import { parentRegion } from "@/lib/vpc-plan";
 import { listResources, namesById, type VpcResource } from "@/lib/vpc-store";
@@ -473,14 +474,17 @@ export async function NetworkResourcePage({
   type,
   vpcFilter,
   showList,
+  frame,
 }: {
   type: NetworkType;
   vpcFilter?: string;
+  /** Shown inside the EC2 console (Security Groups, Elastic IPs): EC2 breadcrumbs and instance usage. */
+  frame?: "ec2";
   /** Rule groups show the DNS Firewall overview until the first one exists; this skips it. */
   showList?: boolean;
 }) {
   const spec = NETWORK_SPECS[type];
-  const view = VIEWS[type] ?? MORE_VIEWS[type] ?? RDS_VIEWS[type];
+  const baseView = VIEWS[type] ?? MORE_VIEWS[type] ?? RDS_VIEWS[type];
   const rds = spec.service === "rds";
   const account = await requireAccount();
   const region = parentRegion(account.region);
@@ -493,6 +497,7 @@ export async function NetworkResourcePage({
     ...MANAGED_DOMAIN_LISTS.map((m) => [managedListId(region, m.key), m.name] as [string, string]),
     ...all("dns-domain-list").map((l) => [l.id, l.name] as [string, string]),
   ]);
+  const view = frame === "ec2" && type === "sg" ? withInstances(baseView, instancesBySecurityGroup(account.id, region)) : baseView;
   const ctx: Ctx = {
     names: namesById(account.id),
     owner: account.accountId,
@@ -557,7 +562,12 @@ export async function NetworkResourcePage({
   const extra = extraTabs(type, region, ctx);
   return (
     <div>
-      <Breadcrumbs items={[rds ? { label: "RDS", href: "/console/rds" } : { label: "VPC", href: "/console/vpc" }, { label: BREADCRUMB[type] ?? spec.label }]} />
+      <Breadcrumbs
+        items={[
+          frame === "ec2" ? { label: "EC2", href: "/console/ec2" } : rds ? { label: "RDS", href: "/console/rds" } : { label: "VPC", href: "/console/vpc" },
+          { label: BREADCRUMB[type] ?? spec.label },
+        ]}
+      />
       <div className="px-4 pb-10 pt-4 sm:px-6">
         <NetworkResourceList
           type={type}
@@ -570,6 +580,30 @@ export async function NetworkResourcePage({
       </div>
     </div>
   );
+}
+
+/** Adds an "Instances" column: the EC2 instances that use each security group. */
+function withInstances(view: View, using: Map<string, { id: string; name: string }[]>): View {
+  const links = (r: VpcResource): ReactNode => {
+    const list = using.get(r.id) ?? [];
+    if (!list.length) return dash;
+    return list.map((i, n) => (
+      <span key={i.id}>
+        {n > 0 && ", "}
+        <Link href={`/console/ec2/instances/${i.id}`} className="underline decoration-1 underline-offset-2 hover:text-link">
+          {i.name ? `${i.name} (${i.id})` : i.id}
+        </Link>
+      </span>
+    ));
+  };
+  return {
+    columns: [...view.columns, "Instances"],
+    cells: (r, c) => [...view.cells(r, c), links(r)],
+    details: (r, c) => [
+      ...(view.details?.(r, c) ?? []),
+      ["Used by instances", (using.get(r.id) ?? []).map((i) => (i.name ? `${i.name} (${i.id})` : i.id)).join("\n") || dash],
+    ],
+  };
 }
 
 const BREADCRUMB: Partial<Record<NetworkType, string>> = {

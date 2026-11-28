@@ -174,6 +174,12 @@ describe("EC2 VPC dependencies and keys", () => {
     store.changeInstanceState(account, [id], "terminate"); advance();
     network.deleteNetworkResource(account.id, groupId); expect(vpcStore.deleteVpc(account.id, input.vpcId)).toBe(true);
   });
+  it("lists the instances using each security group until they terminate", () => {
+    const id = launch(); const groupId = store.getInstanceView(account, id)!.securityGroups[0].id;
+    expect(store.instancesBySecurityGroup(account.id, region).get(groupId)).toEqual([{ id, name: "web" }]);
+    store.changeInstanceState(account, [id], "terminate"); advance();
+    expect(store.instancesBySecurityGroup(account.id, region).get(groupId)).toBeUndefined();
+  });
   it("allows VPC deletion after termination without an EC2 read", () => {
     const id = launch();
     store.changeInstanceState(account, [id], "terminate");
