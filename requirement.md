@@ -14,7 +14,7 @@ Status legend: ✅ done (Phases 1–5) · 🔜 planned (later phase)
 | Goal | Give students and lab users an AWS-style console to practise cloud networking and services on their own infrastructure |
 | Users | Lab students, instructors, network/cloud engineers |
 | Deployment | One Ubuntu Server VM on VMware with its own static IP, reachable from any browser on the LAN |
-| In scope (Phases 1–5) | Landing, accounts, console, RivanShell, cost, VPC networking, simulated EC2, real/simulated RDS and S3 disk storage |
+| In scope (Phases 1–5) | Landing page, account creation with email verification, sign-in, Console Home, header tools, RivanShell, cost and usage, VPC networking, simulated EC2 resources, real RDS databases and CloudWatch for RDS, S3 with real disk storage |
 | Out of scope | Real EC2 virtual machines, billing payments, multi-user IAM |
 
 ---
@@ -41,7 +41,7 @@ Status legend: ✅ done (Phases 1–5) · 🔜 planned (later phase)
 | Disk | 30 GB |
 | Network adapter | **Bridged** (Replicate physical network connection state) |
 | IP | **Static IPv4** set with netplan, outside the router's DHCP range |
-| Open ports | 22 (SSH), **80** (console), **8025** (Mailpit inbox) |
+| Open ports | 22 (SSH), **80** (console), **8025** (Mailpit inbox), **20000–20999** (public RDS databases) |
 | Software | Docker Engine 24+ with the Compose plugin, Git, OpenSSL |
 
 ### 2.3 Docker services
@@ -52,6 +52,7 @@ Status legend: ✅ done (Phases 1–5) · 🔜 planned (later phase)
 | `web` | built from `Dockerfile` (node:24-slim) | 3000 (internal) | Next.js app + SQLite |
 | `shell-gateway` | built from `shell-gateway/Dockerfile` | 4000 (internal) | RivanShell WebSocket ↔ Docker |
 | `shell-image` | `rivan/shell:ubuntu` (Ubuntu 24.04) | none | Image for per-account shells (build only) |
+| `rds-agent` | built from `rds-agent/Dockerfile` | 4100 (internal) | Runs each DB instance as a MySQL/MariaDB/PostgreSQL container |
 | `mailpit` | axllent/mailpit:v1.27 | 8025 (public), 1025 (internal) | Verification email inbox |
 
 ### 2.4 Development machine
@@ -175,7 +176,8 @@ Status legend: ✅ done (Phases 1–5) · 🔜 planned (later phase)
 |----|-------------|--------|
 | FR-V1 | **VPC**: create VPCs (CIDR), subnets, route tables, Internet Gateway, NAT Gateway, security groups | ✅ Phase 2 |
 | FR-E1 | **EC2**: dashboard, instances with state actions/Connect/Actions, launch wizard (AMI, instance type, key pair, subnet, security group, root volume), key pairs, volumes, instance types and AMI catalog | ✅ Phase 3 |
-| FR-D1 | **RDS**: MySQL/MariaDB/PostgreSQL instances in private subnets, endpoint and port | ✅ Phase 4 |
+| FR-D1 | **RDS**: create MySQL, MariaDB and PostgreSQL instances in a VPC subnet group; endpoint and port; start/stop/reboot/modify/delete; snapshots, automated backups, parameter groups, event subscriptions | ✅ Phase 4 |
+| FR-W1 | **CloudWatch**: overview CPU charts and Database Insights for RDS, with alarm states; S3 storage charts | ✅ Phase 4 + 5 |
 | FR-B1 | **S3**: buckets, streamed upload/download/delete objects with real disk storage | ✅ Phase 5 |
 | FR-B2 | Global names, account/region scope, folders, prefixes and pagination | ✅ Phase 5 |
 | FR-B3 | Enabled/suspended versioning, markers, restore and permanent version deletion | ✅ Phase 5 |
@@ -184,7 +186,8 @@ Status legend: ✅ done (Phases 1–5) · 🔜 planned (later phase)
 | FR-B6 | Object copy, metadata, tags and three storage classes | ✅ Phase 5 |
 | FR-B7 | Lazy lifecycle rules, quotas, meters and 14-day storage metrics | ✅ Phase 5 |
 | FR-B8 | VPC lab flow logs and real/simulated RDS snapshot exports to S3 | ✅ Phase 5 |
-| FR-X1 | Account/region scope and meters for cost/running services; S3 bucket list spans regions while each bucket retains its region | ✅ VPC + EC2 + RDS + S3 |
+| FR-X1 | Resources are scoped to the selected region (the S3 bucket list spans regions while each bucket keeps its region); billable resources have meters for cost and running services | ✅ VPC + EC2 + RDS + S3 |
+| FR-X2 | A VPC, subnet or security group can't be deleted while an EC2 instance, DB instance or RDS proxy uses it; DB snapshots outlive the VPC | ✅ |
 
 EC2 instances are **simulated lab resources**. No real VM is started, so SSH/RDP to an instance
 will not connect. The **Connect** dialog shows the real-world workflow for connection practice.

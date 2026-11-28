@@ -243,7 +243,7 @@ export function LaunchWizard({
                   <p className="mt-3 border-t border-line pt-2 text-xs text-[#414d5c]">
                     Created security group:{" "}
                     <Link
-                      href={`/console/vpc/security-groups?vpc=${input.vpcId}`}
+                      href={`/console/ec2/security-groups?vpc=${input.vpcId}`}
                       className="font-mono text-link hover:underline"
                     >
                       {launched.securityGroupId}

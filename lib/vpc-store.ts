@@ -333,6 +333,14 @@ export function deleteVpc(accountUuid: string, vpcId: string) {
     const instance = db.prepare("SELECT id FROM ec2_resources WHERE account_id = ? AND vpc_id = ? AND type = 'instance' AND state != 'terminated' LIMIT 1")
       .get(accountUuid, vpcId) as { id: string } | undefined;
     if (instance) throw new VpcInputError({ op: `Instance ${instance.id} still uses this VPC. Terminate its instances before deleting the VPC.` });
+    const database = db.prepare("SELECT type, name FROM vpc_resources WHERE account_id = ? AND vpc_id = ? AND type IN ('rds-instance', 'rds-proxy') LIMIT 1")
+      .get(accountUuid, vpcId) as { type: string; name: string } | undefined;
+    if (database) {
+      const what = database.type === "rds-proxy" ? "RDS proxy" : "DB instance";
+      throw new VpcInputError({ op: `${what} ${database.name} still uses this VPC. Delete it in RDS before deleting the VPC.` });
+    }
+    // DB snapshots outlive the VPC, like RDS: keep them, no longer tied to it.
+    db.prepare("UPDATE vpc_resources SET vpc_id = NULL WHERE account_id = ? AND vpc_id = ? AND type = 'rds-snapshot'").run(accountUuid, vpcId);
     const ids = (
       db.prepare("SELECT id FROM vpc_resources WHERE account_id = ? AND vpc_id = ?").all(accountUuid, vpcId) as { id: string }[]
     ).map((r) => r.id);

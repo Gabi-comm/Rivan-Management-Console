@@ -197,7 +197,7 @@ function SecurityTab({ instance }: { instance: InstanceView }) {
                 {instance.securityGroups.map((sg) => (
                   <tr key={sg.id} className="border-b border-line last:border-0">
                     <td className="py-2 pr-4 font-mono text-xs">
-                      <Link href={`/console/vpc/security-groups?vpc=${instance.vpcId}`} className={linkCls}>
+                      <Link href={`/console/ec2/security-groups?vpc=${instance.vpcId}`} className={linkCls}>
                         {sg.id}
                       </Link>
                     </td>

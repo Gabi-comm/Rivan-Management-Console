@@ -23,8 +23,8 @@ export default async function Ec2DashboardPage() {
     { label: "Instances", count: counts.instances, href: "/console/ec2/instances" },
     { label: "Key pairs", count: counts.keyPairs, href: "/console/ec2/key-pairs" },
     { label: "Volumes", count: counts.volumes, href: "/console/ec2/volumes" },
-    { label: "Security groups", count: counts.securityGroups, href: "/console/vpc/security-groups" },
-    { label: "Elastic IPs", count: counts.elasticIps, href: "/console/vpc/elastic-ips" },
+    { label: "Security groups", count: counts.securityGroups, href: "/console/ec2/security-groups" },
+    { label: "Elastic IPs", count: counts.elasticIps, href: "/console/ec2/elastic-ips" },
   ];
 
   return (

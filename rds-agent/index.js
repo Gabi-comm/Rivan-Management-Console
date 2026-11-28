@@ -272,7 +272,9 @@ function saveSpec(s) {
   // Kept so modify can rebuild the container on the same data volume. The master password
   // isn't stored: the database already holds it. Only the internal root password (used for
   // health checks and snapshots) is kept, readable by this service only.
-  const { password: _omit, restoreFrom: _r, ...rest } = s;
+  const rest = { ...s };
+  delete rest.password;
+  delete rest.restoreFrom;
   fs.writeFileSync(specFile(s.id), JSON.stringify(rest), { mode: 0o600 });
 }
 function loadSpec(id) {

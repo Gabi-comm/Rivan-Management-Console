@@ -43,6 +43,10 @@ const TYPE_LABEL: Record<string, { label: string; slug: string }> = {
   nacl: { label: "Network ACL", slug: "network-acls" },
   sg: { label: "Security group", slug: "security-groups" },
   "encryption-control": { label: "Encryption control", slug: "vpcs?tab=encryption" },
+  // RDS resources placed in this VPC link to the RDS console.
+  "rds-instance": { label: "DB instance", slug: "/console/rds/databases/:id" },
+  "rds-subnet-group": { label: "DB subnet group", slug: "/console/rds/subnet-groups" },
+  "rds-proxy": { label: "RDS proxy", slug: "/console/rds/proxies" },
 };
 
 export function arnFor(region: string, ownerId: string, type: string, id: string) {
@@ -81,7 +85,8 @@ export function buildVpcView(vpc: VpcResource, items: VpcResource[]): VpcView {
       .filter((i) => i.id !== vpc.id && TYPE_LABEL[i.type])
       .map((i) => {
         const t = TYPE_LABEL[i.type];
-        const href = t.slug.includes("?") ? `/console/vpc/${t.slug}` : `/console/vpc/${t.slug}?vpc=${vpc.id}`;
+        const href = t.slug.startsWith("/") ? t.slug.replace(":id", i.id)
+          : t.slug.includes("?") ? `/console/vpc/${t.slug}` : `/console/vpc/${t.slug}?vpc=${vpc.id}`;
         return { type: t.label, id: i.id, name: i.name, state: i.state, href };
       }),
     graph: graphFromResources(vpc, items),

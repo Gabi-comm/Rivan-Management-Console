@@ -794,3 +794,17 @@ export function ec2Counts(account: Account, region: string): Ec2Counts {
     elasticIps: listResources(account.id, region, "eip").length,
   };
 }
+
+/** Instances (not terminated) using each security group, for the EC2 Security Groups page. */
+export function instancesBySecurityGroup(accountUuid: string, region: string): Map<string, { id: string; name: string }[]> {
+  settle(accountUuid);
+  const out = new Map<string, { id: string; name: string }[]>();
+  for (const r of rows<InstanceData>(accountUuid, "instance", region)) {
+    if (r.state === "terminated") continue;
+    for (const sg of r.data.securityGroupIds ?? []) {
+      if (!out.has(sg)) out.set(sg, []);
+      out.get(sg)!.push({ id: r.id, name: r.name });
+    }
+  }
+  return out;
+}
