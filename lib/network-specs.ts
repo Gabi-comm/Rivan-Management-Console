@@ -13,13 +13,14 @@ export type NetworkType =
   | "endpoint" | "endpoint-service" | "service-network" | "lattice-service"
   | "resource-config" | "resource-gateway" | "target-group" | "domain-verification"
   | "dns-rule-group" | "dns-domain-list" | "firewall" | "firewall-policy" | "container-association"
-  | "cgw" | "vgw" | "vpn-concentrator" | "vpn" | "client-vpn";
+  | "cgw" | "vgw" | "vpn-concentrator" | "vpn" | "client-vpn" | "nfw-rule-group" | "tls-inspection";
 
 export type Source =
   | "vpcs" | "subnets" | "securityGroups" | "routeTables" | "prefixLists" | "freeEips"
   | "rivanServices" | "endpointServices" | "serviceNetworks" | "targetGroups"
   | "resourceGateways" | "resourceConfigs"
-  | "domainLists" | "firewallPolicies" | "firewalls" | "customerGateways" | "vpnGateways" | "vpnConcentrators";
+  | "domainLists" | "firewallPolicies" | "firewalls" | "customerGateways" | "vpnGateways" | "vpnConcentrators"
+  | "nfwStatelessGroups" | "nfwStatefulGroups" | "tlsConfigs";
 
 /** A picker option. `vpcId` lets forms narrow subnets/groups to the chosen VPC. */
 export type Option = { id: string; label: string; vpcId?: string | null; hint?: string };
@@ -590,9 +591,22 @@ const S: TypeSpec[] = [
           { value: "drop-strict", label: "Drop all" },
           { value: "alert-established", label: "Alert established" },
         ] },
+      { key: "statelessRuleGroupIds", label: "Stateless rule groups", kind: "multiselect", source: "nfwStatelessGroups",
+        hint: "Run first, on every packet." },
+      { key: "statefulRuleGroupIds", label: "Stateful rule groups", kind: "multiselect", source: "nfwStatefulGroups",
+        hint: "Run on traffic the stateless default action forwards." },
+      { key: "tlsInspectionId", label: "TLS inspection configuration", kind: "select", source: "tlsConfigs",
+        hint: "Optional. Decrypts TLS so stateful rules can inspect it." },
     ],
-    actions: [del({ deleteLabel: "Delete" })],
-    toolbar: { copyArns: false, actions: false, deleteButton: true },
+    actions: [
+      { id: "groups", label: "Edit rule groups", kind: "form", fields: [
+        { key: "statelessRuleGroupIds", label: "Stateless rule groups", kind: "multiselect", source: "nfwStatelessGroups" },
+        { key: "statefulRuleGroupIds", label: "Stateful rule groups", kind: "multiselect", source: "nfwStatefulGroups" },
+        { key: "tlsInspectionId", label: "TLS inspection configuration", kind: "select", source: "tlsConfigs" },
+      ] },
+      del({ deleteLabel: "Delete" }),
+    ],
+    toolbar: { copyArns: false, deleteButton: true },
   },
   {
     type: "container-association", slug: "container-associations", label: "Container associations", noun: "container association",
@@ -721,6 +735,104 @@ const S: TypeSpec[] = [
     ],
     toolbar: { download: "client-vpn" },
     vpcScoped: true,
+  },
+  {
+    type: "nfw-rule-group", slug: "network-firewall-rule-groups", label: "Network Firewall rule groups", noun: "rule group",
+    prefix: "nfw-rg", arnType: "stateful-rulegroup", createLabel: "Create rule group", deleteLabel: "Delete rule group",
+    description: "Rule groups hold the rules a firewall policy applies. Stateless rules look at single packets; stateful rules follow whole connections.",
+    intro: "Choose the rule group type and how you want to write its rules. Capacity can't be changed later.",
+    fields: [
+      { key: "ruleGroupType", label: "Rule group type", kind: "radio", default: "STATEFUL", options: [
+        { value: "STATEFUL", label: "Stateful rule group", hint: "Inspects connections in context, like a traditional firewall." },
+        { value: "STATELESS", label: "Stateless rule group", hint: "Inspects each packet on its own, in priority order." },
+      ] },
+      requiredName("Name", "Up to 128 letters, numbers and hyphens. Can't be changed later."),
+      { key: "description", label: "Description", kind: "text" },
+      { key: "capacity", label: "Capacity", kind: "number", required: true, default: 100, min: 1, max: 30000,
+        hint: "The most rules (or domains) this group can ever hold." },
+      { key: "format", label: "Rule group format", kind: "radio", default: "standard", showIf: (v) => v.ruleGroupType === "STATEFUL", options: [
+        { value: "standard", label: "Standard stateful rules", hint: "Protocol, source, destination and ports, like a classic firewall." },
+        { value: "domain-list", label: "Domain list", hint: "Allow or deny HTTP and HTTPS traffic by domain name." },
+        { value: "suricata", label: "Suricata compatible rule string", hint: "Write rules in Suricata syntax." },
+      ] },
+      { key: "statelessRules", label: "Stateless rules", kind: "textarea", showIf: (v) => v.ruleGroupType === "STATELESS",
+        placeholder: "10 drop TCP 0.0.0.0/0 ANY 10.0.0.0/16 23\n20 forward ALL 0.0.0.0/0 ANY 0.0.0.0/0 ANY",
+        hint: "One rule per line: priority action protocol source source-port destination destination-port. Actions: pass, drop, forward. Ports: ANY, 443 or 1024:65535." },
+      { key: "standardRules", label: "Rules", kind: "textarea", showIf: (v) => v.ruleGroupType === "STATEFUL" && v.format === "standard",
+        placeholder: "drop TCP ANY ANY -> 10.0.0.0/16 22\npass TCP 10.0.0.0/16 ANY <> ANY 443",
+        hint: "One rule per line: action protocol source port direction destination port. Actions: pass, drop, alert, reject. Direction: -> or <>." },
+      { key: "domainAction", label: "Action", kind: "radio", default: "DENYLIST", showIf: (v) => v.ruleGroupType === "STATEFUL" && v.format === "domain-list",
+        options: [{ value: "ALLOWLIST", label: "Allow", hint: "Only these domains are allowed." }, { value: "DENYLIST", label: "Deny", hint: "These domains are blocked." }] },
+      { key: "domains", label: "Domain names", kind: "textarea", showIf: (v) => v.ruleGroupType === "STATEFUL" && v.format === "domain-list",
+        placeholder: ".example.com\nupdates.example.org", hint: "One per line. Start with a dot to include every subdomain." },
+      { key: "inspectHttp", label: "Inspect HTTP host header", kind: "checkbox", default: true, showIf: (v) => v.ruleGroupType === "STATEFUL" && v.format === "domain-list" },
+      { key: "inspectTls", label: "Inspect TLS SNI", kind: "checkbox", default: true, showIf: (v) => v.ruleGroupType === "STATEFUL" && v.format === "domain-list" },
+      { key: "suricataRules", label: "Suricata rules", kind: "textarea", showIf: (v) => v.ruleGroupType === "STATEFUL" && v.format === "suricata",
+        placeholder: 'drop tls $HOME_NET any -> $EXTERNAL_NET any (tls.sni; content:"evil.example"; msg:"block evil"; sid:1000001; rev:1;)',
+        hint: "One rule per line. Every rule needs a unique sid." },
+    ],
+    actions: [
+      { id: "rules", label: "Edit rules", kind: "form", fields: [
+        { key: "statelessRules", label: "Stateless rules", kind: "textarea", showIf: (v) => v.ruleGroupType === "STATELESS",
+          hint: "priority action protocol source source-port destination destination-port" },
+        { key: "standardRules", label: "Rules", kind: "textarea", showIf: (v) => v.format === "standard",
+          hint: "action protocol source port direction destination port" },
+        { key: "domainAction", label: "Action", kind: "radio", showIf: (v) => v.format === "domain-list",
+          options: [{ value: "ALLOWLIST", label: "Allow" }, { value: "DENYLIST", label: "Deny" }] },
+        { key: "domains", label: "Domain names", kind: "textarea", showIf: (v) => v.format === "domain-list",
+          hint: "One per line. Start with a dot to include every subdomain." },
+        { key: "inspectHttp", label: "Inspect HTTP host header", kind: "checkbox", showIf: (v) => v.format === "domain-list" },
+        { key: "inspectTls", label: "Inspect TLS SNI", kind: "checkbox", showIf: (v) => v.format === "domain-list" },
+        { key: "suricataRules", label: "Suricata rules", kind: "textarea", showIf: (v) => v.format === "suricata" },
+      ] },
+      { id: "test", label: "Test traffic", kind: "form", keepOpen: true,
+        when: (r) => r.data.ruleGroupType === "STATELESS" || r.data.format === "standard" || r.data.format === "domain-list",
+        description: "See which rule a connection would match.",
+        fields: [
+          { key: "protocol", label: "Protocol", kind: "select", default: "TCP", options: ["TCP", "UDP", "ICMP"].map((p) => ({ value: p, label: p })) },
+          { key: "source", label: "Source IP", kind: "text", required: true, validate: "ip", placeholder: "10.0.1.15" },
+          { key: "destination", label: "Destination IP", kind: "text", required: true, validate: "ip", placeholder: "93.184.216.34" },
+          { key: "port", label: "Destination port", kind: "number", default: 443, validate: "port", required: true },
+          { key: "host", label: "Domain (HTTP host or TLS SNI)", kind: "text", placeholder: "www.example.com", validate: "domain" },
+        ] },
+      del({ deleteLabel: "Delete rule group" }),
+    ],
+    toolbar: { copyArns: false },
+  },
+  {
+    type: "tls-inspection", slug: "tls-inspection-configurations", label: "TLS inspection configurations", noun: "TLS inspection configuration",
+    prefix: "tls", arnType: "tls-configuration", createLabel: "Create TLS inspection configuration", deleteLabel: "Delete",
+    description: "Decrypt, inspect and re-encrypt TLS traffic so stateful rules can see inside it. Use one in a firewall policy.",
+    intro: "Inbound inspection uses your servers' certificates. Outbound inspection uses a CA certificate to sign new ones on the fly.",
+    fields: [
+      requiredName("Name", "Up to 128 letters, numbers and hyphens. Can't be changed later."),
+      { key: "description", label: "Description", kind: "text" },
+      { key: "certificateArns", label: "Server certificates for inbound inspection", kind: "textarea", placeholder: "arn:rivan:acm:ap-southeast-1:123456789012:certificate/abc",
+        hint: "One certificate ARN per line." },
+      { key: "caCertificateArn", label: "CA certificate for outbound inspection", kind: "text", placeholder: "arn:rivan:acm:…",
+        hint: "Set at least one server certificate or a CA certificate." },
+      { key: "sourceCidrs", label: "Source IP ranges", kind: "text", required: true, default: "0.0.0.0/0", hint: "CIDR blocks, separated by commas." },
+      { key: "destinationCidrs", label: "Destination IP ranges", kind: "text", required: true, default: "0.0.0.0/0" },
+      { key: "destinationPorts", label: "Destination ports", kind: "text", required: true, default: "443", hint: "Ports or ranges like 443 or 8443:8444." },
+      { key: "revocationCheck", label: "Check certificate revocation status", kind: "checkbox", default: false },
+      { key: "revokedAction", label: "Action for revoked certificates", kind: "select", default: "DROP", showIf: (v) => v.revocationCheck === true,
+        options: ["DROP", "REJECT", "PASS"].map((p) => ({ value: p, label: p.charAt(0) + p.slice(1).toLowerCase() })) },
+      { key: "unknownAction", label: "Action for unknown status", kind: "select", default: "PASS", showIf: (v) => v.revocationCheck === true,
+        options: ["DROP", "REJECT", "PASS"].map((p) => ({ value: p, label: p.charAt(0) + p.slice(1).toLowerCase() })) },
+    ],
+    actions: [
+      { id: "scope", label: "Edit scope", kind: "form", fields: [
+        { key: "sourceCidrs", label: "Source IP ranges", kind: "text", required: true },
+        { key: "destinationCidrs", label: "Destination IP ranges", kind: "text", required: true },
+        { key: "destinationPorts", label: "Destination ports", kind: "text", required: true },
+      ] },
+      { id: "certificates", label: "Edit certificates", kind: "form", fields: [
+        { key: "certificateArns", label: "Server certificates for inbound inspection", kind: "textarea", hint: "One certificate ARN per line." },
+        { key: "caCertificateArn", label: "CA certificate for outbound inspection", kind: "text" },
+      ] },
+      del({ deleteLabel: "Delete" }),
+    ],
+    toolbar: { copyArns: false },
   },
 ];
 
