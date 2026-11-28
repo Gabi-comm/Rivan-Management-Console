@@ -104,6 +104,8 @@ EC2 → RDS → S3 dashboards (see [Roadmap](#roadmap)).
 
 ## Quick start (local development)
 
+Full install guide (local and lab server, updating, backups, troubleshooting): **[INSTALL.md](INSTALL.md)**
+
 Requires **Node.js 24+** (for `node:sqlite`).
 
 ```powershell
