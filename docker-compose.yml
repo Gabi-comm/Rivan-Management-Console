@@ -22,10 +22,26 @@ services:
       DATABASE_PATH: /data/rivan.db
       SMTP_HOST: mailpit
       SMTP_PORT: "1025"
+      RDS_AGENT_URL: http://rds-agent:4100
     volumes:
       - rivan-data:/data
     depends_on:
       - mailpit
+      - rds-agent
+    restart: unless-stopped
+
+  # RDS: runs each DB instance as a MySQL/MariaDB/PostgreSQL container. Internal only.
+  # Private instances join the RivanShell network; public ones get a VM port in 20000-20999.
+  rds-agent:
+    build: ./rds-agent
+    environment:
+      SESSION_SECRET: ${SESSION_SECRET}
+      DB_NETWORK: rivanshell-net
+      PUBLIC_PORTS: "20000-20999"
+    volumes:
+      # Root-equivalent on the VM, like the shell gateway. Only the web service can reach it.
+      - /var/run/docker.sock:/var/run/docker.sock
+      - rds-agent-data:/data
     restart: unless-stopped
 
   shell-gateway:
@@ -64,3 +80,4 @@ services:
 
 volumes:
   rivan-data:
+  rds-agent-data:
