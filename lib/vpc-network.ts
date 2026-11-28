@@ -71,7 +71,7 @@ function transaction<T>(fn: () => T): T {
 }
 
 const TYPE_LABEL: Record<string, string> = {
-  vpc: "VPC", subnet: "Subnet", "route-table": "Route table",
+  vpc: "VPC", subnet: "Subnet", "route-table": "Route table", "rds-instance": "DB instance",
   ...Object.fromEntries(NETWORK_TYPES.map((t) => [t, NETWORK_SPECS[t].noun.replace(/^./, (c) => c.toUpperCase())])),
 };
 const label = (r: VpcResource) => r.name || r.id;
