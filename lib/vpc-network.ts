@@ -583,6 +583,21 @@ export function createNetworkResource(account: Account, region: string, type: Ne
         add({ id, name, vpcId: null, state: "active", data: {
           ...base, description: v.description, statelessDefault: v.statelessDefault, ruleOrder: v.ruleOrder,
           statefulDefault: v.ruleOrder === "strict" ? v.statefulDefault : "none", version: 1,
+          statelessRuleGroupIds: v.statelessRuleGroupIds, statefulRuleGroupIds: v.statefulRuleGroupIds, tlsInspectionId: v.tlsInspectionId || null,
+        } });
+        break;
+      case "nfw-rule-group": {
+        fwName(name);
+        const shape = { ruleGroupType: v.ruleGroupType, capacity: v.capacity, format: v.ruleGroupType === "STATELESS" ? "stateless" : v.format };
+        add({ id, name, vpcId: null, state: "active", data: { ...base, ...shape, description: v.description, ...nfwRules(shape, v) } });
+        break;
+      }
+      case "tls-inspection":
+        fwName(name);
+        add({ id, name, vpcId: null, state: "active", data: {
+          ...base, description: v.description, ...parseTlsCerts(v), ...parseTlsScope(v),
+          revocationCheck: v.revocationCheck, revokedAction: v.revocationCheck ? v.revokedAction : null,
+          unknownAction: v.revocationCheck ? v.unknownAction : null,
         } });
         break;
       case "container-association": {
@@ -1098,6 +1113,23 @@ export async function runNetworkAction(account: Account, id: string, actionId: s
     }
     case "firewall:protection":
       update({ data: { deleteProtection: v.deleteProtection } });
+      return;
+    case "firewall-policy:groups":
+      update({ data: {
+        statelessRuleGroupIds: v.statelessRuleGroupIds, statefulRuleGroupIds: v.statefulRuleGroupIds,
+        tlsInspectionId: v.tlsInspectionId || null, version: Number(d.version ?? 1) + 1,
+      } });
+      return;
+    case "nfw-rule-group:rules":
+      update({ data: nfwRules(d, v) });
+      return;
+    case "nfw-rule-group:test":
+      return testTraffic(r, v);
+    case "tls-inspection:scope":
+      update({ data: parseTlsScope(v) });
+      return;
+    case "tls-inspection:certificates":
+      update({ data: parseTlsCerts(v) });
       return;
     case "vgw:attach": {
       const taken = list(r.region, account.id, "vgw").find((g) => g.vpcId === v.vpcId);
