@@ -11,7 +11,6 @@ const PHASE: Record<string, string> = {
   ec2: "Phase 3",
   rds: "Phase 4",
   s3: "Phase 5",
-  billing: "a later phase",
 };
 
 export async function generateMetadata({ params }: PageProps<"/console/[service]">) {

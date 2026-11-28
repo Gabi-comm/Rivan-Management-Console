@@ -18,6 +18,10 @@ export type UsageRecord = { service: string; month: string; amount: number };
 
 export type MonthBar = { month: string; label: string; total: number } & Record<string, number | string>;
 
+/** "$1,234.56" */
+export const usd = (n: number) =>
+  n.toLocaleString("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2 });
+
 export type CostSummary = {
   monthToDate: number;
   forecast: number;

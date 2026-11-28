@@ -4,11 +4,13 @@ import Image from "next/image";
 import Link from "next/link";
 import dynamic from "next/dynamic";
 import { useState } from "react";
-import { CircleHelp, Settings, SquareTerminal } from "lucide-react";
+import { SquareTerminal } from "lucide-react";
 import { AccountMenu, type ConsoleAccount } from "./AccountMenu";
+import { HelpMenu } from "./HelpMenu";
 import { Notifications } from "./Notifications";
 import { RegionPicker } from "./RegionPicker";
 import { SearchBar } from "./SearchBar";
+import { SettingsMenu } from "./SettingsMenu";
 import { ServicesMenu } from "./ServicesMenu";
 
 const RivanShellDrawer = dynamic(() => import("./RivanShell").then((m) => m.RivanShellDrawer), {
@@ -41,12 +43,8 @@ export function Header({ account }: { account: ConsoleAccount }) {
             </button>
             <span className="mx-1 hidden h-6 w-px bg-line sm:block" />
             <Notifications />
-            <button aria-label="Help" title="Help" className="hidden rounded p-2 hover:bg-black/5 sm:block">
-              <CircleHelp size={19} />
-            </button>
-            <button aria-label="Settings" title="Settings" className="hidden rounded p-2 hover:bg-black/5 sm:block">
-              <Settings size={19} />
-            </button>
+            <HelpMenu />
+            <SettingsMenu account={account} />
             <RegionPicker initial={account.region} />
             <AccountMenu account={account} />
           </div>

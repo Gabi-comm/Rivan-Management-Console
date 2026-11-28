@@ -138,7 +138,8 @@ Status legend: ✅ done (Phases 1–5) · 🔜 planned (later phase)
 | FR-H4 | **Notifications** bell: unread badge, account events, and a list of **running services** | ✅ |
 | FR-H5 | **Region picker** with **Regions** and **Local Zones** tabs, grouped by geography; the choice is saved per account | ✅ |
 | FR-H6 | **Account menu** shows account name + account ID; dropdown shows **account ID** (copy), **account name**, email, **Sign out** | ✅ |
-| FR-H7 | Help and Settings icons | ✅ placeholder · 🔜 content |
+| FR-H7 | **Help** menu (getting-started links, shortcuts, inbox) and **Settings** menu (Region, account, mark notifications read, billing, sign out) | ✅ |
+| FR-H8 | **Billing and Cost Management**: month-to-date, forecast, last month, cost by month and by service, every billable resource with its rate | ✅ |
 
 ### 3.5 Console Home
 
@@ -197,6 +198,7 @@ Status legend: ✅ done (Phases 1–5) · 🔜 planned (later phase)
 | FR-B17 | Access logging, notification/EventBridge history and request metrics | ✅ F4 |
 | FR-B18 | Batch Operations, completion reports and Access Analyzer findings | ✅ F4 |
 | FR-X1 | Resources are scoped to the selected region (the S3 bucket list spans regions while each bucket keeps its region); billable resources have meters for cost and running services | ✅ VPC + EC2 + RDS + S3 |
+| FR-E2 | **EC2 Elastic IPs**: associate an Elastic IP with an instance (kept through stop/start, released on termination) and disassociate it | ✅ |
 | FR-X2 | A VPC, subnet or security group can't be deleted while an EC2 instance, DB instance or RDS proxy uses it; DB snapshots outlive the VPC | ✅ |
 
 EC2 instances are **simulated lab resources**. No real VM is started, so SSH/RDP to an instance

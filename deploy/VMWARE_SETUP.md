@@ -25,6 +25,9 @@ Your PC / any LAN device ──http://192.168.1.50──▶ Nginx :80 ─┬─�
                           ──http://192.168.1.50:8025──▶ Mailpit (verification emails)
 ```
 
+Already have the exported OVA? To run it on another PC on the LAN, see
+[OVA_SHARING.md](OVA_SHARING.md) instead of steps 1 to 5.
+
 ## 1. Create the VM
 
 1. Download **Ubuntu Server 24.04 LTS** ISO.

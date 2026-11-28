@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { CostAndUsage } from "@/components/console/CostAndUsage";
+import { PageInfo } from "@/components/console/PageInfo";
 import { RecentlyVisited } from "@/components/console/RecentlyVisited";
 import { getCostSummary, recentVisits } from "@/lib/console-data";
 import { requireAccount } from "@/lib/session";
@@ -13,10 +14,10 @@ export default async function ConsoleHome() {
 
   return (
     <div className="mx-auto max-w-[1400px] px-4 py-6 sm:px-6">
-      <div className="mb-5 flex items-center gap-2">
-        <h1 className="text-2xl font-bold">Console Home</h1>
-        <button className="text-xs font-bold text-link hover:underline">Info</button>
-      </div>
+      <PageInfo title="Console Home">
+        Your starting point: services you used recently and what your lab resources cost. Pick a service from the
+        search bar (Alt+S) or the services menu. Resources live in the Region shown at the top right.
+      </PageInfo>
       <div className="grid gap-5 lg:grid-cols-2">
         <RecentlyVisited visits={visits} />
         <CostAndUsage summary={cost} />

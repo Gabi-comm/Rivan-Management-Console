@@ -30,7 +30,8 @@ export type Source =
   | "nfwStatelessGroups" | "nfwStatefulGroups" | "tlsConfigs"
   | "trustProviders" | "vaInstances" | "vaGroups" | "transitGateways" | "tgwAttachments" | "interfaceEndpoints"
   | "mirrorTargets" | "mirrorFilters"
-  | "rdsInstances" | "rdsSubnetGroups" | "rdsEventCategories";
+  | "rdsInstances" | "rdsSubnetGroups" | "rdsEventCategories"
+  | "ec2Instances";
 
 /** A picker option. `vpcId` lets forms narrow subnets/groups to the chosen VPC. */
 export type Option = { id: string; label: string; vpcId?: string | null; hint?: string };
@@ -220,7 +221,16 @@ const S: TypeSpec[] = [
     arnType: "elastic-ip", createLabel: "Allocate Elastic IP address", deleteLabel: "Release Elastic IP address", deleteWord: "release",
     intro: "A static public IPv4 address from the Rivan pool. Public IPv4 addresses are billed per hour.",
     fields: [nameField],
-    actions: [rename, del({ deleteLabel: "Release Elastic IP address" }, (r) => !r.data.associatedWith)],
+    actions: [
+      rename,
+      { id: "associate", label: "Associate Elastic IP address", kind: "form", when: (r) => !r.data.associatedWith,
+        description: "The instance uses this address as its public IPv4 address and keeps it through stop and start.",
+        fields: [{ key: "instanceId", label: "Instance", kind: "select", source: "ec2Instances", required: true }] },
+      { id: "disassociate", label: "Disassociate Elastic IP address", kind: "confirm", confirmWord: "disassociate",
+        when: (r) => r.data.associatedType === "instance" && !!r.data.associatedWith,
+        description: "A running instance with auto-assign public IP turned on gets a new public IPv4 address." },
+      del({ deleteLabel: "Release Elastic IP address" }, (r) => !r.data.associatedWith),
+    ],
   },
   {
     type: "nat", slug: "nat-gateways", label: "NAT gateways", noun: "NAT gateway", prefix: "nat",
