@@ -28,7 +28,7 @@ export const DASHBOARD_RIGHT: DashboardCard[] = [
   { label: "Customer Gateways", type: "cgw", href: "/console/vpc/customer-gateways" },
   { label: "Virtual Private Gateways", type: "vgw", href: "/console/vpc/virtual-private-gateways" },
   { label: "Site-to-Site VPN Connections", type: "vpn", href: "/console/vpc/vpn-connections" },
-  { label: "Running Instances", type: "instance", href: "/console/ec2" },
+  { label: "Running Instances", type: "instance", href: "/console/ec2/instances" },
 ];
 
 export type NavItem = { label: string; slug: string; type?: VpcType; badge?: string };

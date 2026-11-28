@@ -85,6 +85,19 @@ CREATE TABLE IF NOT EXISTS vpc_resources (
 );
 CREATE INDEX IF NOT EXISTS vpc_resources_account ON vpc_resources(account_id, region, type);
 CREATE INDEX IF NOT EXISTS vpc_resources_vpc ON vpc_resources(vpc_id);
+
+CREATE TABLE IF NOT EXISTS ec2_resources (
+  id         TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  region     TEXT NOT NULL,
+  type       TEXT NOT NULL CHECK (type IN ('instance', 'key-pair', 'volume')),
+  name       TEXT NOT NULL DEFAULT '',
+  vpc_id     TEXT,
+  state      TEXT NOT NULL,
+  data       TEXT NOT NULL DEFAULT '{}',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ec2_resources_account ON ec2_resources(account_id, region, type);
 `;
 
 const globalForDb = globalThis as unknown as { rivanDb?: DatabaseSync };
@@ -93,6 +106,7 @@ function open(): DatabaseSync {
   const file = resolve(process.env.DATABASE_PATH || "./data/rivan.db");
   mkdirSync(dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
+  db.exec("PRAGMA busy_timeout = 5000");
   db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
   db.exec(SCHEMA);
   return db;

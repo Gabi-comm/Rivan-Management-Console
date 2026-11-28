@@ -53,9 +53,24 @@ Rivan account, pick a region, and manage cloud building blocks: **VPC, EC2, RDS 
 
 NAT gateways and their Elastic IPs are metered hourly, so they appear in **Cost and usage** on Console Home.
 
+### Phase 3: EC2 (done)
+
+| Area | What it does |
+|------|--------------|
+| **EC2 dashboard** | Regional resource counts, refresh, launch shortcut, and links to instances, key pairs, volumes and VPC networking |
+| **Instances** | Filterable list and details, tags, start/stop/reboot/terminate, **Connect**, and **Actions** for instance type, security groups and termination protection |
+| **Launch instance** | Wizard with name and tags, AMI, instance type, key pair, VPC/subnet, public IPv4, existing or new security group, root volume, user data, termination protection and launch count |
+| **Key pairs** | Create RSA or ED25519 keys with a one-time private key download, import public keys, view fingerprints and delete keys |
+| **Volumes** | Root EBS volumes, attachment and performance details, delete-on-termination setting, and deletion of available volumes |
+| **Instance types** | Browse vCPU, memory, networking and on-demand prices |
+| **AMI catalog** | Linux and Windows images with platform, architecture, default user and root volume requirements |
+
+EC2 instances are **simulated lab resources**: no real VM is started, so SSH/RDP to them will not
+connect. The **Connect** dialog shows the real-world workflow for practising connection setup.
+
 ### Coming next
 
-EC2 → RDS → S3 dashboards (see [Roadmap](#roadmap)).
+RDS → S3 dashboards (see [Roadmap](#roadmap)).
 
 ---
 
@@ -165,7 +180,7 @@ Shell gateway (set in `docker-compose.yml`): `SHELL_IMAGE`, `SHELL_NETWORK`, `SH
 | `npm run dev` | Development server with hot reload |
 | `npm run build` | Production build (standalone output for Docker) |
 | `npm start` | Run the production build |
-| `npm test` | Unit tests (cost engine) |
+| `npm test` | Unit tests (cost engine, VPC planning and EC2) |
 | `npm run lint` | ESLint |
 | `docker compose up -d --build` | Build and start the full stack on the VM |
 | `docker compose logs -f web` | Follow app logs |
@@ -182,6 +197,15 @@ Shell gateway (set in `docker-compose.yml`): `SHELL_IMAGE`, `SHELL_NETWORK`, `SH
 
 Hourly prices live in `lib/pricing.ts`. Each resource stores its rate when it is created, so changing
 prices never rewrites past bills.
+
+EC2 charges use the same meter records:
+
+- **Compute**: per instance-hour while an instance is **pending** or **running**; Windows adds a
+  per-vCPU license fee. Stopping or terminating closes the compute meter; starting opens a new one.
+- **EBS**: per GiB-month, converted to an hourly rate using 730 hours/month, for every volume until
+  it is deleted. Stopped instances and retained volumes still incur EBS charges.
+- **Public IPv4**: hourly while assigned. Stopping or terminating releases the address and closes
+  its meter; starting with public IPv4 enabled assigns a new address.
 
 ---
 
@@ -202,6 +226,12 @@ prices never rewrites past bills.
 | POST | `/api/console/region` | Save selected region or Local Zone |
 | GET | `/api/console/cost` | Cost summary |
 | POST | `/api/console/shell-token` | 60-second RivanShell ticket |
+| POST | `/api/ec2/instances` | Launch simulated instances, root volumes and optional security group |
+| PATCH | `/api/ec2/instances` | Batch start, stop, reboot or terminate instances |
+| PATCH | `/api/ec2/instances/[id]` | Edit tags, instance type, security groups or termination protection |
+| POST | `/api/ec2/key-pairs` | Create a key pair (one-time private key response) or import a public key |
+| DELETE | `/api/ec2/key-pairs/[id]` | Delete key pair metadata |
+| DELETE | `/api/ec2/volumes/[id]` | Delete an available volume and stop its meter |
 
 ---
 
@@ -217,6 +247,8 @@ SQLite tables (created automatically in `lib/db.ts`):
 | `resources` | metered resources (service, type, region, hourly rate, start/stop times) |
 | `usage_records` | closed-out monthly costs per service |
 | `notifications` | account events shown under the bell |
+| `vpc_resources` | account/region-scoped VPC networking resources and JSON details |
+| `ec2_resources` | account/region-scoped instances, public key pair metadata and volumes; state, VPC association and JSON details |
 
 ---
 
@@ -228,15 +260,19 @@ app/
   signup/                   Sign-up wizard
   signin/                   Sign-in form
   console/                  Console layout, Console Home, service pages
+  console/ec2/              EC2 dashboard, instances, launch wizard, keys, volumes and catalogs
   api/auth/*                Sign-up / sign-in API
   api/console/*             Console API
+  api/ec2/*                 EC2 launch, instance actions, key pairs and volume API
 components/
   landing/                  Navbar, Hero, HowItWorks, Sections
   auth/                     AuthShell, SecurityVerification (CAPTCHA modal)
   console/                  Header, SearchBar, RegionPicker, AccountMenu, Notifications,
                             RivanShell, RecentlyVisited, CostAndUsage
+  ec2/                      EC2 tables, launch form, dialogs and service navigation
 lib/                        db, accounts, session, jwt, signup, mail, regions, services,
                             pricing, cost (+ tests), console-data, rate-limit
+  ec2-*                     EC2 catalog, planning, store, shared settlement, SSH keys and tests
 proxy.ts                    Route guard for /console, /signin, /signup
 shell-gateway/              RivanShell gateway + Ubuntu image (Dockerfiles, motd)
 nginx/default.conf          Reverse proxy
@@ -252,6 +288,8 @@ docker-compose.yml          Full stack
 - Sessions: httpOnly, SameSite=Lax cookie with a signed JWT (8 h). `/console` is guarded in
   `proxy.ts` and checked again against the database on every page.
 - Rate limits on sign-up and sign-in (per IP and per email).
+- EC2 key pair private keys are generated server-side, returned once with **Cache-Control: no-store**,
+  and never stored. Only public keys, fingerprints and metadata are persisted; keep the download safe.
 - RivanShell containers: non-root, all capabilities dropped, `no-new-privileges`, 256 MB RAM,
   0.5 CPU, 128 processes, isolated bridge network, stopped after 15 minutes idle.
 - **Lab caveats:** the Mailpit inbox (port 8025) is readable by anyone on the LAN, and the shell
@@ -264,9 +302,10 @@ docker-compose.yml          Full stack
 | Phase | Scope | Status |
 |-------|-------|--------|
 | 1 | Landing, sign-up, sign-in, Console Home, header, RivanShell, cost engine, VMware deploy | ✅ Done |
-| 2 | **VPC**: CIDR, subnets, route tables, Internet/NAT gateways, security groups | Planned |
-| 3 | **EC2**: launch wizard, instance types, AMIs, key pairs, start/stop/terminate | Planned |
+| 2 | **VPC**: CIDR, subnets, route tables, Internet/NAT gateways, security groups | ✅ Done |
+| 3 | **EC2**: launch wizard, instance types, AMIs, key pairs, start/stop/terminate | ✅ Done |
 | 4 | **RDS**: MySQL/PostgreSQL instances in private subnets | Planned |
 | 5 | **S3**: buckets and objects with real storage (MinIO) | Planned |
 
-Every new resource writes a `resources` row, so cost, forecast and notifications work automatically.
+Billable resources write `resources` rows, so cost, forecast and running-service notifications reflect
+their meters. VPC and EC2 settings live in their own resource tables.
