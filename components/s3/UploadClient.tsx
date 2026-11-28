@@ -3,50 +3,104 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useRef, useState } from "react";
-import { AlertTriangle, CheckCircle2, FileUp, Trash2, UploadCloud, XCircle } from "lucide-react";
-import type { BucketView, StorageClass } from "@/lib/s3-types";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  FileUp,
+  FolderUp,
+  Info,
+  Trash2,
+  UploadCloud,
+  XCircle,
+} from "lucide-react";
+import type {
+  BucketView,
+  CannedAcl,
+  ChecksumAlgorithm,
+  CompleteMultipartInput,
+  ObjectLockMode,
+  StorageClass,
+} from "@/lib/s3-types";
+import type { Tag } from "@/lib/vpc-plan";
 import { ErrorAlert, Panel } from "@/components/vpc/ui";
 import { btn, btnPrimary, field } from "@/components/vpc/styles";
-import { bucketHref, formatBytes, objectTypeLabel, STORAGE_CLASSES } from "./format";
+import {
+  UploadPermissionsSection,
+  UploadPropertiesSection,
+  type UploadMetaRow,
+} from "./UploadPropertiesSections";
+import {
+  bucketHref,
+  canonicalSystemMetaKey,
+  formatBytes,
+  formatS3Error,
+  objectTypeLabel,
+} from "./format";
 
 type QueuedFile = {
   id: string;
   file: File;
-  status: "pending" | "uploading" | "succeeded" | "failed";
+  relativePath: string;
+  status: "pending" | "uploading" | "succeeded" | "failed" | "cancelled";
   progress: number;
+  partStatus?: string;
   error?: string;
 };
 
-type MetaRow = { key: string; value: string };
+const MIN_PART_BYTES = 5 * 1024 * 1024;
+const MULTIPART_THRESHOLD = 16 * 1024 * 1024;
 
 export function UploadClient({
   bucket,
+  isOwner = true,
   initialPrefix,
   maxObjectBytes,
+  maxPartBytes,
   quotaBytes,
   usedBytes,
   quotaSnapshot,
 }: {
   bucket: BucketView;
+  isOwner?: boolean;
   initialPrefix: string;
   maxObjectBytes: number;
+  maxPartBytes: number;
   quotaBytes: number;
   usedBytes: number;
   quotaSnapshot?: { usedBytes: number };
 }) {
   const router = useRouter();
   const [prefix, setPrefix] = useState(initialPrefix);
-  const [storageClass, setStorageClass] = useState<StorageClass>("STANDARD");
-  const [metadata, setMetadata] = useState<MetaRow[]>([]);
   const [files, setFiles] = useState<QueuedFile[]>([]);
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [finished, setFinished] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
+
+  const [permsOpen, setPermsOpen] = useState(false);
+  const [propsOpen, setPropsOpen] = useState(false);
+  const [cannedAcl, setCannedAcl] = useState<CannedAcl>("private");
+  const [storageClass, setStorageClass] = useState<StorageClass>("STANDARD");
+  const [encOverride, setEncOverride] = useState<"default" | "AES256" | "aws:kms" | "aws:kms:dsse">("default");
+  const [checksumAlgo, setChecksumAlgo] = useState<"" | ChecksumAlgorithm>("");
+  const [checksumExpected, setChecksumExpected] = useState("");
+  const [tags, setTags] = useState<Tag[]>([]);
+  const [metadata, setMetadata] = useState<UploadMetaRow[]>([]);
+  const [lockMode, setLockMode] = useState<"" | ObjectLockMode>("");
+  const [lockRetainUntil, setLockRetainUntil] = useState("");
+  const [lockLegalHold, setLockLegalHold] = useState<"" | "ON" | "OFF">("");
+
   const [prevSnapshot, setPrevSnapshot] = useState(quotaSnapshot);
   const [prevUsedProp, setPrevUsedProp] = useState(usedBytes);
   const [uploadedDelta, setUploadedDelta] = useState(0);
-  const inputRef = useRef<HTMLInputElement>(null);
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+  const abortRef = useRef<{ cancelled: boolean; xhr: XMLHttpRequest | null; uploadId: string | null }>({
+    cancelled: false,
+    xhr: null,
+    uploadId: null,
+  });
 
   if (quotaSnapshot !== prevSnapshot || usedBytes !== prevUsedProp) {
     setPrevSnapshot(quotaSnapshot);
@@ -55,159 +109,368 @@ export function UploadClient({
   }
 
   const normalizedPrefix = prefix.trim().replace(/^\/+/, "");
-  const effectivePrefix = normalizedPrefix && !normalizedPrefix.endsWith("/") ? `${normalizedPrefix}/` : normalizedPrefix;
+  const effectivePrefix =
+    normalizedPrefix && !normalizedPrefix.endsWith("/") ? `${normalizedPrefix}/` : normalizedPrefix;
   const effectiveUsedBytes = usedBytes + uploadedDelta;
   const remainingQuota = Math.max(0, quotaBytes - effectiveUsedBytes);
   const pendingTotalBytes = files
-    .filter((f) => f.status === "pending" || f.status === "failed")
+    .filter((f) => f.status !== "succeeded")
     .reduce((sum, f) => sum + f.file.size, 0);
   const exceedsQuota = pendingTotalBytes > remainingQuota;
   const oversizedCount = files.filter((f) => f.file.size > maxObjectBytes && f.status !== "succeeded").length;
 
-  function addFiles(list: FileList | File[]) {
+  function addFiles(list: FileList | File[], preserveRelative = false) {
     const incoming = Array.from(list);
     if (!incoming.length) return;
     setFinished(false);
     setGlobalError(null);
     setFiles((prev) => [
       ...prev,
-      ...incoming.map((file, idx) => ({
-        id: `${Date.now()}-${idx}-${file.name}-${file.size}`,
-        file,
-        status: "pending" as const,
-        progress: 0,
-        error:
-          file.size > maxObjectBytes
-            ? `File exceeds maximum object size (${formatBytes(maxObjectBytes)}).`
-            : undefined,
-      })),
+      ...incoming.map((file, idx) => {
+        const relRaw =
+          preserveRelative && "webkitRelativePath" in file && typeof file.webkitRelativePath === "string"
+            ? file.webkitRelativePath
+            : "";
+        const relativePath = relRaw ? relRaw.replace(/^\/+/, "") : file.name;
+        return {
+          id: `${Date.now()}-${idx}-${relativePath}-${file.size}`,
+          file,
+          relativePath,
+          status: "pending" as const,
+          progress: 0,
+          error:
+            file.size > maxObjectBytes
+              ? `File exceeds maximum object size (${formatBytes(maxObjectBytes)}).`
+              : undefined,
+        };
+      }),
     ]);
   }
 
-  function removeFile(id: string) {
-    setFiles((prev) => prev.filter((f) => f.id !== id));
+  function buildHeaders(file: File): Record<string, string> | { error: string } {
+    const headers: Record<string, string> = {
+      "Content-Type": file.type || "application/octet-stream",
+      "x-rivan-storage-class": storageClass,
+    };
+    if (isOwner && bucket.objectOwnership !== "BucketOwnerEnforced" && cannedAcl !== "private") {
+      headers["x-rivan-acl"] = cannedAcl;
+    }
+    if (encOverride !== "default") {
+      headers["x-rivan-server-side-encryption"] = encOverride;
+    }
+    if (checksumAlgo) {
+      headers["x-rivan-checksum-algorithm"] = checksumAlgo;
+      if (checksumExpected.trim()) {
+        headers[`x-rivan-checksum-${checksumAlgo.toLowerCase()}`] = checksumExpected.trim();
+      }
+    }
+    const validTags = tags.filter((t) => t.key.trim() !== "");
+    if (validTags.length > 0) {
+      const qs = new URLSearchParams();
+      for (const t of validTags) qs.append(t.key.trim(), t.value.trim());
+      headers["x-rivan-tagging"] = qs.toString();
+    }
+    if (isOwner && bucket.objectLock.enabled) {
+      if (lockMode) {
+        if (!lockRetainUntil) {
+          return { error: "Specify an Object Lock retain-until date when retention mode is selected." };
+        }
+        const d = new Date(lockRetainUntil);
+        if (!Number.isFinite(d.getTime()) || d.getTime() <= Date.now()) {
+          return { error: "Object Lock retain-until date must be in the future." };
+        }
+        headers["x-rivan-object-lock-mode"] = lockMode;
+        headers["x-rivan-object-lock-retain-until-date"] = d.toISOString();
+      }
+      if (lockLegalHold) {
+        headers["x-rivan-object-lock-legal-hold"] = lockLegalHold;
+      }
+    }
+    for (const row of metadata) {
+      const k = row.key.trim();
+      const v = row.value.trim();
+      if (!k || !v) continue;
+      if (row.kind === "system") {
+        const canonical = canonicalSystemMetaKey(k);
+        if (!canonical) {
+          return { error: `Unsupported system metadata key "${k}".` };
+        }
+        if (canonical === "x-amz-website-redirect-location") headers["x-rivan-website-redirect-location"] = v;
+        else headers[canonical] = v;
+      } else {
+        const lower = k.toLowerCase().replace(/^x-rivan-meta-/, "");
+        if (!/^[a-z0-9-]+$/.test(lower)) {
+          return { error: `Metadata key "${k}" may only contain lowercase letters, numbers, and hyphens.` };
+        }
+        headers[`x-rivan-meta-${lower}`] = v;
+      }
+    }
+    return headers;
   }
 
-  function uploadOne(item: QueuedFile, fullKey: string, metaHeaders: [string, string][]): Promise<boolean> {
+  function updateFile(id: string, patch: Partial<QueuedFile>) {
+    setFiles((prev) => prev.map((f) => (f.id === id ? { ...f, ...patch } : f)));
+  }
+
+  function uploadSinglePut(item: QueuedFile, fullKey: string, headers: Record<string, string>): Promise<boolean> {
     return new Promise((resolve) => {
       const xhr = new XMLHttpRequest();
+      abortRef.current.xhr = xhr;
       const url = `/api/s3/buckets/${encodeURIComponent(bucket.name)}/objects?key=${encodeURIComponent(fullKey)}`;
       xhr.open("PUT", url);
-      xhr.setRequestHeader("Content-Type", item.file.type || "application/octet-stream");
-      xhr.setRequestHeader("x-rivan-storage-class", storageClass);
-      for (const [k, v] of metaHeaders) {
-        xhr.setRequestHeader(`x-rivan-meta-${k}`, v);
-      }
+      for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v);
 
       xhr.upload.onprogress = (ev) => {
         if (!ev.lengthComputable) return;
-        const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
-        setFiles((prev) =>
-          prev.map((f) => (f.id === item.id ? { ...f, status: "uploading", progress: pct } : f)),
-        );
+        updateFile(item.id, { status: "uploading", progress: Math.min(100, Math.round((ev.loaded / ev.total) * 100)) });
       };
-
       xhr.onload = () => {
+        abortRef.current.xhr = null;
         if (xhr.status >= 200 && xhr.status < 300) {
           let writtenSize = item.file.size;
           try {
             const parsed = JSON.parse(xhr.responseText) as { sizeBytes?: number };
-            if (typeof parsed.sizeBytes === "number" && Number.isFinite(parsed.sizeBytes)) {
-              writtenSize = parsed.sizeBytes;
-            }
+            if (typeof parsed.sizeBytes === "number") writtenSize = parsed.sizeBytes;
           } catch {
-            // Fall back to File.size
+            // ignore
           }
           setUploadedDelta((prev) => prev + writtenSize);
-          setFiles((prev) =>
-            prev.map((f) =>
-              f.id === item.id ? { ...f, status: "succeeded", progress: 100, error: undefined } : f,
-            ),
-          );
+          updateFile(item.id, { status: "succeeded", progress: 100, error: undefined, partStatus: undefined });
           resolve(true);
           return;
         }
-        let message = `Upload failed (HTTP ${xhr.status}).`;
+        let serverErr: string | undefined;
         try {
           const parsed = JSON.parse(xhr.responseText) as { error?: string };
-          if (parsed.error) message = parsed.error;
+          if (parsed.error) serverErr = parsed.error;
         } catch {
-          // Ignore parse errors
+          // ignore
         }
-        if (xhr.status === 413 && message === `Upload failed (HTTP 413).`) {
-          message = "File exceeds the object size limit or account storage quota.";
-        }
-        setFiles((prev) =>
-          prev.map((f) => (f.id === item.id ? { ...f, status: "failed", error: message } : f)),
-        );
+        const message = formatS3Error(xhr.status, serverErr, `Upload failed (HTTP ${xhr.status}).`);
+        updateFile(item.id, { status: "failed", error: message, partStatus: undefined });
         resolve(false);
       };
-
+      xhr.onabort = () => {
+        abortRef.current.xhr = null;
+        updateFile(item.id, { status: "cancelled", error: "Upload cancelled.", partStatus: undefined });
+        resolve(false);
+      };
       xhr.onerror = () => {
-        setFiles((prev) =>
-          prev.map((f) =>
-            f.id === item.id
-              ? { ...f, status: "failed", error: "Network error while uploading file." }
-              : f,
-          ),
-        );
+        abortRef.current.xhr = null;
+        updateFile(item.id, { status: "failed", error: "Network error while uploading file.", partStatus: undefined });
         resolve(false);
       };
-
-      setFiles((prev) =>
-        prev.map((f) => (f.id === item.id ? { ...f, status: "uploading", progress: 0, error: undefined } : f)),
-      );
+      updateFile(item.id, { status: "uploading", progress: 0, error: undefined, partStatus: undefined });
       xhr.send(item.file);
     });
+  }
+
+  async function uploadMultipart(item: QueuedFile, fullKey: string, headers: Record<string, string>): Promise<boolean> {
+    const safeMaxPart = Math.max(MIN_PART_BYTES, maxPartBytes || MIN_PART_BYTES);
+    const minForLimit = Math.ceil(item.file.size / 10000);
+    const partSize = Math.min(
+      safeMaxPart,
+      Math.max(MIN_PART_BYTES, minForLimit, Math.min(safeMaxPart, 16 * 1024 * 1024)),
+    );
+    const totalParts = Math.ceil(item.file.size / partSize);
+
+    updateFile(item.id, {
+      status: "uploading",
+      progress: 0,
+      error: undefined,
+      partStatus: `Initiating (${totalParts} parts)…`,
+    });
+
+    const initRes = await fetch(
+      `/api/s3/buckets/${encodeURIComponent(bucket.name)}/multipart?key=${encodeURIComponent(fullKey)}`,
+      { method: "POST", headers },
+    );
+    const initData = (await initRes.json().catch(() => ({}))) as { uploadId?: string; error?: string };
+    if (!initRes.ok || !initData.uploadId) {
+      updateFile(item.id, {
+        status: "failed",
+        error: formatS3Error(
+          initRes.status,
+          initData.error,
+          `Couldn't start multipart upload (HTTP ${initRes.status}).`,
+        ),
+        partStatus: undefined,
+      });
+      return false;
+    }
+
+    const uploadId = initData.uploadId;
+    abortRef.current.uploadId = uploadId;
+    const completedParts: { partNumber: number; etag: string }[] = [];
+
+    const abortOnServer = async () => {
+      await fetch(
+        `/api/s3/buckets/${encodeURIComponent(bucket.name)}/multipart?uploadId=${encodeURIComponent(uploadId)}`,
+        { method: "DELETE" },
+      ).catch(() => {});
+      abortRef.current.uploadId = null;
+    };
+
+    let uploadedBytes = 0;
+    for (let partNumber = 1; partNumber <= totalParts; partNumber++) {
+      if (abortRef.current.cancelled) {
+        await abortOnServer();
+        updateFile(item.id, { status: "cancelled", error: "Upload aborted.", partStatus: undefined });
+        return false;
+      }
+      const start = (partNumber - 1) * partSize;
+      const chunk = item.file.slice(start, Math.min(item.file.size, start + partSize));
+
+      const partResult = await new Promise<{ ok: boolean; etag?: string; error?: string; aborted?: boolean }>(
+        (resolve) => {
+          const xhr = new XMLHttpRequest();
+          abortRef.current.xhr = xhr;
+          xhr.open(
+            "PUT",
+            `/api/s3/buckets/${encodeURIComponent(bucket.name)}/multipart?uploadId=${encodeURIComponent(
+              uploadId,
+            )}&partNumber=${partNumber}`,
+          );
+          xhr.upload.onprogress = (ev) => {
+            if (!ev.lengthComputable) return;
+            const pct = Math.min(99, Math.round(((uploadedBytes + ev.loaded) / item.file.size) * 100));
+            updateFile(item.id, { progress: pct, partStatus: `Part ${partNumber} of ${totalParts}` });
+          };
+          xhr.onload = () => {
+            abortRef.current.xhr = null;
+            if (xhr.status >= 200 && xhr.status < 300) {
+              try {
+                const parsed = JSON.parse(xhr.responseText) as { etag?: string };
+                resolve({ ok: true, etag: parsed.etag ?? "" });
+              } catch {
+                resolve({ ok: true, etag: "" });
+              }
+              return;
+            }
+            let serverErr: string | undefined;
+            try {
+              const parsed = JSON.parse(xhr.responseText) as { error?: string };
+              if (parsed.error) serverErr = parsed.error;
+            } catch {
+              // ignore
+            }
+            const msg = formatS3Error(xhr.status, serverErr, `Part ${partNumber} failed (HTTP ${xhr.status}).`);
+            resolve({ ok: false, error: msg });
+          };
+          xhr.onabort = () => {
+            abortRef.current.xhr = null;
+            resolve({ ok: false, aborted: true });
+          };
+          xhr.onerror = () => {
+            abortRef.current.xhr = null;
+            resolve({ ok: false, error: `Network error uploading part ${partNumber}.` });
+          };
+          xhr.send(chunk);
+        },
+      );
+
+      if (!partResult.ok) {
+        await abortOnServer();
+        updateFile(item.id, {
+          status: partResult.aborted ? "cancelled" : "failed",
+          error: partResult.aborted ? "Multipart upload aborted." : partResult.error,
+          partStatus: undefined,
+        });
+        return false;
+      }
+
+      uploadedBytes += chunk.size;
+      completedParts.push({ partNumber, etag: partResult.etag ?? "" });
+    }
+
+    updateFile(item.id, { progress: 99, partStatus: "Completing upload…" });
+    const compRes = await fetch(
+      `/api/s3/buckets/${encodeURIComponent(bucket.name)}/multipart?uploadId=${encodeURIComponent(uploadId)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ parts: completedParts } satisfies CompleteMultipartInput),
+      },
+    );
+    abortRef.current.uploadId = null;
+    const compData = (await compRes.json().catch(() => ({}))) as { sizeBytes?: number; error?: string };
+    if (!compRes.ok) {
+      updateFile(item.id, {
+        status: "failed",
+        error: formatS3Error(
+          compRes.status,
+          compData.error,
+          `Couldn't complete multipart upload (HTTP ${compRes.status}).`,
+        ),
+        partStatus: undefined,
+      });
+      return false;
+    }
+
+    setUploadedDelta((prev) => prev + (typeof compData.sizeBytes === "number" ? compData.sizeBytes : item.file.size));
+    updateFile(item.id, { status: "succeeded", progress: 100, error: undefined, partStatus: `${totalParts} parts` });
+    return true;
   }
 
   async function startUpload() {
     setGlobalError(null);
     const toUpload = files.filter((f) => f.status !== "succeeded");
     if (!toUpload.length) return;
-
     if (oversizedCount > 0) {
-      setGlobalError(
-        `Remove or replace files larger than ${formatBytes(maxObjectBytes)} before uploading.`,
-      );
+      setGlobalError(`Remove or replace files larger than ${formatBytes(maxObjectBytes)} before uploading.`);
       return;
     }
     if (exceedsQuota) {
       setGlobalError(
-        `Selected files (${formatBytes(pendingTotalBytes)}) exceed your remaining account quota (${formatBytes(remainingQuota)}).`,
+        `Selected files (${formatBytes(pendingTotalBytes)}) exceed your remaining account quota (${formatBytes(
+          remainingQuota,
+        )}).`,
       );
       return;
     }
 
-    const metaHeaders: [string, string][] = [];
-    for (const row of metadata) {
-      const k = row.key.trim().toLowerCase();
-      if (!k) continue;
-      if (!/^[a-z0-9-]+$/.test(k)) {
-        setGlobalError(`Metadata key "${row.key}" may only contain lowercase letters, numbers, and hyphens.`);
-        return;
-      }
-      metaHeaders.push([k, row.value.trim()]);
+    const sampleCheck = buildHeaders(toUpload[0].file);
+    if ("error" in sampleCheck) {
+      setGlobalError(sampleCheck.error);
+      return;
     }
 
+    abortRef.current = { cancelled: false, xhr: null, uploadId: null };
     setUploading(true);
     setFinished(false);
     let anySucceeded = false;
+    const multipartCutoff = Math.min(maxPartBytes || MULTIPART_THRESHOLD, MULTIPART_THRESHOLD);
+
     for (const item of toUpload) {
-      const fullKey = `${effectivePrefix}${item.file.name}`;
-      if (await uploadOne(item, fullKey, metaHeaders)) {
-        anySucceeded = true;
+      if (abortRef.current.cancelled) {
+        updateFile(item.id, { status: "cancelled", error: "Upload cancelled." });
+        continue;
       }
+      const headers = buildHeaders(item.file);
+      if ("error" in headers) {
+        setGlobalError(headers.error);
+        break;
+      }
+      const fullKey = `${effectivePrefix}${item.relativePath}`;
+      const ok =
+        item.file.size > multipartCutoff
+          ? await uploadMultipart(item, fullKey, headers)
+          : await uploadSinglePut(item, fullKey, headers);
+      if (ok) anySucceeded = true;
     }
+
     setUploading(false);
     setFinished(true);
-    if (anySucceeded) {
-      router.refresh();
-    }
+    if (anySucceeded) router.refresh();
+  }
+
+  function cancelUpload() {
+    abortRef.current.cancelled = true;
+    abortRef.current.xhr?.abort();
   }
 
   const succeededCount = files.filter((f) => f.status === "succeeded").length;
-  const failedCount = files.filter((f) => f.status === "failed").length;
+  const failedCount = files.filter((f) => f.status === "failed" || f.status === "cancelled").length;
   const backHref = bucketHref(bucket.name, { prefix: effectivePrefix || undefined });
 
   return (
@@ -216,13 +479,26 @@ export function UploadClient({
         <div>
           <h1 className="text-2xl font-bold">Upload</h1>
           <p className="mt-0.5 text-sm text-[#414d5c]">
-            Add files to upload to <b>s3://{bucket.name}/{effectivePrefix}</b>
+            Add files and folders to upload to <b>s3://{bucket.name}/{effectivePrefix}</b>
           </p>
         </div>
         <Link href={backHref} className={`${btn} ml-auto`}>
           Back to folder
         </Link>
       </div>
+
+      {!isOwner && (
+        <div
+          role="note"
+          className="flex items-start gap-2 rounded-xl border-l-4 border-link bg-[#f0f7ff] px-4 py-2.5 text-xs text-[#0f141a]"
+        >
+          <Info size={15} className="mt-0.5 shrink-0 text-link" aria-hidden />
+          <span>
+            <b>Shared with you</b> — Owned by account <code className="font-mono">{bucket.ownerId}</code>. Uploading
+            requires cross-account <code>s3:PutObject</code> permission granted by the bucket owner.
+          </span>
+        </div>
+      )}
 
       <ErrorAlert message={globalError} />
 
@@ -244,12 +520,7 @@ export function UploadClient({
             <p className="font-bold">
               {failedCount === 0
                 ? `Upload succeeded (${succeededCount} ${succeededCount === 1 ? "file" : "files"})`
-                : `Upload finished: ${succeededCount} succeeded, ${failedCount} failed`}
-            </p>
-            <p className="text-xs">
-              {failedCount === 0
-                ? "All files were written to Amazon S3."
-                : "Review the failed files below and retry if needed."}
+                : `Upload finished: ${succeededCount} succeeded, ${failedCount} failed/cancelled`}
             </p>
           </div>
           <Link href={backHref} className={btnPrimary}>
@@ -258,19 +529,16 @@ export function UploadClient({
         </div>
       )}
 
-      {/* Files drop zone + list */}
       <Panel
-        title="Files"
+        title="Files and folders"
         count={`(${files.length})`}
         actions={
           <>
-            <button
-              type="button"
-              className={btn}
-              disabled={uploading}
-              onClick={() => inputRef.current?.click()}
-            >
+            <button type="button" className={btn} disabled={uploading} onClick={() => fileInputRef.current?.click()}>
               <FileUp size={15} aria-hidden /> Add files
+            </button>
+            <button type="button" className={btn} disabled={uploading} onClick={() => folderInputRef.current?.click()}>
+              <FolderUp size={15} aria-hidden /> Add folder
             </button>
             <button
               type="button"
@@ -287,13 +555,25 @@ export function UploadClient({
         }
       >
         <input
-          ref={inputRef}
+          ref={fileInputRef}
           type="file"
           multiple
           className="sr-only"
           aria-label="Choose files to upload"
           onChange={(e) => {
-            if (e.target.files) addFiles(e.target.files);
+            if (e.target.files) addFiles(e.target.files, false);
+            e.target.value = "";
+          }}
+        />
+        <input
+          ref={folderInputRef}
+          type="file"
+          multiple
+          webkitdirectory=""
+          className="sr-only"
+          aria-label="Choose a folder to upload"
+          onChange={(e) => {
+            if (e.target.files) addFiles(e.target.files, true);
             e.target.value = "";
           }}
         />
@@ -302,11 +582,11 @@ export function UploadClient({
           role="button"
           tabIndex={0}
           aria-label="Drop files here or press Enter to choose files"
-          onClick={() => !uploading && inputRef.current?.click()}
+          onClick={() => !uploading && fileInputRef.current?.click()}
           onKeyDown={(e) => {
             if ((e.key === "Enter" || e.key === " ") && !uploading) {
               e.preventDefault();
-              inputRef.current?.click();
+              fileInputRef.current?.click();
             }
           }}
           onDragOver={(e) => {
@@ -317,9 +597,7 @@ export function UploadClient({
           onDrop={(e) => {
             e.preventDefault();
             setDragging(false);
-            if (!uploading && e.dataTransfer.files?.length) {
-              addFiles(e.dataTransfer.files);
-            }
+            if (!uploading && e.dataTransfer.files?.length) addFiles(e.dataTransfer.files, false);
           }}
           className={`mt-1 flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-4 py-8 text-center transition focus:outline-none focus:ring-2 focus:ring-link ${
             dragging
@@ -329,54 +607,35 @@ export function UploadClient({
         >
           <UploadCloud size={32} className="text-link" aria-hidden />
           <p className="mt-2 text-sm font-bold text-[#0f141a]">
-            Drag and drop files here, or click to browse
+            Drag and drop files here, or use Add files / Add folder
           </p>
           <p className="mt-1 text-xs text-muted">
-            Max per object: {formatBytes(maxObjectBytes)} · Remaining account quota: {formatBytes(remainingQuota)} of{" "}
-            {formatBytes(quotaBytes)} ({formatBytes(effectiveUsedBytes)} used)
+            Max per object: {formatBytes(maxObjectBytes)} (multipart automatically used above{" "}
+            {formatBytes(Math.min(maxPartBytes || MULTIPART_THRESHOLD, MULTIPART_THRESHOLD))}) · Remaining quota:{" "}
+            {formatBytes(remainingQuota)} of {formatBytes(quotaBytes)}
           </p>
         </div>
-
-        {(oversizedCount > 0 || exceedsQuota) && (
-          <div
-            role="alert"
-            className="mt-3 rounded-lg border border-[#db0000] bg-[#fff7f7] px-3.5 py-2.5 text-xs text-[#db0000]"
-          >
-            {oversizedCount > 0 && (
-              <p>
-                {oversizedCount} {oversizedCount === 1 ? "file exceeds" : "files exceed"} the{" "}
-                {formatBytes(maxObjectBytes)} per-object limit.
-              </p>
-            )}
-            {exceedsQuota && (
-              <p>
-                Total upload size ({formatBytes(pendingTotalBytes)}) exceeds remaining account quota (
-                {formatBytes(remainingQuota)}).
-              </p>
-            )}
-          </div>
-        )}
 
         {files.length > 0 && (
           <div className="mt-4 overflow-x-auto">
             <table className="w-full min-w-[640px] text-sm">
               <thead>
                 <tr className="border-b border-[#c6c6cd] text-left">
-                  <th className="py-2 pr-3 font-bold">Name</th>
+                  <th className="py-2 pr-3 font-bold">Destination key</th>
                   <th className="py-2 pr-3 font-bold">Type</th>
                   <th className="py-2 pr-3 font-bold">Size</th>
                   <th className="w-56 py-2 pr-3 font-bold">Status</th>
-                  <th className="w-16 py-2 text-right font-bold">Action</th>
+                  <th className="w-16 py-2 text-right font-bold">Remove</th>
                 </tr>
               </thead>
               <tbody>
                 {files.map((item) => (
                   <tr key={item.id} className="border-b border-line last:border-0">
                     <td className="py-2.5 pr-3">
-                      <div className="font-medium text-[#0f141a] break-all">{item.file.name}</div>
-                      <div className="font-mono text-xs text-muted break-all">
+                      <div className="break-all font-medium text-[#0f141a]">{item.relativePath}</div>
+                      <div className="break-all font-mono text-xs text-muted">
                         {effectivePrefix}
-                        {item.file.name}
+                        {item.relativePath}
                       </div>
                       {item.error && <p className="mt-0.5 text-xs text-[#db0000]">{item.error}</p>}
                     </td>
@@ -385,18 +644,16 @@ export function UploadClient({
                     </td>
                     <td className="whitespace-nowrap py-2.5 pr-3">{formatBytes(item.file.size)}</td>
                     <td className="py-2.5 pr-3">
-                      {item.status === "pending" && (
-                        <span className="text-xs text-muted">Ready to upload</span>
-                      )}
+                      {item.status === "pending" && <span className="text-xs text-muted">Ready to upload</span>}
                       {item.status === "uploading" && (
                         <div>
                           <div className="flex justify-between text-xs">
-                            <span className="font-medium text-link">Uploading…</span>
+                            <span className="font-medium text-link">{item.partStatus ?? "Uploading…"}</span>
                             <span>{item.progress}%</span>
                           </div>
                           <div
                             role="progressbar"
-                            aria-label={`Upload progress for ${item.file.name}`}
+                            aria-label={`Upload progress for ${item.relativePath}`}
                             aria-valuenow={item.progress}
                             aria-valuemin={0}
                             aria-valuemax={100}
@@ -412,11 +669,12 @@ export function UploadClient({
                       {item.status === "succeeded" && (
                         <span className="inline-flex items-center gap-1 text-xs font-bold text-[#00802f]">
                           <CheckCircle2 size={14} aria-hidden /> Succeeded
+                          {item.partStatus ? ` (${item.partStatus})` : ""}
                         </span>
                       )}
-                      {item.status === "failed" && (
+                      {(item.status === "failed" || item.status === "cancelled") && (
                         <span className="inline-flex items-center gap-1 text-xs font-bold text-[#db0000]">
-                          <XCircle size={14} aria-hidden /> Failed
+                          <XCircle size={14} aria-hidden /> {item.status === "cancelled" ? "Cancelled" : "Failed"}
                         </span>
                       )}
                     </td>
@@ -424,8 +682,8 @@ export function UploadClient({
                       <button
                         type="button"
                         disabled={uploading || item.status === "succeeded"}
-                        onClick={() => removeFile(item.id)}
-                        aria-label={`Remove ${item.file.name}`}
+                        onClick={() => setFiles((prev) => prev.filter((f) => f.id !== item.id))}
+                        aria-label={`Remove ${item.relativePath}`}
                         className="rounded p-1 text-muted hover:bg-black/5 hover:text-[#db0000] disabled:opacity-40"
                       >
                         <Trash2 size={15} />
@@ -439,119 +697,68 @@ export function UploadClient({
         )}
       </Panel>
 
-      {/* Destination & Properties */}
-      <Panel title="Destination & properties">
-        <div className="grid gap-5 md:grid-cols-2">
-          <div>
-            <label htmlFor="upload-prefix" className="block text-sm font-bold">
-              Destination prefix <span className="font-normal italic text-muted">- optional</span>
-            </label>
-            <p className="mt-0.5 text-xs text-muted">
-              Leave blank to upload to the bucket root, or enter a folder path like <code>logs/2026/</code>.
-            </p>
-            <input
-              id="upload-prefix"
-              type="text"
-              disabled={uploading}
-              placeholder="folder/subfolder/"
-              className={`${field} mt-1.5`}
-              value={prefix}
-              onChange={(e) => setPrefix(e.target.value)}
-            />
-          </div>
-
-          <div>
-            <label htmlFor="upload-storage-class" className="block text-sm font-bold">
-              Storage class
-            </label>
-            <p className="mt-0.5 text-xs text-muted">
-              Choose the storage tier for all uploaded objects in this batch.
-            </p>
-            <select
-              id="upload-storage-class"
-              disabled={uploading}
-              className={`${field} mt-1.5`}
-              value={storageClass}
-              onChange={(e) => setStorageClass(e.target.value as StorageClass)}
-            >
-              {STORAGE_CLASSES.map((sc) => (
-                <option key={sc.value} value={sc.value}>
-                  {sc.label}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-
-        <div className="mt-5 border-t border-line pt-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="text-sm font-bold">
-                User-defined metadata <span className="font-normal italic text-muted">- optional</span>
-              </h3>
-              <p className="text-xs text-muted">
-                Sent as <code>x-rivan-meta-&lt;key&gt;</code> headers on each uploaded object.
-              </p>
-            </div>
-            <button
-              type="button"
-              className={btn}
-              disabled={uploading || metadata.length >= 20}
-              onClick={() => setMetadata((m) => [...m, { key: "", value: "" }])}
-            >
-              Add metadata
-            </button>
-          </div>
-          {metadata.length > 0 && (
-            <div className="mt-3 space-y-2">
-              {metadata.map((m, i) => (
-                <div key={i} className="flex flex-wrap items-center gap-2">
-                  <div className="flex min-w-[180px] flex-1 items-center gap-1">
-                    <span className="whitespace-nowrap font-mono text-xs text-muted">x-rivan-meta-</span>
-                    <input
-                      aria-label={`Metadata ${i + 1} key`}
-                      className={`${field} min-w-0 flex-1`}
-                      placeholder="author"
-                      disabled={uploading}
-                      value={m.key}
-                      onChange={(e) =>
-                        setMetadata((rows) =>
-                          rows.map((r, j) => (j === i ? { ...r, key: e.target.value } : r)),
-                        )
-                      }
-                    />
-                  </div>
-                  <input
-                    aria-label={`Metadata ${i + 1} value`}
-                    className={`${field} min-w-[160px] flex-1`}
-                    placeholder="Value"
-                    disabled={uploading}
-                    value={m.value}
-                    onChange={(e) =>
-                      setMetadata((rows) =>
-                        rows.map((r, j) => (j === i ? { ...r, value: e.target.value } : r)),
-                      )
-                    }
-                  />
-                  <button
-                    type="button"
-                    className={btn}
-                    disabled={uploading}
-                    onClick={() => setMetadata((rows) => rows.filter((_, j) => j !== i))}
-                  >
-                    Remove
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+      <Panel title="Destination">
+        <label htmlFor="upload-prefix" className="block text-sm font-bold">
+          Destination prefix <span className="font-normal italic text-muted">- optional</span>
+        </label>
+        <input
+          id="upload-prefix"
+          type="text"
+          disabled={uploading}
+          placeholder="folder/subfolder/"
+          className={`${field} mt-1.5 max-w-lg`}
+          value={prefix}
+          onChange={(e) => setPrefix(e.target.value)}
+        />
       </Panel>
 
+      {isOwner && (
+        <UploadPermissionsSection
+          bucket={bucket}
+          open={permsOpen}
+          onToggle={() => setPermsOpen((o) => !o)}
+          uploading={uploading}
+          cannedAcl={cannedAcl}
+          onCannedAclChange={setCannedAcl}
+        />
+      )}
+
+      <UploadPropertiesSection
+        bucket={bucket}
+        isOwner={isOwner}
+        open={propsOpen}
+        onToggle={() => setPropsOpen((o) => !o)}
+        uploading={uploading}
+        storageClass={storageClass}
+        onStorageClassChange={setStorageClass}
+        encOverride={encOverride}
+        onEncOverrideChange={setEncOverride}
+        checksumAlgo={checksumAlgo}
+        onChecksumAlgoChange={setChecksumAlgo}
+        checksumExpected={checksumExpected}
+        onChecksumExpectedChange={setChecksumExpected}
+        lockMode={lockMode}
+        onLockModeChange={setLockMode}
+        lockRetainUntil={lockRetainUntil}
+        onLockRetainUntilChange={setLockRetainUntil}
+        lockLegalHold={lockLegalHold}
+        onLockLegalHoldChange={setLockLegalHold}
+        tags={tags}
+        onTagsChange={setTags}
+        metadata={metadata}
+        onMetadataChange={setMetadata}
+      />
+
       <div className="flex flex-wrap justify-end gap-2">
-        <Link href={backHref} className={`${btn} border-transparent`}>
-          Cancel
-        </Link>
+        {uploading ? (
+          <button type="button" className={btn} onClick={cancelUpload}>
+            Cancel upload (abort)
+          </button>
+        ) : (
+          <Link href={backHref} className={`${btn} border-transparent`}>
+            Cancel
+          </Link>
+        )}
         <button
           type="button"
           className={btnPrimary}

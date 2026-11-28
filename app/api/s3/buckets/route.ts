@@ -4,3 +4,5 @@ export const runtime = "nodejs";
 export async function POST(req: Request) {
   return consoleS3(req, "create");
 }
+
+export { POST as GET };

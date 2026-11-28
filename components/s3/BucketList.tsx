@@ -7,17 +7,29 @@ import { AlertTriangle, BarChart3, Check, Copy, Database, FolderOpen, Trash2 } f
 import type { BucketView, S3Overview } from "@/lib/s3-types";
 import { FilterBar } from "@/components/vpc/VpcDetails";
 import { RefreshButton, useLastUpdated } from "@/components/vpc/VpcList";
-import { ErrorAlert, Modal, Panel, send } from "@/components/vpc/ui";
+import { ErrorAlert, Modal, Panel } from "@/components/vpc/ui";
 import { btn, btnPrimary, field } from "@/components/vpc/styles";
 import { AccessBadge } from "./S3Ui";
-import { bucketHref, formatBytes, formatHourly, formatMonthly, regionLabel, when } from "./format";
+import {
+  bucketHref,
+  formatBytes,
+  formatHourly,
+  formatMonthly,
+  formatNumber,
+  isBucketOwner,
+  regionLabel,
+  s3Send,
+  when,
+} from "./format";
 
 export function BucketList({
   buckets,
   overview,
+  currentAccountId,
 }: {
   buckets: BucketView[];
   overview: S3Overview;
+  currentAccountId?: string;
 }) {
   const [query, setQuery] = useState("");
   const [selectedName, setSelectedName] = useState<string | null>(null);
@@ -32,6 +44,7 @@ export function BucketList({
       .includes(query.toLowerCase()),
   );
   const selected = buckets.find((b) => b.name === selectedName) ?? null;
+  const selectedIsOwner = selected ? isBucketOwner(selected, currentAccountId) : false;
   const selectedNotEmpty = !!selected && (selected.objectCount > 0 || selected.versionCount > 0);
   const quotaPct = overview.quotaBytes > 0 ? Math.min(100, (overview.totalBytes / overview.quotaBytes) * 100) : 0;
 
@@ -46,19 +59,26 @@ export function BucketList({
     [
       "Name",
       (b) => (
-        <Link
-          href={bucketHref(b.name)}
-          onClick={(e) => e.stopPropagation()}
-          className="font-semibold text-link underline decoration-1 underline-offset-2 hover:text-[#065299]"
-        >
-          {b.name}
-        </Link>
+        <span className="inline-flex items-center gap-2">
+          <Link
+            href={bucketHref(b.name)}
+            onClick={(e) => e.stopPropagation()}
+            className="font-semibold text-link underline decoration-1 underline-offset-2 hover:text-[#065299]"
+          >
+            {b.name}
+          </Link>
+          {!isBucketOwner(b, currentAccountId) && (
+            <span className="rounded-full bg-[#e6f2ff] px-2 py-0.5 text-[11px] font-semibold text-link">
+              Shared
+            </span>
+          )}
+        </span>
       ),
     ],
     ["AWS Region", (b) => regionLabel(b.region)],
     ["Access", (b) => <AccessBadge access={b.access} />],
     ["Creation date", (b) => when(b.createdAt)],
-    ["Objects", (b) => b.objectCount.toLocaleString()],
+    ["Objects", (b) => formatNumber(b.objectCount)],
     ["Size", (b) => formatBytes(b.sizeBytes)],
   ];
 
@@ -87,7 +107,7 @@ export function BucketList({
           </div>
           <div className="rounded-xl border border-line bg-[#f9f9fa] px-4 py-3">
             <div className="text-xs font-bold uppercase tracking-wide text-muted">Total objects</div>
-            <div className="mt-1 text-2xl font-bold text-[#0f141a]">{overview.objects.toLocaleString()}</div>
+            <div className="mt-1 text-2xl font-bold text-[#0f141a]">{formatNumber(overview.objects)}</div>
             <div className="mt-0.5 text-xs text-muted">Current versions across all buckets</div>
           </div>
           <div className="rounded-xl border border-line bg-[#f9f9fa] px-4 py-3">
@@ -165,13 +185,15 @@ export function BucketList({
             <button
               type="button"
               className={btn}
-              disabled={!selected || (!selectedNotEmpty && selected.versioning === "Unversioned")}
+              disabled={!selected || !selectedIsOwner || (!selectedNotEmpty && selected.versioning === "Unversioned")}
               title={
                 !selected
                   ? "Select a bucket"
-                  : !selectedNotEmpty && selected.versioning === "Unversioned"
-                    ? "This bucket is already empty"
-                    : "Permanently delete all objects, versions, and delete markers in this bucket"
+                  : !selectedIsOwner
+                    ? "Only the bucket owner can empty this bucket"
+                    : !selectedNotEmpty && selected.versioning === "Unversioned"
+                      ? "This bucket is already empty"
+                      : "Permanently delete all objects, versions, and delete markers in this bucket"
               }
               onClick={() => setModal("empty")}
             >
@@ -180,13 +202,15 @@ export function BucketList({
             <button
               type="button"
               className={btn}
-              disabled={!selected || selectedNotEmpty}
+              disabled={!selected || !selectedIsOwner || selectedNotEmpty}
               title={
                 !selected
                   ? "Select a bucket"
-                  : selectedNotEmpty
-                    ? "Bucket must be empty before it can be deleted. Click Empty first."
-                    : "Delete this bucket"
+                  : !selectedIsOwner
+                    ? "Only the bucket owner can delete this bucket"
+                    : selectedNotEmpty
+                      ? "Bucket must be empty before it can be deleted. Click Empty first."
+                      : "Delete this bucket"
               }
               onClick={() => setModal("delete")}
             >
@@ -311,7 +335,7 @@ function EmptyBucketModal({ bucket, onClose }: { bucket: BucketView; onClose: ()
   async function submit() {
     setBusy(true);
     setError(null);
-    const res = await send(`/api/s3/buckets/${encodeURIComponent(bucket.name)}`, "PATCH", { op: "empty" });
+    const res = await s3Send(`/api/s3/buckets/${encodeURIComponent(bucket.name)}`, "PATCH", { op: "empty" });
     setBusy(false);
     if (!res.ok) {
       setError(res.error ?? "Couldn't empty the bucket.");
@@ -380,7 +404,7 @@ function DeleteBucketModal({
   async function submit() {
     setBusy(true);
     setError(null);
-    const res = await send(`/api/s3/buckets/${encodeURIComponent(bucket.name)}`, "DELETE");
+    const res = await s3Send(`/api/s3/buckets/${encodeURIComponent(bucket.name)}`, "DELETE");
     setBusy(false);
     if (!res.ok) {
       setError(res.error ?? "Couldn't delete the bucket.");

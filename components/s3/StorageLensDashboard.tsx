@@ -12,6 +12,7 @@ import {
   formatBytes,
   formatHourly,
   formatMonthly,
+  formatNumber,
   regionLabel,
   scaleByteSeries,
   storageClassLabel,
@@ -26,7 +27,6 @@ export function StorageLensDashboard({
 }) {
   const quotaPct = overview.quotaBytes > 0 ? Math.min(100, (overview.totalBytes / overview.quotaBytes) * 100) : 0;
 
-  // Aggregate daily totals across all buckets by timestamp
   const byTime = new Map<number, { bytes: number; objects: number }>();
   for (const b of metrics.buckets) {
     for (const p of b.points) {
@@ -45,13 +45,34 @@ export function StorageLensDashboard({
   const maxRegionBytes = Math.max(1, ...overview.byRegion.map((r) => r.bytes));
   const maxClassBytes = Math.max(1, ...overview.byStorageClass.map((c) => c.bytes));
 
+  const req = overview.requests24h ?? {
+    get: 0,
+    put: 0,
+    delete: 0,
+    list: 0,
+    head: 0,
+    bytesDownloaded: 0,
+    bytesUploaded: 0,
+  };
+  const totalRequests24h = req.get + req.put + req.delete + req.list + req.head;
+  const mpu = overview.incompleteMultipartUploads ?? { uploads: 0, bytes: 0 };
+  const reqBreakdown = [
+    { label: "GET requests", count: req.get, color: CHART_COLORS[0] },
+    { label: "PUT requests", count: req.put, color: CHART_COLORS[1] },
+    { label: "LIST requests", count: req.list, color: CHART_COLORS[2] },
+    { label: "HEAD requests", count: req.head, color: CHART_COLORS[3] },
+    { label: "DELETE requests", count: req.delete, color: CHART_COLORS[4] },
+  ];
+  const maxReqCount = Math.max(1, ...reqBreakdown.map((r) => r.count));
+
   return (
     <div className="space-y-5 px-4 pb-10 pt-3 sm:px-6">
       <div className="flex flex-wrap items-center gap-3">
         <div>
           <h1 className="text-2xl font-bold">S3 Storage Lens dashboard</h1>
           <p className="mt-0.5 text-sm text-[#414d5c]">
-            Account-wide visibility into object storage usage, storage classes, regional distribution, and trends.
+            Account-wide visibility into object storage usage, activity metrics, incomplete multipart uploads, and
+            trends.
           </p>
         </div>
         <div className="ml-auto flex items-center gap-2">
@@ -64,7 +85,7 @@ export function StorageLensDashboard({
 
       {/* Summary KPIs */}
       <Panel title="Summary">
-        <div className="mt-1 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="mt-1 grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
           <StatCard
             label="Total storage"
             value={formatBytes(overview.totalBytes)}
@@ -72,8 +93,8 @@ export function StorageLensDashboard({
           />
           <StatCard
             label="Total object count"
-            value={overview.objects.toLocaleString()}
-            sub={`Avg object size: ${overview.objects > 0 ? formatBytes(overview.totalBytes / overview.objects) : "0 B"}`}
+            value={formatNumber(overview.objects)}
+            sub={`Avg size: ${overview.objects > 0 ? formatBytes(overview.totalBytes / overview.objects) : "0 B"}`}
           />
           <StatCard
             label="Buckets"
@@ -81,10 +102,71 @@ export function StorageLensDashboard({
             sub={`Across ${overview.byRegion.length} ${overview.byRegion.length === 1 ? "Region" : "Regions"}`}
           />
           <StatCard
+            label="Incomplete multipart"
+            value={formatBytes(mpu.bytes)}
+            sub={`${formatNumber(mpu.uploads)} in-progress upload${mpu.uploads === 1 ? "" : "s"}`}
+          />
+          <StatCard
             label="Estimated storage cost"
             value={formatHourly(overview.hourlyRate)}
             sub={`${formatMonthly(overview.hourlyRate)} · Max object ${formatBytes(overview.maxObjectBytes)}`}
           />
+        </div>
+      </Panel>
+
+      {/* Activity metrics (last 24 hours) */}
+      <Panel title="Activity metrics (last 24 hours)">
+        <div className="mt-1 grid gap-4 lg:grid-cols-3">
+          <div className="grid gap-3 sm:grid-cols-3 lg:grid-cols-1">
+            <StatCard
+              label="Total requests (24h)"
+              value={formatNumber(totalRequests24h)}
+              sub="All GET, PUT, DELETE, LIST, and HEAD operations"
+            />
+            <StatCard
+              label="Bytes downloaded (24h)"
+              value={formatBytes(req.bytesDownloaded)}
+              sub="Data read across all buckets"
+            />
+            <StatCard
+              label="Bytes uploaded (24h)"
+              value={formatBytes(req.bytesUploaded)}
+              sub="Data written across all buckets"
+            />
+          </div>
+
+          <div className="rounded-xl border border-line bg-[#f9f9fa] p-4 lg:col-span-2">
+            <h3 className="text-sm font-bold text-[#0f141a]">Requests by operation (last 24 hours)</h3>
+            <div className="mt-3 space-y-3">
+              {reqBreakdown.map((item) => {
+                const pct = totalRequests24h > 0 ? (item.count / totalRequests24h) * 100 : 0;
+                const width = item.count > 0 ? Math.max(3, (item.count / maxReqCount) * 100) : 0;
+                return (
+                  <div key={item.label}>
+                    <div className="flex items-baseline justify-between text-xs sm:text-sm">
+                      <span className="font-medium text-[#0f141a]">{item.label}</span>
+                      <span className="text-xs text-muted">
+                        <b className="text-[#0f141a]">{formatNumber(item.count)}</b> ({pct.toFixed(1)}%)
+                      </span>
+                    </div>
+                    <div className="mt-1 h-2.5 w-full overflow-hidden rounded-full bg-[#e9ebed]">
+                      <div
+                        className="h-full rounded-full"
+                        style={{ width: `${width}%`, backgroundColor: item.color }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            {mpu.uploads > 0 && (
+              <p className="mt-4 rounded-lg border border-[#d4a017] bg-[#fffce9] px-3 py-2 text-xs text-[#664900]">
+                <b>Cost optimization tip:</b> {mpu.uploads} incomplete multipart upload
+                {mpu.uploads === 1 ? "" : "s"} ({formatBytes(mpu.bytes)}) are counting toward your storage quota.
+                Configure a lifecycle rule to abort incomplete multipart uploads automatically.
+              </p>
+            )}
+          </div>
         </div>
       </Panel>
 
@@ -136,7 +218,7 @@ export function StorageLensDashboard({
                     <div className="flex flex-wrap items-baseline justify-between gap-2 text-sm">
                       <span className="font-medium text-[#0f141a]">{storageClassLabel(c.storageClass)}</span>
                       <span className="text-xs text-muted">
-                        {c.objects.toLocaleString()} {c.objects === 1 ? "object" : "objects"} ·{" "}
+                        {formatNumber(c.objects)} {c.objects === 1 ? "object" : "objects"} ·{" "}
                         <b className="text-[#0f141a]">{formatBytes(c.bytes)}</b> ({pctOfTotal.toFixed(1)}%)
                       </span>
                     </div>
@@ -219,7 +301,7 @@ export function StorageLensDashboard({
                         </Link>
                       </td>
                       <td className="whitespace-nowrap py-2.5 pr-4">{regionLabel(b.region)}</td>
-                      <td className="whitespace-nowrap py-2.5 pr-4">{b.objects.toLocaleString()}</td>
+                      <td className="whitespace-nowrap py-2.5 pr-4">{formatNumber(b.objects)}</td>
                       <td className="whitespace-nowrap py-2.5 pr-4 font-medium">{formatBytes(b.bytes)}</td>
                       <td className="py-2.5">
                         <div className="flex items-center gap-2">

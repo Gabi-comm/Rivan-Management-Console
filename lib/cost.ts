@@ -7,7 +7,6 @@ import { COST_SERVICES, type CostService } from "./pricing";
  * Forecast       = month-to-date + (hourly burn of resources still running) × hours left.
  * All month boundaries are in UTC, like a cloud bill.
  */
-
 export type MeteredResource = {
   service: string; // CostService name
   hourlyRate: number;
@@ -27,7 +26,6 @@ export type CostSummary = {
   history: MonthBar[];
   hasUsage: boolean;
 };
-
 const HOUR = 3_600_000;
 
 export function monthStart(t: number): number {
@@ -65,12 +63,10 @@ export function summarizeCost(
 ): CostSummary {
   const mStart = monthStart(now);
   const mEnd = nextMonthStart(now);
-
   const monthToDate = resources.reduce((sum, r) => sum + costBetween(r, mStart, now), 0);
   const running = resources.filter((r) => r.stoppedAt === null || r.stoppedAt > now);
   const runningHourly = running.reduce((s, r) => s + r.hourlyRate, 0);
   const forecast = monthToDate + runningHourly * ((mEnd - now) / HOUR);
-
   // History: last `months` months including the current one (month-to-date).
   const history: MonthBar[] = [];
   for (let i = months - 1; i >= 0; i--) {
@@ -84,22 +80,20 @@ export function summarizeCost(
       total: 0,
     };
     for (const s of COST_SERVICES) bar[s.name] = 0;
-
     for (const r of resources) {
       const c = costBetween(r, from, to);
       if (c > 0) bar[normalizeService(r.service)] = (bar[normalizeService(r.service)] as number) + c;
     }
     for (const u of usage) {
-      if (u.month === key) bar[normalizeService(u.service)] = (bar[normalizeService(u.service)] as number) + u.amount;
+      if (u.month === key)
+        bar[normalizeService(u.service)] = (bar[normalizeService(u.service)] as number) + u.amount;
     }
     bar.total = COST_SERVICES.reduce((s, c) => s + (bar[c.name] as number), 0);
     history.push(bar);
   }
-
   const current = history[history.length - 1];
   const usageThisMonth = current.total - monthToDate; // imported usage records for this month
   const lastMonth = history.length > 1 ? history[history.length - 2].total : 0;
-
   return {
     monthToDate: round(monthToDate + usageThisMonth),
     forecast: round(forecast + usageThisMonth),
@@ -117,4 +111,13 @@ export function summarizeCost(
 function round(n: number, digits = 2): number {
   const f = 10 ** digits;
   return Math.round(n * f) / f;
+}
+
+/** One-off S3 charges use usage_records so they appear beside resource meters. */
+export function s3RetrievalCost(bytes: number, perGb: number) {
+  return (bytes / 1024 ** 3) * perGb;
+}
+
+export function s3EarlyDeletionCost(hourly: number, createdAt: number, minimumDays: number, now: number) {
+  return (hourly * Math.max(0, createdAt + minimumDays * 86400_000 - now)) / 3600_000;
 }

@@ -186,6 +186,16 @@ Status legend: ✅ done (Phases 1–5) · 🔜 planned (later phase)
 | FR-B6 | Object copy, metadata, tags and three storage classes | ✅ Phase 5 |
 | FR-B7 | Lazy lifecycle rules, quotas, meters and 14-day storage metrics | ✅ Phase 5 |
 | FR-B8 | VPC lab flow logs and real/simulated RDS snapshot exports to S3 | ✅ Phase 5 |
+| FR-B9 | Seven storage classes, lazy archive restores and Intelligent-Tiering | ✅ F4 |
+| FR-B10 | AES-256-CTR at rest with range reads; streaming checksums and conditional requests | ✅ F4 |
+| FR-B11 | System metadata, encryption edits, move and encrypted multipart uploads | ✅ F4 |
+| FR-B12 | Object Ownership, canonical ACLs and account-level Block Public Access | ✅ F4 |
+| FR-B13 | Extended policies, cross-account data access and access points with aliases | ✅ F4 |
+| FR-B14 | Irreversible Object Lock, governance/compliance retention and legal hold | ✅ F4 |
+| FR-B15 | CORS/preflight, website redirects/routing, Requester Pays and acceleration settings | ✅ F4 |
+| FR-B16 | Lifecycle v2 migration, replication and scheduled CSV inventory | ✅ F4 |
+| FR-B17 | Access logging, notification/EventBridge history and request metrics | ✅ F4 |
+| FR-B18 | Batch Operations, completion reports and Access Analyzer findings | ✅ F4 |
 | FR-X1 | Resources are scoped to the selected region (the S3 bucket list spans regions while each bucket keeps its region); billable resources have meters for cost and running services | ✅ VPC + EC2 + RDS + S3 |
 | FR-X2 | A VPC, subnet or security group can't be deleted while an EC2 instance, DB instance or RDS proxy uses it; DB snapshots outlive the VPC | ✅ |
 

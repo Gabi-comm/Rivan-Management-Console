@@ -1,6 +1,6 @@
 import { notFound } from "next/navigation";
 import { UploadClient } from "@/components/s3/UploadClient";
-import { bucketHref } from "@/components/s3/format";
+import { bucketHref, isBucketOwner } from "@/components/s3/format";
 import { Breadcrumbs } from "@/components/vpc/ui";
 import { getBucketView, s3Overview } from "@/lib/s3-store";
 import { requireAccount } from "@/lib/session";
@@ -33,8 +33,10 @@ export default async function BucketUploadPage({
       />
       <UploadClient
         bucket={bucket}
+        isOwner={isBucketOwner(bucket, account.accountId)}
         initialPrefix={initialPrefix}
         maxObjectBytes={overview.maxObjectBytes}
+        maxPartBytes={overview.maxPartBytes}
         quotaBytes={overview.quotaBytes}
         usedBytes={overview.totalBytes}
         quotaSnapshot={{ usedBytes: overview.totalBytes }}

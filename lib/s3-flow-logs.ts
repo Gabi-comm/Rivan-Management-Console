@@ -8,7 +8,7 @@ export function writeFlowLog(
   vpc: { id: string; region: string },
   flow: { id: string; destinationName: string; trafficType: string; interval: number },
 ) {
-  if (!getBucketView(account, flow.destinationName)) {
+  if (!getBucketView(account, flow.destinationName)?.isOwner) {
     throw new Error("Choose an existing S3 bucket owned by this account.");
   }
   const now = Date.now(),

@@ -13,7 +13,7 @@ export default async function S3BucketsPage() {
   return (
     <div>
       <Breadcrumbs items={[{ label: "Amazon S3" }, { label: "General purpose buckets" }]} />
-      <BucketList buckets={buckets} overview={overview} />
+      <BucketList buckets={buckets} overview={overview} currentAccountId={account.accountId} />
     </div>
   );
 }

@@ -187,7 +187,10 @@ Set in `.env` (copy from [.env.example](.env.example)):
 | `SESSION_SECRET` | *(required in production)* | Signs session cookies and RivanShell tokens. 32+ random characters. |
 | `DATABASE_PATH` | `./data/rivan.db` | SQLite file. In Docker: `/data/rivan.db` on the `rivan-data` volume. |
 | `S3_DATA_DIR` | `dirname(DATABASE_PATH)/s3` | Object version files; Docker sets `/data/s3` on `rivan-data`. |
-| `S3_MAX_OBJECT_MB` | `100` | Per-upload limit in MiB, enforced while streaming. Raise Nginx `client_max_body_size` above this if changed (default `110m`). |
+| `S3_MAX_OBJECT_MB` | `100` | Total object limit in MiB, including multipart completion. |
+| `S3_MAX_PART_MB` | `100` | Single PUT / multipart part limit in MiB, capped at 100, below nginx `110m`. |
+| `S3_MASTER_KEY` | derived from `SESSION_SECRET` | Master secret for per-file AES-256-CTR keys; generate with `openssl rand -hex 32`. |
+| `S3_RESTORE_SCALE` | `1` | Positive multiplier for lab restore delays. |
 | `S3_ACCOUNT_QUOTA_MB` | `1024` | Per-account quota in MiB, including all noncurrent versions. |
 | `RDS_AGENT_URL` | *(empty locally)* | Internal RDS agent; Compose sets `http://rds-agent:4100`. Empty means simulated RDS. |
 | `SMTP_HOST` / `SMTP_PORT` | `localhost` / `1025` | Mail server. In Docker: `mailpit` / `1025`. |
@@ -403,10 +406,14 @@ docker-compose.yml          Full stack
   downloads default to attachment; `inline=1` is allowed for image/PDF/text types.
 - Presigned URLs are bearer credentials usable without cookies across the LAN.
   Protect them until expiry. Rotating `SESSION_SECRET` invalidates existing URLs.
-- S3 uses local lab files without an external KMS or encryption service. The
-  SSE-S3 label is compatibility metadata; use encrypted VM storage when encryption
-  at rest is required. Quotas count stored versions; leave disk headroom for
-  concurrent temporary uploads. S3 routes bypass Proxy's request buffering.
+- Newly written S3 files and multipart parts use AES-256-CTR with independent keys
+  and counters derived from `S3_MASTER_KEY` (or `SESSION_SECRET` when unset). Range
+  reads seek the counter without decrypting the whole file. Back up the effective
+  master secret with SQLite and object files: changing it makes existing encrypted
+  files unreadable. SSE-KMS / DSSE-KMS record the managed `alias/aws/s3` selection;
+  this lab uses the same local encryption implementation. Phase 5 plaintext files
+  remain readable via an additive per-row flag. Quotas count versions and multipart
+  parts; leave disk headroom for temporary files and multipart completion.
 - EC2 key pair private keys are generated server-side, returned once with **Cache-Control: no-store**,
   and never stored. Only public keys, fingerprints and metadata are persisted; keep the download safe.
 - RivanShell containers: non-root, all capabilities dropped, `no-new-privileges`, 256 MB RAM,
@@ -428,3 +435,60 @@ docker-compose.yml          Full stack
 
 Billable resources write `resources` rows, so cost, forecast and running-service notifications reflect
 their meters. VPC and EC2 settings live in their own resource tables.
+
+
+## S3 F4 Wave 1
+
+The seven general purpose storage classes include lazy archive restores and
+Intelligent-Tiering. Glacier restores finish after 1/5/15 minutes for
+Expedited/Standard/Bulk; Deep Archive uses 12/30 minutes for Standard/Bulk.
+`S3_RESTORE_SCALE` multiplies those delays. Temporary restored copies expire after
+the requested number of days. Access settles restores, lifecycle, tiering,
+replication, inventory and access-log delivery; no durable worker or timer is required.
+Batch jobs settle when their account job list/detail is accessed.
+
+Multipart stores encrypted parts, enforces 5 MiB minimum parts except the last,
+and streams completion into one encrypted file. Raise `S3_MAX_OBJECT_MB` for
+objects larger than the request limit; `S3_MAX_PART_MB` stays below nginx's limit.
+Completion needs temporary disk space for both parts and the completed file.
+Composite ETags use the MD5 of binary part MD5s followed by the part count.
+CRC32/CRC32C/CRC64NVME/SHA1/SHA256 checksums are computed over plaintext while
+streaming; supplied values are verified. Object Lock requires versioning and
+cannot be disabled. Compliance retention and legal holds prevent permanent
+removal; owners may explicitly bypass Governance retention. Metadata and encryption
+edits use copy-in-place and create a new version.
+
+Bucket policies, ACLs, account/bucket/access-point Block Public Access and explicit
+denies share one authorization engine. Signed-in accounts use account root
+principals. Access points require bucket and access-point permission; VPC-origin
+points reject public/console traffic in the lab. Presigned URLs bind the issuing
+principal and re-evaluate access on use. Lists stay owner-only while shared buckets
+can be opened directly. Requester Pays requires an authenticated requester and
+`x-amz-request-payer: requester` for another account; retrieval and requester-paid
+transfer become S3 usage charges.
+
+| Methods | Console API | Result |
+|---|---|---|
+| GET, PUT | `/api/s3/account-settings` | Account BPA and canonical identity |
+| GET, POST | `/api/s3/access-points` | List/create access points |
+| PATCH, DELETE | `/api/s3/access-points/[name]` | Policy/BPA update or deletion |
+| GET, POST | `/api/s3/access-analyzer` | Public/shared findings and archive state |
+| GET, POST | `/api/s3/batch-jobs` | List/create jobs |
+| GET, PATCH | `/api/s3/batch-jobs/[id]` | Progress, confirmation, cancellation, priority |
+| GET, POST, PUT, DELETE | `/api/s3/buckets/[bucket]/multipart` | Multipart lifecycle |
+| GET | `/api/s3/buckets/[bucket]/events` | Notification/EventBridge history |
+| GET | `/api/s3/buckets/[bucket]/request-metrics` | Per-filter minute aggregates, 24h retention |
+| GET | `/api/s3/buckets/[bucket]/folder-size` | Recursive current object totals |
+
+Existing bucket PATCH and object-op routes accept the Wave 1 shared contract.
+`/s3/**` and `/s3-website/**` implement CORS and OPTIONS preflight. AWS-format server
+access logs flush after a minute on the next settle. Notification destinations are
+recorded in history; SNS/SQS/Lambda delivery starts when those services exist.
+Inventory delivers gzipped CSV and `manifest.json`. Cross-account replication
+requires destination policy permission for `s3:ReplicateObject`/`s3:ReplicateDelete`;
+replicas never replicate again. Billing applies class minimum sizes and durations.
+
+Migration uses guarded additive `encrypted` and `details` columns plus F4 tables.
+Old JSON defaults to BucketOwnerEnforced and SSE-S3; legacy lifecycle rules convert
+to v2 filters/actions on read. No bytes migrate in place. Wave 2 REST XML/SigV4,
+access keys and port 9000 remain separate work.

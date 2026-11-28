@@ -5,16 +5,52 @@ import { usePathname } from "next/navigation";
 import { useEffect, useState, type ReactNode } from "react";
 import { ChevronLeft, PanelLeft, Plus } from "lucide-react";
 
-const S3_NAV = [
+type NavItem = {
+  label: string;
+  href: string;
+  createHref?: string;
+  createLabel?: string;
+};
+
+const S3_NAV_SECTIONS: { heading?: string; items: NavItem[] }[] = [
   {
-    label: "General purpose buckets",
-    href: "/console/s3",
-    createHref: "/console/s3/buckets/create",
-    createLabel: "Create bucket",
+    items: [
+      {
+        label: "General purpose buckets",
+        href: "/console/s3",
+        createHref: "/console/s3/buckets/create",
+        createLabel: "Create bucket",
+      },
+      {
+        label: "Access Points",
+        href: "/console/s3/access-points",
+        createHref: "/console/s3/access-points?create=1",
+        createLabel: "Create access point",
+      },
+      {
+        label: "Batch Operations",
+        href: "/console/s3/batch-operations",
+        createHref: "/console/s3/batch-operations/create",
+        createLabel: "Create batch job",
+      },
+      {
+        label: "IAM Access Analyzer for S3",
+        href: "/console/s3/access-analyzer",
+      },
+      {
+        label: "Block Public Access settings for this account",
+        href: "/console/s3/account-bpa",
+      },
+    ],
   },
   {
-    label: "Storage Lens dashboard",
-    href: "/console/s3/storage-lens",
+    heading: "Storage Lens",
+    items: [
+      {
+        label: "Dashboards",
+        href: "/console/s3/storage-lens",
+      },
+    ],
   },
 ];
 
@@ -94,33 +130,44 @@ function Sidebar({ onClose, onNavigate }: { onClose: () => void; onNavigate?: ()
         </button>
       </div>
 
-      <ul className="mt-5 space-y-0.5">
-        {S3_NAV.map((item) => (
-          <li key={item.href} className="group flex items-center pr-3">
-            <Link
-              href={item.href}
-              onClick={onNavigate}
-              aria-current={isActive(item.href) ? "page" : undefined}
-              className={`flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-6 pr-2 text-[14.5px] leading-snug hover:text-link ${
-                isActive(item.href) ? "font-bold text-link" : "text-black/85"
-              }`}
-            >
-              {item.label}
-            </Link>
-            {item.createHref && (
-              <Link
-                href={item.createHref}
-                onClick={onNavigate}
-                title={item.createLabel}
-                aria-label={item.createLabel}
-                className="shrink-0 rounded p-1 text-black/45 hover:bg-[#f0f7ff] hover:text-link focus-visible:text-link"
-              >
-                <Plus size={15} />
-              </Link>
+      <div className="mt-5 space-y-4">
+        {S3_NAV_SECTIONS.map((section, sIdx) => (
+          <div key={section.heading ?? `sec-${sIdx}`}>
+            {section.heading && (
+              <div className="border-t border-line px-6 pb-1 pt-3 text-xs font-bold uppercase tracking-wide text-muted">
+                {section.heading}
+              </div>
             )}
-          </li>
+            <ul className="space-y-0.5">
+              {section.items.map((item) => (
+                <li key={item.href} className="group flex items-center pr-3">
+                  <Link
+                    href={item.href}
+                    onClick={onNavigate}
+                    aria-current={isActive(item.href) ? "page" : undefined}
+                    className={`flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-6 pr-2 text-[14px] leading-snug hover:text-link ${
+                      isActive(item.href) ? "font-bold text-link" : "text-black/85"
+                    }`}
+                  >
+                    {item.label}
+                  </Link>
+                  {item.createHref && (
+                    <Link
+                      href={item.createHref}
+                      onClick={onNavigate}
+                      title={item.createLabel}
+                      aria-label={item.createLabel}
+                      className="shrink-0 rounded p-1 text-black/45 hover:bg-[#f0f7ff] hover:text-link focus-visible:text-link"
+                    >
+                      <Plus size={15} />
+                    </Link>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
         ))}
-      </ul>
+      </div>
     </nav>
   );
 }
