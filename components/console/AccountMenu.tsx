@@ -4,6 +4,7 @@ import { useCallback, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Check, ChevronDown, Copy, LogOut, UserRound } from "lucide-react";
 import { useDismiss } from "./useDismiss";
+import { copyText } from "@/lib/clipboard";
 
 export type ConsoleAccount = {
   accountId: string;
@@ -22,7 +23,7 @@ export function AccountMenu({ account }: { account: ConsoleAccount }) {
   const ref = useDismiss<HTMLDivElement>(open, close);
 
   async function copy() {
-    await navigator.clipboard?.writeText(account.accountId).catch(() => {});
+    await copyText(account.accountId);
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   }

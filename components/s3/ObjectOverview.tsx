@@ -1,5 +1,6 @@
 "use client";
 
+import { copyText } from "@/lib/clipboard";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
@@ -72,7 +73,7 @@ export function ObjectOverview({
 
   function copy(kind: "uri" | "url") {
     const val = kind === "uri" ? object.s3Uri : objectUrl;
-    navigator.clipboard?.writeText(val).catch(() => {});
+    copyText(val);
     setCopied(kind);
     setTimeout(() => setCopied(null), 1500);
   }

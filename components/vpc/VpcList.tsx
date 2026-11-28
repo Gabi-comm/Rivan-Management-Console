@@ -8,6 +8,7 @@ import type { VpcView } from "@/lib/vpc-views";
 import { FilterBar, VpcActionsMenu, VpcTabs } from "./VpcDetails";
 import { CopyButton, OffText, StatusText } from "./ui";
 import { btn, btnPrimary } from "./styles";
+import { copyText } from "@/lib/clipboard";
 
 const dash = "–";
 
@@ -75,7 +76,7 @@ export function VpcList({
 
   function copyArns() {
     const arns = (selected ? [selected] : rows).map((v) => v.arn).join("\n");
-    navigator.clipboard?.writeText(arns).catch(() => {});
+    copyText(arns);
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   }

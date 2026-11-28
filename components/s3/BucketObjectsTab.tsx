@@ -1,5 +1,6 @@
 "use client";
 
+import { copyText } from "@/lib/clipboard";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -217,7 +218,7 @@ export function BucketObjectsTab({
           : selectedSingleObj.url;
     }
     if (!value) return;
-    navigator.clipboard?.writeText(value).catch(() => {});
+    copyText(value);
     setCopiedKey(kind);
     setTimeout(() => setCopiedKey(null), 1500);
   }

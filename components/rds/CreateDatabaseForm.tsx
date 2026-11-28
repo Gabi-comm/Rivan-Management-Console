@@ -8,6 +8,7 @@ import { HOURLY_PRICES } from "@/lib/pricing";
 import { RDS_CLASSES, RDS_ENGINES, familyOf } from "@/lib/rds-catalog";
 import { ErrorAlert, Modal, send } from "@/components/vpc/ui";
 import { btn, btnPrimary, field, fieldError } from "@/components/vpc/styles";
+import { copyText } from "@/lib/clipboard";
 
 type Opt = { id: string; label: string; vpcId?: string | null; family?: string; engine?: string; major?: string; azs?: string[] };
 export type CreateOptions = { subnetGroups: Opt[]; securityGroups: Opt[]; paramGroups: Opt[]; optionGroups: Opt[]; region: string; hasNetwork: boolean };
@@ -356,7 +357,7 @@ export function CreateDatabaseForm({ options, initialMode }: { options: CreateOp
 function CopyIt({ value }: { value: string }) {
   const [done, setDone] = useState(false);
   return (
-    <button type="button" className="rounded p-1 hover:bg-black/5" aria-label="Copy password" onClick={() => { navigator.clipboard?.writeText(value).catch(() => {}); setDone(true); }}>
+    <button type="button" className="rounded p-1 hover:bg-black/5" aria-label="Copy password" onClick={() => { copyText(value); setDone(true); }}>
       {done ? <Check size={16} className="text-[#00802f]" /> : <Copy size={16} />}
     </button>
   );
