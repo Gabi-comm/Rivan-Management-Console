@@ -186,7 +186,50 @@ const MORE_VIEWS: Record<string, View> = {
       r.name, d(r, "version"), "Classic",
       `Stateless: ${cap(d(r, "statelessDefault"))}${r.data.ruleOrder === "strict" ? `, stateful: ${d(r, "statefulDefault")}` : ""}`, "Self",
     ],
-    details: (r) => [["Description", d(r, "description")], ["Rule order", r.data.ruleOrder === "strict" ? "Strict order" : "Action order"]],
+    details: (r) => [
+      ["Description", d(r, "description")],
+      ["Rule order", r.data.ruleOrder === "strict" ? "Strict order" : "Action order"],
+      ["Stateless rule groups", d(r, "statelessRuleGroupIds")],
+      ["Stateful rule groups", d(r, "statefulRuleGroupIds")],
+      ["TLS inspection", d(r, "tlsInspectionId")],
+    ],
+  },
+  "nfw-rule-group": {
+    columns: ["Name", "Type", "Format", "Capacity", "Rules", "Used by policies", "Created"],
+    cells: (r, c) => [
+      r.name, r.data.ruleGroupType === "STATELESS" ? "Stateless" : "Stateful",
+      r.data.ruleGroupType === "STATELESS" ? dash : r.data.format === "domain-list" ? `Domain list (${r.data.domainAction === "ALLOWLIST" ? "allow" : "deny"})` : r.data.format === "suricata" ? "Suricata" : "Standard",
+      d(r, "capacity"),
+      String(Array.isArray(r.data.parsed) ? r.data.parsed.length : Array.isArray(r.data.domains) ? r.data.domains.length : Number(r.data.ruleCount ?? 0)),
+      String(c.all("firewall-policy").filter((p) => JSON.stringify(p.data).includes(`"${r.id}"`)).length),
+      when(r.createdAt),
+    ],
+    details: (r) => [
+      ["Description", d(r, "description")],
+      ["Rules", String(r.data.statelessRules ?? r.data.standardRules ?? r.data.suricataRules ?? ((r.data.domains as string[]) ?? []).join("\n")) || "No rules"],
+      ...(r.data.format === "domain-list"
+        ? ([["Inspects", [r.data.inspectHttp && "HTTP host header", r.data.inspectTls && "TLS SNI"].filter(Boolean).join(", ") || dash]] as [string, string][])
+        : []),
+    ],
+  },
+  "tls-inspection": {
+    columns: ["Name", "Status", "Certificates", "Scope", "Associated policies", "Created"],
+    cells: (r, c) => [
+      r.name, status(r),
+      `${((r.data.certificateArns as string[]) ?? []).length} server${r.data.caCertificateArn ? ", 1 CA" : ""}`,
+      `${str(r.data.destinationCidrs)} : ${str(r.data.destinationPorts)}`,
+      String(c.all("firewall-policy").filter((p) => p.data.tlsInspectionId === r.id).length),
+      when(r.createdAt),
+    ],
+    details: (r) => [
+      ["Description", d(r, "description")],
+      ["Server certificates", ((r.data.certificateArns as string[]) ?? []).join("\n") || dash],
+      ["CA certificate", d(r, "caCertificateArn")],
+      ["Source ranges", d(r, "sourceCidrs")],
+      ["Destination ranges", d(r, "destinationCidrs")],
+      ["Destination ports", d(r, "destinationPorts")],
+      ["Revocation check", r.data.revocationCheck ? `On (revoked: ${String(r.data.revokedAction)}, unknown: ${String(r.data.unknownAction)})` : "Off"],
+    ],
   },
   "container-association": {
     columns: ["Name", "State", "Type", "CIDRs", "Description"],
@@ -319,6 +362,8 @@ const BREADCRUMB: Partial<Record<NetworkType, string>> = {
   firewall: "Network Firewall: Firewalls",
   "firewall-policy": "Network Firewall: Firewall policies",
   "container-association": "Network Firewall: Container associations",
+  "nfw-rule-group": "Network Firewall: Rule groups",
+  "tls-inspection": "Network Firewall: TLS inspection configurations",
   "vpn-concentrator": "VPN Concentrators",
 };
 

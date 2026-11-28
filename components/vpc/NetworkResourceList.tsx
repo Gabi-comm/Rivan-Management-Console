@@ -559,7 +559,8 @@ function ActionDialog({
   onDone: () => void;
 }) {
   const spec = NETWORK_SPECS[type];
-  const base: Values = { vpcId: row.vpcId };
+  // Field visibility can depend on the resource's existing settings (e.g. a rule group's format).
+  const base: Values = { ...row.data, vpcId: row.vpcId };
   const [values, setValues] = useState<Values>(() => {
     if (action.kind === "rename") return { name: row.name };
     const v: Values = {};
@@ -570,7 +571,11 @@ function ActionDialog({
         v[f.key] = ((cur as { cidr: string; description?: string }[]) ?? []).map((e) => (e.description ? `${e.cidr}, ${e.description}` : e.cidr)).join("\n");
       } else if (f.kind === "textarea" && f.key === "targets") {
         v[f.key] = ((cur as { id: string; port?: number | null }[]) ?? []).map((t) => (t.port ? `${t.id}:${t.port}` : t.id)).join("\n");
-      } else v[f.key] = cur ?? (f.kind === "multiselect" || f.kind === "dns-rules" ? [] : f.kind === "checkbox" ? false : "");
+      } else if (f.kind === "textarea" && Array.isArray(cur)) {
+        v[f.key] = cur.join("\n");
+      } else if (f.kind === "text" && Array.isArray(cur)) {
+        v[f.key] = cur.join(", ");
+      } else v[f.key] = cur ?? f.default ?? (f.kind === "multiselect" || f.kind === "dns-rules" ? [] : f.kind === "checkbox" ? false : "");
     }
     return v;
   });

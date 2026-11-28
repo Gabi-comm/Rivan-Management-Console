@@ -334,7 +334,9 @@ function validateFields(fields: FieldDef[], input: Values, ctx: Ctx, base: Value
       case "multiselect": {
         const ids = Array.isArray(raw) ? [...new Set(raw.map(String))] : [];
         if (f.required && !ids.length) errors[f.key] = `Choose at least one ${f.label.toLowerCase().replace(/s$/, "")}.`;
-        else if (ids.some((id) => !sourceOpts.some((o) => o.id === id && inVpc(o)))) errors[f.key] = "Some choices aren't in the selected VPC.";
+        else if (ids.some((id) => !sourceOpts.some((o) => o.id === id && inVpc(o)))) {
+          errors[f.key] = f.vpcField ? "Some choices aren't in the selected VPC." : "Some choices aren't available here. Refresh and try again.";
+        }
         out[f.key] = ids;
         break;
       }
@@ -692,7 +694,7 @@ function ruleLines(text: string) {
 
 function parseStateless(text: string, capacity: number): NfwStateless[] {
   const lines = ruleLines(text);
-  if (lines.length > capacity) throw new VpcInputError({ statelessRules: `This group's capacity is ${capacity} rules.` });
+  if (lines.length > capacity) throw new VpcInputError({ statelessRules: `This group's capacity is ${capacity} rule${capacity === 1 ? "" : "s"}.` });
   const seen = new Set<number>();
   return lines
     .map((line, i) => {
@@ -717,7 +719,7 @@ function parseStateless(text: string, capacity: number): NfwStateless[] {
 const STATEFUL_PROTOCOLS = ["IP", "TCP", "UDP", "ICMP", "HTTP", "TLS", "DNS", "SSH", "FTP", "SMTP"];
 function parseStandard(text: string, capacity: number): NfwStandard[] {
   const lines = ruleLines(text);
-  if (lines.length > capacity) throw new VpcInputError({ standardRules: `This group's capacity is ${capacity} rules.` });
+  if (lines.length > capacity) throw new VpcInputError({ standardRules: `This group's capacity is ${capacity} rule${capacity === 1 ? "" : "s"}.` });
   return lines.map((line, i) => {
     const at = `Line ${i + 1}`;
     const p = line.split(/\s+/);
@@ -736,7 +738,7 @@ function parseStandard(text: string, capacity: number): NfwStandard[] {
 const SURICATA = /^(pass|drop|reject|alert)\s+\S+\s+\S+\s+\S+\s+(->|<>)\s+\S+\s+\S+\s+\((.*)\)\s*$/i;
 function parseSuricata(text: string, capacity: number) {
   const lines = ruleLines(text);
-  if (lines.length > capacity) throw new VpcInputError({ suricataRules: `This group's capacity is ${capacity} rules.` });
+  if (lines.length > capacity) throw new VpcInputError({ suricataRules: `This group's capacity is ${capacity} rule${capacity === 1 ? "" : "s"}.` });
   const sids = new Set<string>();
   lines.forEach((line, i) => {
     const m = line.match(SURICATA);
@@ -751,7 +753,7 @@ function parseSuricata(text: string, capacity: number) {
 
 function parseNfwDomains(text: string, capacity: number) {
   const lines = [...new Set(ruleLines(text).map((l) => l.toLowerCase()))];
-  if (lines.length > capacity) throw new VpcInputError({ domains: `This group's capacity is ${capacity} domains.` });
+  if (lines.length > capacity) throw new VpcInputError({ domains: `This group's capacity is ${capacity} domain${capacity === 1 ? "" : "s"}.` });
   lines.forEach((l, i) => {
     if (!DOMAIN.test(l.replace(/^\./, ""))) throw new VpcInputError({ domains: `Line ${i + 1}: "${l}" isn't a domain name.` });
   });
@@ -772,13 +774,13 @@ function nfwRules(d: Values, v: Values): Values {
   };
 }
 
-function inCidr(ip: string, block: string) {
+function inCidr(ip: string, block: string): boolean {
   if (/^any$/i.test(block)) return true;
   const neg = block.startsWith("!");
   const b = block.replace(/^!/, "");
   const blocks = b === "$HOME_NET" ? HOME_NET : b === "$EXTERNAL_NET" ? null : [b];
   const n = ipToNumber(ip)!;
-  const inside = blocks
+  const inside: boolean = blocks
     ? blocks.some((x) => {
         const c = parseCidr(x)!;
         return n >= c.base && n < c.base + 2 ** (32 - c.prefix);
