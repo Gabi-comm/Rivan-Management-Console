@@ -7,5 +7,6 @@ if [ -n "$HOME" ] && [ ! -e "$HOME/.aws/config" ]; then
 region = ${RIVAN_REGION:-ap-southeast-1}
 s3 =
     addressing_style = path
+    signature_version = s3v4
 CONFIG
 fi

@@ -26,6 +26,7 @@ RUN arch="$(uname -m)" \
 # Path-style S3 through the VM's nginx :9000 listener (s3.rivan.internal maps to the
 # Docker host via host-gateway; the shell gateway sets it). Overridable per container.
 ENV AWS_ENDPOINT_URL_S3=http://s3.rivan.internal:9000
+ENV AWS_ENDPOINT_URL_S3_CONTROL=http://s3.rivan.internal:9000
 COPY rivan-aws.sh /etc/profile.d/rivan-aws.sh
 
 RUN useradd --create-home --uid 1001 --shell /bin/bash rivan

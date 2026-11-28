@@ -174,13 +174,14 @@ export function readFileStream(id: string, start?: number, end?: number, encrypt
 }
 
 /** Bounded-memory local copy used by lazy replication and batch settlement. */
-export function copyStoredFile(id: string, encrypted: boolean, available: number): StoredBytes {
+export function copyStoredFile(id: string, encrypted: boolean, available: number, algorithm?: ChecksumAlgorithm): StoredBytes {
   const a = allocate();
   const source = openSync(/* turbopackIgnore: true */ filePath(id), "r");
   const target = openSync(/* turbopackIgnore: true */ a.temp, "wx");
   const decipher = encrypted ? decryptor(id) : null;
   const cipher = encryptor(a.fileId);
   const hash = createHash("md5");
+  const sum = algorithm ? checksummer(algorithm) : null;
   const buffer = Buffer.alloc(64 * 1024);
   let size = 0;
   try {
@@ -191,6 +192,7 @@ export function copyStoredFile(id: string, encrypted: boolean, available: number
         throw new S3Error("Account storage quota exceeded.", 413);
       const bytes = decipher ? decipher.update(buffer.subarray(0, count)) : buffer.subarray(0, count);
       hash.update(bytes);
+      sum?.update(bytes);
       const output = cipher.update(bytes);
       let offset = 0;
       while (offset < output.length) offset += writeSync(target, output, offset);
@@ -199,7 +201,7 @@ export function copyStoredFile(id: string, encrypted: boolean, available: number
     closeSync(target);
     closeSync(source);
     renameSync(a.temp, a.path);
-    return { fileId: a.fileId, size, etag: `"${hash.digest("hex")}"`, encrypted: true };
+    return { fileId: a.fileId, size, etag: `"${hash.digest("hex")}"`, encrypted: true, ...(sum ? { checksum: sum.digest() } : {}) };
   } catch (error) {
     try {
       closeSync(source);

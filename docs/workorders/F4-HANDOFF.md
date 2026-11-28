@@ -2,6 +2,17 @@
 
 Updated: 2026-11-28. Source requirements: [F4-s3-parity.md](./F4-s3-parity.md).
 
+## Current status (2026-11-28)
+
+F4.2 is implemented on branch `f4-2-s3-rest` and merged into `main`: root access keys and the
+Security credentials page; SigV4, presigned URLs and an S3-compatible REST endpoint (in-process
+`node:http` server started from `instrumentation.ts`, nginx :9000); every bucket configuration
+subresource, S3 Control (account BPA, access points, Batch Operations); AWS CLI in RivanShell
+through `host-gateway`; and the S3 console UI parity pass. Fresh checks: tsc, eslint, 232 vitest
+tests and `next build` pass; awscli 1.46 and boto3 1.44 acceptance passed. Operation coverage,
+limits and the remaining gaps are in [F4.2-REST-CHECKLIST.md](./F4.2-REST-CHECKLIST.md).
+The task sections below are the original plan, kept for history.
+
 ## User direction and execution constraints
 
 - Preserve and publish the current completed work: merge into `main`, then push `origin main`.

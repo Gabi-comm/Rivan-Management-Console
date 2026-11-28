@@ -18,6 +18,7 @@ export type BucketData = Pick<
   | "encryption"
   | "cors"
   | "replicationRules"
+  | "replicationRole"
   | "inventoryConfigs"
   | "logging"
   | "notifications"
@@ -27,7 +28,7 @@ export type BucketData = Pick<
   | "objectLock"
   | "transferAcceleration"
   | "requesterPays"
->;
+> & { publicAccessBlockConfigured?: boolean; ownershipControlsConfigured?: boolean };
 
 export const emptyBpa = (): BlockPublicAccess => ({
   blockPublicAcls: false,

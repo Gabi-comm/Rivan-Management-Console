@@ -134,7 +134,7 @@ export type ObjectDetails = Pick<
   | "restore"
   | "tieringTier"
   | "lastAccessed"
-> & { restoreDays?: number; classSince?: number; replicationCompletedAt?: number };
+> & { restoreDays?: number; classSince?: number; replicationCompletedAt?: number; multipartPartDetails?: { partNumber: number; size: number; checksum: string | null }[] };
 
 const SYSTEM_METADATA_KEYS: Record<string, string> = {
   "cache-control": "Cache-Control",
@@ -758,6 +758,7 @@ export function updateBucket(account: Account, name: string, op: BucketOp) {
         break;
       case "block-public-access":
         d.blockPublicAccess = validateBpa(op.settings);
+        d.publicAccessBlockConfigured = !op.deleted;
         break;
       case "policy": {
         if (op.policy !== null) {
@@ -1192,9 +1193,10 @@ export function copyObject(
     source.file_id,
     !!source.encrypted,
     availableBytes(account, target, targetKey),
+    overrides.checksumAlgorithm ?? details.checksum?.algorithm,
   );
-  stored.etag = source.etag;
   if (overrides.replica) {
+    stored.etag = source.etag;
     const files: (string | null)[] = [];
     try {
       const row = transaction(() => {
@@ -1217,6 +1219,7 @@ export function copyObject(
         copied.objectLock = details.objectLock;
         copied.checksum = details.checksum;
         copied.multipartParts = details.multipartParts;
+        copied.multipartPartDetails = details.multipartPartDetails;
         if (!overrides.replicaOwnerOverride && dataOf(target).objectOwnership !== "BucketOwnerEnforced") {
           copied.ownerId = details.ownerId;
           copied.acl = details.acl;
@@ -1233,7 +1236,6 @@ export function copyObject(
       throw e;
     }
   }
-  stored.checksum = details.checksum?.value;
   return commitPut(account, targetBucket, targetKey, stored, {
     contentType: source.content_type,
     storageClass: source.storage_class,
@@ -1241,7 +1243,6 @@ export function copyObject(
     tags: JSON.parse(source.tags),
     systemMetadata: details.systemMetadata,
     checksumAlgorithm: details.checksum?.algorithm,
-    multipartParts: details.multipartParts ?? undefined,
     ...overrides,
   });
 }
@@ -1266,10 +1267,12 @@ export async function objectOperation(account: Account, bucket: string, op: Obje
     } as const
   )[op.op];
   if (!action) invalid("op", "Unknown object operation.");
+  if (op.op === "tags" && op.delete) action = "s3:DeleteObjectTagging";
   if (versionId !== undefined) {
     if (action === "s3:GetObject") action = "s3:GetObjectVersion";
     if (action === "s3:PutObjectAcl") action = "s3:PutObjectVersionAcl";
     if (action === "s3:PutObjectTagging") action = "s3:PutObjectVersionTagging";
+    if (action === "s3:DeleteObjectTagging") action = "s3:DeleteObjectVersionTagging";
   }
   const b = accessible(account, bucket, action, op.key, versionId);
   const r = rawObject(bucket, op.key, "versionId" in op ? op.versionId : undefined);
@@ -1296,6 +1299,7 @@ export async function objectOperation(account: Account, bucket: string, op: Obje
             systemMetadata:
               op.metadataDirective === "REPLACE" ? (op.systemMetadata ?? {}) : details.systemMetadata,
             tags: op.tags ?? JSON.parse(r.tags),
+            ...op.copyOptions,
           }
         : {},
     );
@@ -1371,6 +1375,7 @@ export async function objectOperation(account: Account, bucket: string, op: Obje
         break;
       case "retention": {
         if (!dataOf(b).objectLock.enabled) throw new S3Error("Object Lock is not enabled.");
+        if (op.bypassGovernanceRetention) requireAccess(b, op.key, "s3:BypassGovernanceRetention", account, {}, versionId);
         const next = { ...details.objectLock, mode: op.mode, retainUntil: op.retainUntil };
         validateRetention(
           details.objectLock,

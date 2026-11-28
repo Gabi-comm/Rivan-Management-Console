@@ -89,6 +89,7 @@ async function ensureContainer(accountId, accountName, otherTabsOpen) {
         `RIVAN_ACCOUNT_NAME=${accountName}`,
         "TERM=xterm-256color",
         `AWS_ENDPOINT_URL_S3=${S3_ENDPOINT}`,
+        `AWS_ENDPOINT_URL_S3_CONTROL=${S3_ENDPOINT}`,
       ],
       Labels: { "rivan.role": "shell", "rivan.account": accountId },
       HostConfig: {
@@ -103,7 +104,7 @@ async function ensureContainer(accountId, accountName, otherTabsOpen) {
         Binds: [`rivanshell-home-${accountId}:/home/rivan`],
         RestartPolicy: { Name: "no" },
         // The S3 endpoint is nginx's published :9000 on the Docker host.
-        ExtraHosts: [`${S3_HOST}:host-gateway`],
+        ExtraHosts: [`${S3_HOST}:host-gateway`, `${accountId}.${S3_HOST}:host-gateway`],
         // Unprivileged ICMP so `ping` works without NET_RAW.
         Sysctls: { "net.ipv4.ping_group_range": "0 2147483647" },
       },

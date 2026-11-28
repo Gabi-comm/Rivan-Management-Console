@@ -6,6 +6,8 @@ import {
   rawBucket,
   insertObject,
   objectView,
+  detailsOf,
+  saveDetails,
   putOptions,
   transaction,
   recordStorage,
@@ -224,6 +226,9 @@ export async function completeMultipart(
         { ...options, multipartParts: selected.length },
         files,
       );
+      const completedDetails = detailsOf(row);
+      completedDetails.multipartPartDetails = selected.map(p => ({ partNumber: p.part_number, size: p.size, checksum: p.checksum }));
+      saveDetails(row, completedDetails);
       recordStorage(b);
       const view = objectView(row);
       emitEvent(b, view, "ObjectCreated:CompleteMultipartUpload", account.accountId);

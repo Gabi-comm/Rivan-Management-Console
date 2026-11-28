@@ -27,6 +27,7 @@ export function applyBucketSettings(bucket: BucketRow, data: BucketData, op: Buc
       if (!["BucketOwnerEnforced", "BucketOwnerPreferred", "ObjectWriter"].includes(op.objectOwnership))
         throw new S3Error("Invalid Object Ownership setting.");
       data.objectOwnership = op.objectOwnership;
+      data.ownershipControlsConfigured = !op.deleted;
       return true;
     case "acl":
       if (data.objectOwnership === "BucketOwnerEnforced")
@@ -61,6 +62,7 @@ export function applyBucketSettings(bucket: BucketRow, data: BucketData, op: Buc
         throw new S3Error("Replication requires versioning.");
       if (new Set(op.rules.map((r) => r.priority)).size !== op.rules.length)
         throw new S3Error("Replication priorities must be unique.");
+      if (op.role !== undefined) data.replicationRole = op.role;
       data.replicationRules = op.rules.map((r) => {
         const destination = rawBucket(r.destinationBucket);
         if (!destination || destination.name === bucket.name || dataOf(destination).versioning !== "Enabled")

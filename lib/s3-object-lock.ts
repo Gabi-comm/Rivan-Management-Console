@@ -35,7 +35,8 @@ export function validateRetention(previous: ObjectLock, next: ObjectLock, bypass
     throw new S3Error("Retention requires a future date and a mode.");
   if (previous.retainUntil && previous.retainUntil > now) {
     const shortened =
-      next.retainUntil === null || next.retainUntil < previous.retainUntil || next.mode !== previous.mode;
+      next.retainUntil === null || next.retainUntil < previous.retainUntil ||
+      (next.mode !== previous.mode && !(previous.mode === "GOVERNANCE" && next.mode === "COMPLIANCE"));
     if (shortened && (previous.mode === "COMPLIANCE" || !bypass))
       throw new S3Error("AccessDenied: active retention cannot be shortened.", 403);
   }
