@@ -59,6 +59,15 @@ function DetailsTab({ instance }: { instance: InstanceView }) {
                 dash
               )}
             </KeyValue>
+            <KeyValue label="Elastic IP address">
+              {instance.elasticIpId ? (
+                <Link href="/console/ec2/elastic-ips" className={linkCls}>
+                  {instance.publicIp} ({instance.elasticIpId})
+                </Link>
+              ) : (
+                dash
+              )}
+            </KeyValue>
             <KeyValue label="Private IPv4 address">
               <span className="inline-flex items-center gap-1.5 font-mono text-xs">
                 <CopyButton value={instance.privateIp} label="" />

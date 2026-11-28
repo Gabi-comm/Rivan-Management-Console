@@ -5,6 +5,7 @@ import { addNotification } from "./console-data";
 import { formatCidr, ipToNumber, isNetworkAddress, overlaps, parseCidr } from "./cidr";
 import { db } from "./db";
 import { settle } from "./ec2-settle";
+import { Ec2InputError, associateAddress, disassociateAddress } from "./ec2-store";
 import {
   MANAGED_DOMAIN_LISTS, NETWORK_SPECS, NETWORK_TYPES, RIVAN_SERVICES, RULE_PROTOCOLS, domainMatches, isGatewayEndpoint, managedListId,
   type DnsRule, type FieldDef, type NetworkType, type Option, type Options, type Rule, type TypeSpec, type Values,
@@ -123,6 +124,12 @@ export function buildOptions(account: Account, region: string): Options {
       id: t.id, label: named(t, t.data.main ? " (main)" : ""), vpcId: t.vpcId,
     })),
     prefixLists: list(region, account.id, "prefix-list").map((p) => ({ id: p.id, label: named(p) })),
+    ec2Instances: (
+      db.prepare("SELECT id, name, state, vpc_id, data FROM ec2_resources WHERE account_id = ? AND region = ? AND type = 'instance' AND state NOT IN ('shutting-down', 'terminated') ORDER BY created_at DESC")
+        .all(account.id, region) as { id: string; name: string; state: string; vpc_id: string | null; data: string }[]
+    )
+      .filter((i) => !JSON.parse(i.data).eipId)
+      .map((i) => ({ id: i.id, label: `${i.id}${i.name ? ` | ${i.name}` : ""} (${i.state})`, vpcId: i.vpc_id })),
     freeEips: list(region, account.id, "eip")
       .filter((e) => !e.data.associatedWith)
       .map((e) => ({ id: e.id, label: `${e.id} (${String(e.data.publicIp)})${e.name ? ` | ${e.name}` : ""}` })),
@@ -1290,6 +1297,16 @@ export async function runNetworkAction(account: Account, id: string, actionId: s
   const update = (patch: Partial<VpcResource>) => save(account.id, { ...r, ...patch, data: { ...d, ...(patch.data ?? {}) } });
 
   switch (`${r.type}:${actionId}`) {
+    case "eip:associate":
+    case "eip:disassociate":
+      try {
+        if (actionId === "associate") associateAddress(account, r.id, String(v.instanceId));
+        else disassociateAddress(account, r.id);
+      } catch (err) {
+        if (err instanceof Ec2InputError) throw new VpcInputError(err.errors);
+        throw err;
+      }
+      return;
     case "igw:attach": {
       const taken = list(r.region, account.id, "igw").find((g) => g.vpcId === v.vpcId);
       if (taken) throw new VpcInputError({ vpcId: `That VPC already has internet gateway ${taken.id}.` });

@@ -180,6 +180,38 @@ describe("EC2 VPC dependencies and keys", () => {
     store.changeInstanceState(account, [id], "terminate"); advance();
     expect(store.instancesBySecurityGroup(account.id, region).get(groupId)).toBeUndefined();
   });
+  it("associates an Elastic IP, keeps it through stop/start and frees it on termination", async () => {
+    const id = launch(); advance();
+    const { id: eipId } = network.createNetworkResource(account, region, "eip", { name: "web-ip" });
+    const eipIp = String(vpcStore.getResource(account.id, eipId)!.data.publicIp);
+    const ipMeters = () => meters().filter((m) => m.service === "Virtual Private Cloud" && m.id.startsWith(`${id}#ipv4`));
+    expect(ipMeters()).toHaveLength(1);
+
+    await network.runNetworkAction(account, eipId, "associate", { instanceId: id });
+    expect(store.getInstanceView(account, id)).toMatchObject({ publicIp: eipIp, elasticIpId: eipId });
+    expect(ipMeters()).toHaveLength(0); // the Elastic IP's own meter bills the address
+    expect(() => network.deleteNetworkResource(account.id, eipId)).toThrow(vpcStore.VpcInputError);
+
+    store.changeInstanceState(account, [id], "stop"); advance();
+    expect(store.getInstanceView(account, id)!.publicIp).toBe(eipIp);
+    store.changeInstanceState(account, [id], "start"); advance();
+    expect(store.getInstanceView(account, id)!.publicIp).toBe(eipIp);
+    expect(ipMeters()).toHaveLength(0);
+
+    await network.runNetworkAction(account, eipId, "disassociate", {});
+    const view = store.getInstanceView(account, id)!;
+    expect(view.elasticIpId).toBeNull(); expect(view.publicIp).not.toBe(eipIp); expect(ipMeters()).toHaveLength(1);
+
+    await network.runNetworkAction(account, eipId, "associate", { instanceId: id });
+    store.changeInstanceState(account, [id], "terminate"); advance();
+    expect(vpcStore.getResource(account.id, eipId)).toMatchObject({ state: "unassociated", data: { associatedWith: null } });
+    network.deleteNetworkResource(account.id, eipId);
+  });
+  it("rejects malformed VPC requests with field errors instead of crashing", () => {
+    expect(() => vpcStore.createVpc(account, region, { mode: "vpc-only", cidr: "10.9.0.0/16" } as never)).not.toThrow();
+    try { vpcStore.createVpc(account, region, { cidr: "10.8.0.0/16", tags: "x", azCount: 9 } as never); expect.fail("Expected field errors"); }
+    catch (err) { expect((err as InstanceType<typeof vpcStore.VpcInputError>).errors).toMatchObject({ tags: expect.any(String), azCount: expect.any(String) }); }
+  });
   it("allows VPC deletion after termination without an EC2 read", () => {
     const id = launch();
     store.changeInstanceState(account, [id], "terminate");

@@ -7,7 +7,7 @@ import { writeFlowLog } from "./s3-flow-logs";
 import { cidrSize, contains, overlaps, parseCidr, validateBlock } from "./cidr";
 import { hourlyRate } from "./pricing";
 import type { VpcType } from "./vpc-catalog";
-import { availabilityZones, planVpc, validateVpcInput, type EncryptionMode, type Tag, type VpcInput } from "./vpc-plan";
+import { availabilityZones, normalizeVpcInput, planVpc, validateVpcInput, type EncryptionMode, type Tag, type VpcInput } from "./vpc-plan";
 
 export type WorkflowStep = { label: string; resourceId?: string };
 
@@ -137,7 +137,10 @@ export class VpcInputError extends Error {
   }
 }
 
-export function createVpc(account: { id: string; accountId: string }, region: string, input: VpcInput) {
+export function createVpc(account: { id: string; accountId: string }, region: string, raw: VpcInput) {
+  const normalized = normalizeVpcInput(raw, region);
+  if (Object.keys(normalized.errors).length) throw new VpcInputError(normalized.errors);
+  const input = normalized.input;
   const errors = validateVpcInput(input);
   const validAzs = availabilityZones(region).map((a) => a.name);
   if (input.mode === "vpc-and-more" && input.azs.slice(0, input.azCount).some((a) => !validAzs.includes(a))) {

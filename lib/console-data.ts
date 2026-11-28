@@ -1,6 +1,6 @@
 import "server-only";
 import { db, newId } from "./db";
-import { summarizeCost, type CostSummary, type MeteredResource, type UsageRecord } from "./cost";
+import { costBetween, monthStart, summarizeCost, type CostSummary, type MeteredResource, type UsageRecord } from "./cost";
 
 export function recordVisit(accountUuid: string, service: string) {
   db.prepare(
@@ -72,4 +72,51 @@ export function getCostSummary(accountUuid: string, now = Date.now()): CostSumma
     .prepare("SELECT service, month, amount FROM usage_records WHERE account_id = ?")
     .all(accountUuid) as UsageRecord[];
   return summarizeCost(resources, usage, now);
+}
+
+export type BillLine = {
+  id: string;
+  service: string;
+  type: string;
+  name: string;
+  region: string;
+  hourlyRate: number;
+  startedAt: number;
+  stoppedAt: number | null;
+  monthToDate: number;
+};
+
+/** Every meter that ran this month (UTC), with its month-to-date cost, for the Billing page. */
+export function billLines(accountUuid: string, now = Date.now()): BillLine[] {
+  const from = monthStart(now);
+  const rows = db
+    .prepare(
+      `SELECT id, service, type, name, region, hourly_rate, started_at, stopped_at FROM resources
+       WHERE account_id = ? AND (stopped_at IS NULL OR stopped_at > ?) ORDER BY started_at DESC`,
+    )
+    .all(accountUuid, from) as {
+    id: string; service: string; type: string; name: string; region: string;
+    hourly_rate: number; started_at: number; stopped_at: number | null;
+  }[];
+  return rows.map((r) => ({
+    id: r.id,
+    service: r.service,
+    type: r.type,
+    name: r.name,
+    region: r.region,
+    hourlyRate: r.hourly_rate,
+    startedAt: r.started_at,
+    stoppedAt: r.stopped_at,
+    monthToDate: costBetween(
+      { service: r.service, hourlyRate: r.hourly_rate, startedAt: r.started_at, stoppedAt: r.stopped_at },
+      from,
+      now,
+    ),
+  }));
+}
+
+/** Everything the Billing page shows, computed at one instant. */
+export function billingView(accountUuid: string) {
+  const now = Date.now();
+  return { now, summary: getCostSummary(accountUuid, now), lines: billLines(accountUuid, now) };
 }

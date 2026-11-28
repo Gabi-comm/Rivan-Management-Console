@@ -29,7 +29,8 @@ export type InstanceView = {
   subnetName: string;
   privateIp: string;
   privateDns: string;
-  publicIp: string | null; // null while stopped or without auto-assign
+  publicIp: string | null; // null while stopped or without auto-assign (an Elastic IP stays)
+  elasticIpId: string | null;
   publicDns: string | null;
   autoAssignPublicIp: boolean;
   keyName: string | null;

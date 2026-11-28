@@ -9,6 +9,8 @@ export function RecentlyVisited({ visits }: { visits: { service: string; visited
   return (
     <Widget
       title="Recently visited"
+      info="The services you opened most recently, newest first. Opening any service page adds it here."
+      link={{ label: "All services", href: "/console/services" }}
       actions={
         <Link
           href="/console/services"

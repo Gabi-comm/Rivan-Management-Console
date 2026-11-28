@@ -85,6 +85,8 @@ type InstanceData = {
   stateReason: string;
   computeMeterId?: string;
   ipMeterId?: string;
+  /** Associated Elastic IP (allocation ID). Its own meter bills it; it stays through stop/start. */
+  eipId?: string;
   computeHourlyRate: number;
   ipHourlyRate: number;
 };
@@ -243,7 +245,11 @@ function startMeters(accountUuid: string, r: Resource<InstanceData>, now: number
   d.publicIp = null;
   d.ipHourlyRate = 0;
   delete d.ipMeterId;
-  if (d.autoAssignPublicIp) {
+  const eip = d.eipId ? getResource(accountUuid, d.eipId) : null;
+  if (eip && eip.data.associatedWith === r.id) {
+    d.publicIp = String(eip.data.publicIp);
+  } else if (d.autoAssignPublicIp) {
+    delete d.eipId;
     d.publicIp = randomPublicIp(accountUuid);
     d.ipHourlyRate = publicIpRate(r.region);
     d.ipMeterId = `${r.id}#ipv4#${now}#${randomBytes(6).toString("hex")}`;
@@ -263,7 +269,69 @@ function startMeters(accountUuid: string, r: Resource<InstanceData>, now: number
 function stopInstanceMeters(accountUuid: string, r: Resource<InstanceData>, now: number) {
   stopMeter(accountUuid, r.data.computeMeterId, now);
   stopMeter(accountUuid, r.data.ipMeterId, now);
-  r.data.publicIp = null;
+  delete r.data.ipMeterId;
+  // An Elastic IP stays with a stopped instance; an auto-assigned address is released.
+  if (!r.data.eipId) r.data.publicIp = null;
+}
+
+function saveEip(accountUuid: string, eip: VpcResource, associatedWith: string | null) {
+  db.prepare("UPDATE vpc_resources SET state = ?, data = ? WHERE account_id = ? AND id = ?").run(
+    associatedWith ? "associated" : "unassociated",
+    JSON.stringify({ ...eip.data, associatedWith, associatedType: associatedWith ? "instance" : null }),
+    accountUuid,
+    eip.id,
+  );
+}
+
+function releaseEip(accountUuid: string, r: Resource<InstanceData>) {
+  const eip = r.data.eipId ? getResource(accountUuid, r.data.eipId) : null;
+  if (eip && eip.data.associatedWith === r.id) saveEip(accountUuid, eip, null);
+  delete r.data.eipId;
+}
+
+/** Associate an Elastic IP with an instance in the same Region (EC2 → Elastic IPs → Associate). */
+export function associateAddress(account: Account, eipId: string, instanceId: string): void {
+  settle(account.id);
+  transaction(() => {
+    const eip = getResource(account.id, eipId);
+    if (!eip || eip.type !== "eip") fail("eip", "Elastic IP address not found.");
+    if (eip.data.associatedWith) fail("eip", `This address is already associated with ${String(eip.data.associatedWith)}. Disassociate it first.`);
+    const r = get<InstanceData>(account.id, instanceId, "instance");
+    if (!r || r.region !== eip.region) fail("instanceId", "Choose an instance in this Region.");
+    if (["shutting-down", "terminated"].includes(r.state)) fail("instanceId", `Instance ${instanceId} is ${r.state}.`);
+    if (r.data.eipId) fail("instanceId", `Instance ${instanceId} already has Elastic IP ${r.data.eipId}. Disassociate it first.`);
+    const now = Date.now();
+    stopMeter(account.id, r.data.ipMeterId, now);
+    delete r.data.ipMeterId;
+    r.data.ipHourlyRate = 0;
+    r.data.eipId = eip.id;
+    r.data.publicIp = String(eip.data.publicIp);
+    save(account.id, r);
+    saveEip(account.id, eip, r.id);
+    addNotification(account.id, "ec2", `Associated Elastic IP ${String(eip.data.publicIp)} with instance ${r.id}.`);
+  });
+}
+
+/** Disassociate an Elastic IP from its instance. A running instance with auto-assign gets a new public IP. */
+export function disassociateAddress(account: Account, eipId: string): void {
+  settle(account.id);
+  transaction(() => {
+    const eip = getResource(account.id, eipId);
+    if (!eip || eip.type !== "eip") fail("eip", "Elastic IP address not found.");
+    const r = eip.data.associatedWith ? get<InstanceData>(account.id, String(eip.data.associatedWith), "instance") : null;
+    if (!r) fail("eip", "This address isn't associated with an instance.");
+    releaseEip(account.id, r);
+    r.data.publicIp = null;
+    if (r.data.autoAssignPublicIp && ["pending", "running"].includes(r.state)) {
+      const now = Date.now();
+      r.data.publicIp = randomPublicIp(account.id);
+      r.data.ipHourlyRate = publicIpRate(r.region);
+      r.data.ipMeterId = `${r.id}#ipv4#${now}#${randomBytes(6).toString("hex")}`;
+      meter(account.id, r.data.ipMeterId, "Virtual Private Cloud", "Public IPv4 address", r.name || r.id, r.region, r.data.ipHourlyRate, now);
+    }
+    save(account.id, r);
+    addNotification(account.id, "ec2", `Disassociated Elastic IP ${String(eip.data.publicIp)} from instance ${r.id}.`);
+  });
 }
 
 function networkResource(accountUuid: string, region: string, id: string, type: string): VpcResource | null {
@@ -476,6 +544,8 @@ export function changeInstanceState(account: Account, ids: string[], action: Ins
         r.state = action === "stop" ? "stopping" : "shutting-down";
         stopInstanceMeters(account.id, r, now);
         if (action === "terminate") {
+          releaseEip(account.id, r);
+          r.data.publicIp = null;
           const volume = get<VolumeData>(account.id, r.data.rootVolumeId, "volume");
           if (volume) {
             if (volume.data.deleteOnTermination) {
@@ -666,6 +736,7 @@ function instanceView(account: Account, r: Resource<InstanceData>): InstanceView
     privateIp: d.privateIp,
     privateDns: privateDnsName(d.privateIp, r.region),
     publicIp: d.publicIp,
+    elasticIpId: d.eipId ?? null,
     publicDns: d.publicIp ? publicDnsName(d.publicIp, r.region) : null,
     autoAssignPublicIp: d.autoAssignPublicIp,
     keyName: d.keyName || null,
