@@ -42,7 +42,7 @@ function harness() {
       modifyCluster, clusterStatus, setNodeGroup, nodeGroupStatus, recover, deleteCluster,
       applyAddons, deleteNodeGroup, kubeconfig, work, createServer, webhookConfig, tokenReview };`, context);
   const agent = context.agent as {
-    tokenReview: (req: unknown, res: unknown, id: string) => Promise<void>;
+    tokenReview: (req: unknown, res: unknown, id: string, pathSecret?: string) => Promise<void>;
     createServer: (...args: unknown[]) => Promise<void>;
     webhookConfig: (id: string) => string;
     createNode: (...args: unknown[]) => Promise<void>;
