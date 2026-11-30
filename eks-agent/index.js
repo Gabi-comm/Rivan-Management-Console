@@ -1,6 +1,6 @@
 // Rivan EKS agent
 //
-// Rivan Console ──HTTP + 60-second JWT──> this service ──Docker API──> k3s containers
+// Rivan Console â”€â”€HTTP + 60-second JWTâ”€â”€> this service â”€â”€Docker APIâ”€â”€> k3s containers
 //
 // Every EKS cluster is a k3s *server* container (rivaneks-<id>) that runs only the control
 // plane (--disable-agent), so `kubectl get nodes` shows just the node-group nodes, like EKS.
@@ -8,14 +8,14 @@
 // the RivanShell network, so a cluster is reachable at https://rivaneks-<id>:6443 from there.
 //
 // Security notes:
-//  • This service mounts /var/run/docker.sock (root-equivalent on the VM). It is internal
+//  â€¢ This service mounts /var/run/docker.sock (root-equivalent on the VM). It is internal
 //    only: Nginx never routes to it, and every request needs a token signed with
 //    SESSION_SECRET for audience "eks-agent".
-//  • Containers run under the Sysbox runtime, never --privileged. Only when Sysbox is absent
+//  â€¢ Containers run under the Sysbox runtime, never --privileged. Only when Sysbox is absent
 //    AND EKS_ALLOW_PRIVILEGED=1 does the agent fall back to --privileged (trusted lab only).
 //    With neither, it refuses to create anything.
-//  • Pod Security Admission "baseline" is enforced cluster-wide (kube-system exempt).
-//  • Images, flags and limits are fixed here. User input is limited to validated identifiers
+//  â€¢ Pod Security Admission "baseline" is enforced cluster-wide (kube-system exempt).
+//  â€¢ Images, flags and limits are fixed here. User input is limited to validated identifiers
 //    and numbers; nothing user-supplied reaches a shell unquoted.
 
 import http from "node:http";
@@ -24,7 +24,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { PassThrough } from "node:stream";
 import Docker from "dockerode";
-import { jwtVerify } from "jose";
+import { jwtVerify, SignJWT } from "jose";
 
 const PORT = Number(process.env.PORT || 4200);
 const DATA_DIR = process.env.DATA_DIR || "/data";
@@ -127,6 +127,11 @@ async function requireRuntime() {
 async function ensureNetwork() {
   const nets = await docker.listNetworks({ filters: { name: [NETWORK] } });
   if (!nets.some((n) => n.Name === NETWORK)) await docker.createNetwork({ Name: NETWORK, Driver: "bridge" });
+  if (process.env.HOSTNAME) {
+    const network = docker.getNetwork(NETWORK);
+    const self = await docker.getContainer(process.env.HOSTNAME).inspect();
+    if (!self.NetworkSettings.Networks[NETWORK]) await network.connect({ Container: self.Id, EndpointConfig: { Aliases: ["eks-auth"] } });
+  }
 }
 
 async function ensureImage(image) {
@@ -293,6 +298,9 @@ async function createServer(spec, runtime, hostPort) {
       "--disable=servicelb",
       "--write-kubeconfig-mode=600",
       "--kube-apiserver-arg=admission-control-config-file=/etc/rancher/k3s/psa.yaml",
+      "--kube-apiserver-arg=authentication-token-webhook-config-file=/etc/rancher/k3s/token-webhook.yaml",
+      "--kube-apiserver-arg=authentication-token-webhook-cache-ttl=0s",
+      "--kube-apiserver-arg=authentication-token-webhook-version=v1beta1",
       ...sans,
     ],
     Env: [`K3S_TOKEN=${spec.token}`],
@@ -306,6 +314,7 @@ async function createServer(spec, runtime, hostPort) {
   });
   // The PSA config goes in read-only (mode 0444) before the server starts.
   await container.putArchive(tarOfFile("etc/rancher/k3s/psa.yaml", PSA_FILE), { path: "/" });
+  await container.putArchive(tarOfFile("etc/rancher/k3s/token-webhook.yaml", webhookConfig(spec.id), 0o600), { path: "/" });
   await container.start();
   return container;
 }
@@ -695,7 +704,9 @@ async function sampleMetrics() {
     const list = await docker.listContainers({ filters: { label: ["rivan.role=eks", "rivan.eks.kind=node"] } });
     for (const c of list) {
       const name = c.Names[0].replace(/^\//, "");
-      const st = await docker.getContainer(c.Id).stats({ stream: false });
+      const st = await docker.getContainer(c.Id).stats({ stream: false }).catch(() => null);
+      // A node that is stopping or being removed reports stats without CPU data; skip it this round.
+      if (!st?.cpu_stats?.cpu_usage) continue;
       const cpuDelta = st.cpu_stats.cpu_usage.total_usage - (st.precpu_stats.cpu_usage?.total_usage ?? 0);
       const sysDelta = (st.cpu_stats.system_cpu_usage ?? 0) - (st.precpu_stats.system_cpu_usage ?? 0);
       const cpus = st.cpu_stats.online_cpus || 1;
@@ -715,6 +726,51 @@ async function sampleMetrics() {
 setInterval(sampleMetrics, 60_000);
 setTimeout(sampleMetrics, 5_000);
 
+// Auth transport: per-cluster HMAC bearer (never the session secret) inside the k3s
+// kubeconfig, then a short-lived cluster-bound JWT from agent to web on Compose network.
+const webhookBearer = (id) => crypto.createHmac("sha256", secretValue).update(`eks-token-review:${id}`).digest("base64url");
+// The secret also goes in the URL path: Kubernetes' client won't send the bearer token over plain HTTP.
+function webhookConfig(id) {
+  return JSON.stringify({ apiVersion: "v1", kind: "Config", clusters: [{ name: "rivan", cluster: { server: `http://eks-auth:4200/token-review/${id}/${webhookBearer(id)}` } }],
+    users: [{ name: "rivan", user: { token: webhookBearer(id) } }], contexts: [{ name: "rivan", context: { cluster: "rivan", user: "rivan" } }], "current-context": "rivan" });
+}
+const sameSecret = (a, b) => { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && crypto.timingSafeEqual(x, y); };
+async function tokenReview(req, res, id, pathSecret) {
+  checkId(id);
+  const expected = webhookBearer(id);
+  const header = String(req.headers.authorization ?? "");
+  if (!sameSecret(header, `Bearer ${expected}`) && !(pathSecret && sameSecret(pathSecret, expected))) {
+    log("token-review rejected", id, `header=${header ? "present" : "none"} path=${pathSecret ? "present" : "none"}`);
+    return send(res, 401, { error: "unauthorized" });
+  }
+  const review = await body(req);
+  const jwt = await new SignJWT({ clusterId: id }).setProtectedHeader({ alg: "HS256" }).setIssuer("rivan-eks-agent").setSubject("rivan-eks-agent").setAudience("eks-token-review").setIssuedAt().setExpirationTime("60s").sign(secret);
+  const response = await fetch(`${process.env.EKS_WEB_URL || "http://web:3000"}/api/eks/token-review`, {
+    method: "POST", headers: { authorization: `Bearer ${jwt}`, "content-type": "application/json" }, body: JSON.stringify(review), signal: AbortSignal.timeout(15000),
+  });
+  if (!response.ok) throw new Error("token verification unavailable");
+  const result = await response.json();
+  if (result.review?.status?.authenticated && result.bindings?.length) {
+    const container = docker.getContainer(serverName(id));
+    // Content-addressed grant groups make old bindings inert after revocation. Never delete
+    // and recreate all bindings during authentication: concurrent requests would race.
+    const items = result.bindings.map((b) => ({ apiVersion: "rbac.authorization.k8s.io/v1", kind: b.namespace ? "RoleBinding" : "ClusterRoleBinding",
+      metadata: { name: `rivan-${b.group.split(":").at(-1)}`, ...(b.namespace ? { namespace: b.namespace } : {}), labels: { "rivan.eks.access": "true" } },
+      roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "ClusterRole", name: b.role }, subjects: [{ kind: "Group", apiGroup: "rbac.authorization.k8s.io", name: b.group }] }));
+    // A per-request file avoids overlapping putArchive writes across authentications.
+    // Extract straight into the existing /tmp (no "tmp/" entry that would reset its permissions).
+    // Under Sysbox, archive files appear owned by an unmapped user, so the file must be world-readable
+    // for kubectl (container root) to open it. It holds only RBAC bindings, no secrets.
+    const name = `eks-access-${crypto.randomUUID()}.json`, file = `tmp/${name}`;
+    await container.putArchive(tarOfFile(name, JSON.stringify({ apiVersion: "v1", kind: "List", items }), 0o644), { path: "/tmp" });
+    try {
+      const applied = await kubectl(container, ["apply", "-f", `/${file}`]);
+      if (applied.exitCode !== 0) throw new Error(`access bindings unavailable: ${(applied.stderr || applied.stdout || "").trim().slice(0, 300)}`);
+    } finally { await run(container, ["rm", "-f", `/${file}`]).catch(() => {}); }
+  }
+  return send(res, 200, result.review);
+}
+
 // ---------------- HTTP ----------------
 
 async function body(req) {
@@ -732,6 +788,8 @@ const send = (res, code, data) => res.writeHead(code, { "Content-Type": "applica
 
 async function route(req, res) {
   const url = new URL(req.url, "http://agent");
+  const webhook = /^\/token-review\/([a-z][a-z0-9]{3,30})(?:\/([A-Za-z0-9_-]{20,100}))?$/.exec(url.pathname);
+  if (webhook && req.method === "POST") return tokenReview(req, res, webhook[1], webhook[2]);
   if (url.pathname === "/healthz") {
     await docker.ping();
     return send(res, 200, { ok: true });
@@ -838,6 +896,7 @@ async function route(req, res) {
 
 // Resume durable intents after an agent restart. Existing containers are adopted.
 async function recover() {
+  await ensureNetwork();
   for (const file of fs.readdirSync(path.join(DATA_DIR, "clusters"))) {
     if (!file.endsWith(".json")) continue;
     const id = file.slice(0, -5);
@@ -863,7 +922,7 @@ http
       if (res.headersSent || res.destroyed) { res.destroy(err); return; }
       if (err instanceof BadRequest || err instanceof SyntaxError) return send(res, 400, { error: err.message });
       if (err instanceof Conflict) return send(res, 409, { error: err.message });
-      log("error", req.method, req.url, err.message);
+      log("error", req.method, String(req.url).replace(/^(\/token-review\/[^/]+)\/.*/, "$1/<redacted>"), err.message);
       send(res, 500, { error: err.message });
     });
   })

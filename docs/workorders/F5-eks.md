@@ -112,3 +112,59 @@ Checks on this Windows machine (no Docker): `npx tsc --noEmit`, `npx eslint`, `n
 - Stale node containers after an agent restart are re-adopted by Docker labels, but an in-flight create/scale is lost; the console shows the state the agent reports.
 - The agent does not enforce account limits itself (the console does); per-node CPU limit is capped at `EKS_NODE_MAX_CPUS` (default 2).
 - Small edits outside the backend files: `lib/pricing.ts`, `lib/services.ts`, `lib/vpc-store.ts`, `app/console/billing/page.tsx` (EKS link), `components/console/ServiceIcon.tsx` (EKS icon).
+
+
+## F5.2 implementation status
+
+Implemented the Host-routed EKS REST JSON API on the existing nginx :9000 listener,
+SigV4 service `eks` with the shared account access keys, and the cluster/nodegroup,
+update, add-on/version, ARN-tagging and access-entry/policy operations in this work order.
+`lib/eks-rest.ts` adapts AWS wire shapes and timestamps to the existing `eks-store`;
+`lib/s3-sigv4.ts` now accepts service/body-hash options while retaining S3 defaults.
+
+`lib/eks-types.ts` adds the shared access-entry/policy contract and route constants.
+Session routes under `/api/eks/clusters/[name]/access-entries` support the console
+Access tab. The UI owner should provide entry create/describe/delete, policy
+associate/disassociate and cluster/namespace scopes, and replace the old
+"Coming in F5.2" CLI hint. No UI files belong to this backend implementation.
+
+RivanShell gets `AWS_ENDPOINT_URL_EKS` and an EKS host-gateway alias. Real awscli v1
+`update-kubeconfig` and `get-token` were executed against the local REST harness;
+the generated kubeconfig uses the AWS exec provider, and the actual CLI token was
+accepted by the local verifier. The optional boto3 smoke exercises every requested
+operation with botocore's real serializers, including encoded principal/policy ARNs,
+partial node scaling, update tracking, add-on versions, tags and deletion.
+
+The agent installs a token webhook kubeconfig and cache-ttl=0s on new/recreated k3s
+servers. Per-cluster HMAC bearer authentication protects the shell-network hop;
+a cluster-bound 60-second JWT protects the agent-to-web TokenReview hop. The web
+verifier validates the presigned STS signature offline, signed cluster name, token
+age (EKS 15-minute validity), active access key, owning account and current access
+entry. The agent applies policy-specific ClusterRoleBindings/RoleBindings before
+returning identity; grant groups change with entry ID/policy/scope so revoked
+bindings become inert. Creator bootstrap can be disabled; legacy rows migrate once.
+The existing certificate kubeconfig path remains intact. Newly created clusters
+persist their public hostname so DescribeCluster endpoints match the TLS SAN.
+
+Local verification: TypeScript, ESLint, full Vitest (286 tests, including optional
+real AWS clients), Next production build and agent JavaScript syntax checks pass.
+Re-run the real-client smoke with pip-installed boto3/awscli and
+`EKS_AWSCLI_TEST=1 npx vitest run lib/eks-rest.test.ts` (PowerShell: set the environment
+variable separately). The test uses temporary SQLite data, mocked agent and a real
+local HTTP listener; no production credentials or Docker daemon are used.
+
+**VM still required:** webhook k3s flags/config compatibility, `eks-auth` network
+alias/DNS, both authenticated transport hops, kubectl exec token reuse beyond one
+minute, all four Kubernetes RBAC policies in cluster and namespace scopes, immediate
+new-request denial after grant/key removal, and restart/recreate behavior. Existing
+Wave 1 containers require one explicit authenticated `POST /clusters/<id>/modify {}`
+(or a public/private endpoint-mode change) to gain webhook args; data volumes and
+nodes remain. No automatic recreation runs during agent restart. See INSTALL.md for
+the deployment and VM acceptance sequence.
+
+Current explicit limits: namespace scopes accept existing exact names (wildcards are
+rejected); custom publicAccessCidrs are rejected; named IAM principal entries cannot
+authenticate until Rivan supplies keys for those principals. Old revoked RBAC binding
+objects can remain inert until cluster deletion. Existing long-lived Kubernetes
+streams are not killed on revocation. Docker/RivanShell builds and live k3s execution
+could not be run on this Windows host.

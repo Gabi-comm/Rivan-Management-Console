@@ -65,6 +65,7 @@ services:
     environment:
       SESSION_SECRET: ${SESSION_SECRET}
       EKS_NETWORK: rivanshell-net
+      EKS_WEB_URL: http://web:3000
       EKS_PUBLIC_PORTS: "21000-21099"
       EKS_PUBLIC_HOST: ${EKS_PUBLIC_HOST:-}
       EKS_ALLOW_PRIVILEGED: ${EKS_ALLOW_PRIVILEGED:-0}

@@ -23,6 +23,7 @@ export type EksAddonName = "vpc-cni" | "coredns" | "kube-proxy" | "metrics-serve
 export type EksAddonStatus = "ACTIVE" | "CREATING" | "DELETING" | "DEGRADED";
 
 export type EksAddon = {
+  tags?: EksTag[];
   name: EksAddonName;
   version: string;
   status: EksAddonStatus;
@@ -122,6 +123,7 @@ export type EksCluster = {
   /** Cluster control plane price per hour (USD). */
   hourlyRate: number;
   simulated: boolean;
+  accessConfig?: { authenticationMode: "API" | "API_AND_CONFIG_MAP"; bootstrapClusterCreatorAdminPermissions: boolean };
 };
 
 export type EksScaling = { minSize: number; maxSize: number; desiredSize: number };
@@ -186,6 +188,7 @@ export type EksMetrics = Record<string, EksMetricPoint[]>;
 // ---------------- Request bodies ----------------
 
 export type EksCreateClusterInput = {
+  accessConfig?: { authenticationMode?: "API" | "API_AND_CONFIG_MAP"; bootstrapClusterCreatorAdminPermissions?: boolean };
   name: string;
   /** Kubernetes version, e.g. "1.33". Defaults to the catalog default. */
   version?: string;
@@ -270,4 +273,21 @@ export const EKS_ROUTES = {
   metrics: (name: string, minutes = 180) => `/api/eks/clusters/${encodeURIComponent(name)}/metrics?minutes=${minutes}`,
   addons: (name: string) => `/api/eks/clusters/${encodeURIComponent(name)}/addons`,
   addon: (name: string, addon: string) => `/api/eks/clusters/${encodeURIComponent(name)}/addons/${encodeURIComponent(addon)}`,
+} as const;
+
+// EKS access API. Times use milliseconds in the console and Unix seconds on AWS REST.
+export type EksAccessScope = { type: "cluster" | "namespace"; namespaces?: string[] };
+export type EksAssociatedAccessPolicy = { policyArn: string; accessScope: EksAccessScope; associatedAt: number; modifiedAt: number };
+export type EksAccessEntry = {
+  principalArn: string; accessEntryArn: string; clusterName: string; username: string;
+  kubernetesGroups: string[]; type: "STANDARD"; tags: Record<string, string>;
+  createdAt: number; modifiedAt: number; associatedAccessPolicies: EksAssociatedAccessPolicy[];
+};
+export type EksCreateAccessEntryInput = { principalArn: string; username?: string; kubernetesGroups?: string[]; type?: "STANDARD"; tags?: Record<string, string> };
+export type EksAccessEntriesResponse = { accessEntries: EksAccessEntry[] };
+export const EKS_ACCESS_POLICIES = ["AmazonEKSClusterAdminPolicy", "AmazonEKSAdminPolicy", "AmazonEKSEditPolicy", "AmazonEKSViewPolicy"].map((name) => ({ name, arn: `arn:aws:eks::aws:cluster-access-policy/${name}` }));
+export const EKS_ACCESS_ROUTES = {
+  entries: (name: string) => `/api/eks/clusters/${encodeURIComponent(name)}/access-entries`,
+  entry: (name: string, principal: string) => `/api/eks/clusters/${encodeURIComponent(name)}/access-entries/${encodeURIComponent(principal)}`,
+  policies: (name: string, principal: string) => `/api/eks/clusters/${encodeURIComponent(name)}/access-entries/${encodeURIComponent(principal)}/policies`,
 } as const;

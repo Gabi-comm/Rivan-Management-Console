@@ -1,5 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import * as fs from "node:fs";
+import * as crypto from "node:crypto";
+import { SignJWT } from "jose";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createContext, runInContext } from "node:vm";
@@ -26,9 +28,10 @@ function harness() {
     createContainer: vi.fn().mockResolvedValue(container),
   };
   const command = vi.fn().mockResolvedValue({ exitCode: 0, stdout: '{"items":[]}', stderr: "" });
+  const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ review: { status: { authenticated: false } }, bindings: [] }) });
   const context = createContext({
-    fs: { ...fs }, path: { join }, crypto: {}, PassThrough: class {},
-    Docker: function () { return docker; }, Buffer, TextEncoder, URL,
+    fs: { ...fs }, path: { join }, crypto, PassThrough: class {},
+    Docker: function () { return docker; }, Buffer, TextEncoder, URL, AbortSignal, SignJWT, fetch: fetchMock,
     process: { env: { SESSION_SECRET: "test-agent-secret-123456", DATA_DIR: directory } },
     console: { log: vi.fn() }, setTimeout: vi.fn(), setInterval: vi.fn(), command,
   });
@@ -37,8 +40,11 @@ function harness() {
   runInContext(source + `\nrun = command; recovering = false;
     globalThis.agent = { createNode, pickPort, removeContainerAndVolume, saveSpec, loadSpec,
       modifyCluster, clusterStatus, setNodeGroup, nodeGroupStatus, recover, deleteCluster,
-      applyAddons, deleteNodeGroup, kubeconfig, work };`, context);
+      applyAddons, deleteNodeGroup, kubeconfig, work, createServer, webhookConfig, tokenReview };`, context);
   const agent = context.agent as {
+    tokenReview: (req: unknown, res: unknown, id: string, pathSecret?: string) => Promise<void>;
+    createServer: (...args: unknown[]) => Promise<void>;
+    webhookConfig: (id: string) => string;
     createNode: (...args: unknown[]) => Promise<void>;
     pickPort: (preferred?: number) => Promise<number>;
     removeContainerAndVolume: (name: string) => Promise<void>;
@@ -55,7 +61,7 @@ function harness() {
     kubeconfig: (id: string, server: string, context: string) => Promise<string>;
     work: Map<string, { phase: string }>;
   };
-  return { agent, docker, container, volume, command };
+  return { agent, docker, container, volume, command, fetchMock };
 }
 // Keep the real filesystem scoped to each temporary data directory.
 const spec = { id: "c1234", version: "1.33", sans: [], public: false, token: "test", addons: {}, groups: {} };
@@ -157,4 +163,56 @@ describe("EKS agent lifecycle regression checks", () => {
     await h.agent.deleteCluster(spec.id);
     expect(() => h.agent.loadSpec(spec.id)).toThrow("not found");
   });
+});
+
+it("configures a cluster-bound token webhook without replacing client certificate kubeconfig", async () => {
+  const h = harness();
+  await h.agent.createServer(spec, "sysbox", null);
+  expect(h.docker.createContainer).toHaveBeenCalledWith(expect.objectContaining({ Cmd: expect.arrayContaining([
+    "--kube-apiserver-arg=authentication-token-webhook-config-file=/etc/rancher/k3s/token-webhook.yaml",
+    "--kube-apiserver-arg=authentication-token-webhook-cache-ttl=0s",
+  ]) }));
+  const config = JSON.parse(h.agent.webhookConfig(spec.id));
+  expect(config.clusters[0].cluster.server).toBe(`http://eks-auth:4200/token-review/c1234/${config.users[0].user.token}`);
+  expect(config.users[0].user.token).not.toContain("test-agent-secret");
+  expect(config.users[0].user.token).not.toBe(JSON.parse(h.agent.webhookConfig("c5678")).users[0].user.token);
+});
+
+it("rejects unauthenticated webhook callers before forwarding tokens or touching Docker", async () => {
+  const h = harness();
+  const res = { writeHead: vi.fn(), end: vi.fn() }; res.writeHead.mockReturnValue(res);
+  await h.agent.tokenReview({ headers: { authorization: "Bearer wrong" } }, res, "c1234");
+  expect(res.writeHead).toHaveBeenCalledWith(401, expect.anything());
+  expect(h.fetchMock).not.toHaveBeenCalled(); expect(h.container.putArchive).not.toHaveBeenCalled();
+  const res2 = { writeHead: vi.fn(), end: vi.fn() }; res2.writeHead.mockReturnValue(res2);
+  await h.agent.tokenReview({ headers: {} }, res2, "c1234", "x".repeat(43));
+  expect(res2.writeHead).toHaveBeenCalledWith(401, expect.anything());
+  const other = JSON.parse(h.agent.webhookConfig("c5678")).users[0].user.token;
+  const res3 = { writeHead: vi.fn(), end: vi.fn() }; res3.writeHead.mockReturnValue(res3);
+  await h.agent.tokenReview({ headers: {} }, res3, "c1234", other);
+  expect(res3.writeHead).toHaveBeenCalledWith(401, expect.anything());
+});
+it("accepts the cluster secret from the webhook URL path, since k3s sends no bearer header over HTTP", async () => {
+  const h = harness();
+  h.fetchMock.mockResolvedValue({ ok: true, json: async () => ({ review: { status: { authenticated: false } }, bindings: [] }) });
+  const secret = JSON.parse(h.agent.webhookConfig("c1234")).users[0].user.token;
+  const req = { headers: {}, async *[Symbol.asyncIterator]() { yield Buffer.from('{"kind":"TokenReview","spec":{"token":"t"}}'); } };
+  const res = { writeHead: vi.fn(), end: vi.fn() }; res.writeHead.mockReturnValue(res);
+  await h.agent.tokenReview(req, res, "c1234", secret);
+  expect(res.writeHead).toHaveBeenCalledWith(200, expect.anything());
+  expect(h.fetchMock).toHaveBeenCalled();
+});
+it("forwards only authenticated cluster-bound reviews and installs scoped RBAC before returning identity", async () => {
+  const h = harness();
+  h.fetchMock.mockResolvedValue({ ok: true, json: async () => ({ review: { status: { authenticated: true, user: { username: "viewer", groups: ["rivan:eks:abcd"] } } }, bindings: [{ group: "rivan:eks:abcd", role: "view", namespace: "demo" }] }) });
+  const config = JSON.parse(h.agent.webhookConfig("c1234"));
+  const req = { headers: { authorization: `Bearer ${config.users[0].user.token}` }, async *[Symbol.asyncIterator]() { yield Buffer.from('{"kind":"TokenReview","spec":{"token":"test"}}'); } };
+  const res = { writeHead: vi.fn(), end: vi.fn() }; res.writeHead.mockReturnValue(res);
+  await h.agent.tokenReview(req, res, "c1234");
+  expect(h.fetchMock.mock.calls[0][0]).toBe("http://web:3000/api/eks/token-review");
+  expect(h.fetchMock.mock.calls[0][1].headers.authorization).toMatch(/^Bearer ey/);
+  const archive = h.container.putArchive.mock.calls[0][0].toString();
+  expect(archive).toContain('"kind":"RoleBinding"'); expect(archive).toContain('"namespace":"demo"'); expect(archive).toContain('"name":"view"');
+  expect(h.command.mock.calls.some((c) => c[1].includes("apply"))).toBe(true);
+  expect(JSON.parse(res.end.mock.calls[0][0]).status.authenticated).toBe(true);
 });

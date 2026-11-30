@@ -190,7 +190,7 @@ function parseCredential(value: string): Credential {
   return { accessKeyId, date, region, service, terminator };
 }
 
-function checkScope(cred: Credential, amzDate: string) {
+function checkScope(cred: Credential, amzDate: string, service = "s3") {
   if (!/^\d{8}$/.test(cred.date) || cred.date !== amzDate.slice(0, 8))
     throw new S3RestError(
       "AuthorizationHeaderMalformed",
@@ -199,10 +199,10 @@ function checkScope(cred: Credential, amzDate: string) {
     );
   if (!/^[a-z0-9-]{1,32}$/.test(cred.region))
     throw new S3RestError("AuthorizationHeaderMalformed", "The authorization header is malformed; the region is invalid.", 400);
-  if (cred.service !== "s3")
+  if (cred.service !== service)
     throw new S3RestError(
       "AuthorizationHeaderMalformed",
-      `The authorization header is malformed; incorrect service "${cred.service}". This endpoint belongs to "s3".`,
+      `The authorization header is malformed; incorrect service "${cred.service}". This endpoint belongs to "${service}".`,
       400,
     );
   if (cred.terminator !== "aws4_request")
@@ -233,6 +233,9 @@ export function verifySigV4(
   req: RawRequest,
   now = Date.now(),
   resolve: typeof resolveAccessKey = resolveAccessKey,
+  service = "s3",
+  payloadHashOverride?: string,
+  presignLifetimeSeconds?: number,
 ): SigV4Auth {
   const pairs = parseQuery(req.rawQuery);
   const query = new Map(pairs);
@@ -269,14 +272,14 @@ export function verifySigV4(
     }
     if (!Number.isFinite(amzDateMs(amzDate)))
       throw new S3RestError("AccessDenied", "AWS authentication requires a valid Date or x-amz-date header", 403);
-    checkScope(cred, amzDate);
+    checkScope(cred, amzDate, service);
     if (Math.abs(now - amzDateMs(amzDate)) > MAX_SKEW_MS)
       throw new S3RestError("RequestTimeTooSkewed", "The difference between the request time and the current time is too large.", 403, {
         RequestTime: amzDate,
         ServerTime: new Date(now).toISOString(),
         MaxAllowedSkewMilliseconds: String(MAX_SKEW_MS),
       });
-    payload = payloadMode(req.headers["x-amz-content-sha256"], false);
+    payload = payloadMode(req.headers["x-amz-content-sha256"] ?? payloadHashOverride, false);
   } else {
     if (query.get("X-Amz-Algorithm") !== ALGORITHM)
       throw new S3RestError("AuthorizationQueryParametersError", "X-Amz-Algorithm only supports \"AWS4-HMAC-SHA256\"", 400);
@@ -299,15 +302,15 @@ export function verifySigV4(
       throw new S3RestError("AuthorizationQueryParametersError", "X-Amz-Expires should be a number", 400);
     if (expires > MAX_PRESIGN_SECONDS)
       throw new S3RestError("AuthorizationQueryParametersError", "X-Amz-Expires must be less than a week (in seconds) that is 604800", 400);
-    checkScope(cred, amzDate);
+    checkScope(cred, amzDate, service);
     if (issued - now > MAX_SKEW_MS) throw new S3RestError("AccessDenied", "Request is not valid yet", 403);
-    if (now > issued + expires * 1000)
+    if (now > issued + (presignLifetimeSeconds ?? expires) * 1000)
       throw new S3RestError("AccessDenied", "Request has expired", 403, {
         "X-Amz-Expires": String(expires),
         Expires: new Date(issued + expires * 1000).toISOString(),
         ServerTime: new Date(now).toISOString(),
       });
-    payload = payloadMode(query.get("X-Amz-Content-Sha256") ?? undefined, true);
+    payload = payloadMode(query.get("X-Amz-Content-Sha256") ?? payloadHashOverride, true);
   }
   if (!signedHeaders.includes("host"))
     throw new S3RestError("AuthorizationHeaderMalformed", "The authorization header is malformed; SignedHeaders must include host.", 400);
@@ -316,14 +319,14 @@ export function verifySigV4(
       throw new S3RestError("AuthorizationHeaderMalformed", "The authorization header is malformed; invalid SignedHeaders.", 400);
 
   const key = lookup(cred.accessKeyId, resolve);
-  const scope = `${cred.date}/${cred.region}/s3/aws4_request`;
-  const kSigning = signingKey(key.secretAccessKey, cred.date, cred.region);
+  const scope = `${cred.date}/${cred.region}/${service}/aws4_request`;
+  const kSigning = signingKey(key.secretAccessKey, cred.date, cred.region, service);
   const queryString = canonicalQuery(pairs, presigned ? "X-Amz-Signature" : undefined);
   const payloadHash = authorization
-    ? req.headers["x-amz-content-sha256"]!
-    : (query.get("X-Amz-Content-Sha256") ?? "UNSIGNED-PAYLOAD");
+    ? (req.headers["x-amz-content-sha256"] ?? payloadHashOverride)!
+    : (query.get("X-Amz-Content-Sha256") ?? payloadHashOverride ?? "UNSIGNED-PAYLOAD");
   let lastCanonical = "";
-  for (const uri of canonicalUris(req.rawPath)) {
+  for (const uri of service === "s3" ? canonicalUris(req.rawPath) : [awsEncode(req.rawPath || "/", true)]) {
     lastCanonical = canonicalRequest(req.method, uri, queryString, req.headers, signedHeaders, payloadHash);
     const expected = createHmac("sha256", kSigning)
       .update(stringToSign(amzDate, scope, lastCanonical))

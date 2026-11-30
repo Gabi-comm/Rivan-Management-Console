@@ -1,5 +1,5 @@
 import "server-only";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { addNotification } from "./console-data";
 import { db } from "./db";
 import {
@@ -7,6 +7,8 @@ import {
   findVersion, labMemoryMb, nextVersion, nodeTypeInfo, versionInfo,
 } from "./eks-catalog";
 import { EKS_SIMULATED, EksAgentError, eksAgent } from "./eks-agent";
+import { EKS_ACCESS_POLICIES } from "./eks-types";
+import type { EksAccessEntry, EksCreateAccessEntryInput, EksAccessScope } from "./eks-types";
 import type {
   EksAddon, EksAddonName, EksAvailability, EksCatalog, EksCluster, EksClusterStatus, EksCreateClusterInput,
   EksCreateNodeGroupInput, EksEndpointAccess, EksLimits, EksMetrics, EksNode, EksNodeGroup, EksNodegroupStatus,
@@ -318,7 +320,7 @@ function toCluster(account: Account, c: VpcResource, ctx: ViewContext, groups: V
   const publicPort = (d.hostPort as number | null) ?? null;
   const publicUrl = d.simulated
     ? `https://${c.id}.gr7.${c.region}.eks.rivan.internal`
-    : publicPort ? `https://${ctx.publicHost}:${publicPort}` : null;
+    : publicPort ? `https://${String(d.publicHost || ctx.publicHost)}:${publicPort}` : null;
   const wantsPublic = access !== "private";
   return {
     name: c.name,
@@ -346,6 +348,7 @@ function toCluster(account: Account, c: VpcResource, ctx: ViewContext, groups: V
     failureMessage: (d.failure as string | null) ?? null,
     hourlyRate: clusterRate(d.supportType as EksSupportType, c.region),
     simulated: !!d.simulated,
+    accessConfig: accessConfig(c),
   };
 }
 
@@ -573,6 +576,7 @@ async function createClusterImpl(account: Account, region: string, input: EksCre
   }
   await requireAvailable();
 
+  if (input.accessConfig && (input.accessConfig.authenticationMode && !["API", "API_AND_CONFIG_MAP"].includes(input.accessConfig.authenticationMode) || input.accessConfig.bootstrapClusterCreatorAdminPermissions !== undefined && typeof input.accessConfig.bootstrapClusterCreatorAdminPermissions !== "boolean")) throw invalid({ accessConfig: "Invalid authentication mode or bootstrap permission." });
   const id = `c${hex(11)}`;
   const selected = new Set<EksAddonName>(["vpc-cni", ...(addonsIn as EksAddonName[])]);
   const now = Date.now();
@@ -589,7 +593,9 @@ async function createClusterImpl(account: Account, region: string, input: EksCre
   insert(account.id, region, {
     id, type: "eks-cluster", name, vpcId: vpc.id, state: "CREATING",
     data: {
-      version, supportType: vInfo!.supportType, roleArn, subnetIds, securityGroupIds, endpointAccess: access, addons, tags,
+      version, supportType: vInfo!.supportType, roleArn, subnetIds, securityGroupIds, endpointAccess: access, addons, tags, publicHost: ctx.publicHost,
+      accessConfig: { authenticationMode: input.accessConfig?.authenticationMode ?? "API_AND_CONFIG_MAP", bootstrapClusterCreatorAdminPermissions: input.accessConfig?.bootstrapClusterCreatorAdminPermissions !== false },
+      accessEntries: input.accessConfig?.bootstrapClusterCreatorAdminPermissions === false ? [] : [creatorEntry(account, name, region)],
       ca: null, hostPort: null, failure: null, simulated, stateSince: now, ownerId: account.accountId,
     },
   });
@@ -878,3 +884,100 @@ export const deleteNodeGroup = serialized(deleteNodeGroupImpl);
 export const installAddon = serialized(installAddonImpl);
 
 export const removeAddon = serialized(removeAddonImpl);
+
+
+function accessConfig(c: VpcResource) {
+  return (c.data.accessConfig ?? { authenticationMode: "API_AND_CONFIG_MAP", bootstrapClusterCreatorAdminPermissions: true }) as NonNullable<EksCluster["accessConfig"]>;
+}
+function newEntry(account: Account, name: string, region: string, input: EksCreateAccessEntryInput): EksAccessEntry {
+  const now = Date.now();
+  return { principalArn: input.principalArn, accessEntryArn: `arn:aws:eks:${region}:${account.accountId}:access-entry/${name}/${hex(24)}`,
+    clusterName: name, username: input.username ?? input.principalArn, kubernetesGroups: input.kubernetesGroups ?? [],
+    type: "STANDARD", tags: input.tags ?? {}, createdAt: now, modifiedAt: now, associatedAccessPolicies: [] };
+}
+function creatorEntry(account: Account, name: string, region: string) {
+  const entry = newEntry(account, name, region, { principalArn: `arn:aws:iam::${account.accountId}:root` });
+  entry.associatedAccessPolicies.push({ policyArn: EKS_ACCESS_POLICIES[0].arn, accessScope: { type: "cluster" }, associatedAt: entry.createdAt, modifiedAt: entry.createdAt });
+  return entry;
+}
+function entriesOf(account: Account, c: VpcResource): EksAccessEntry[] {
+  if (Array.isArray(c.data.accessEntries)) return c.data.accessEntries as EksAccessEntry[];
+  // Durable one-time migration for Wave 1 clusters. Never re-bootstrap a deleted creator entry.
+  const entries = accessConfig(c).bootstrapClusterCreatorAdminPermissions ? [creatorEntry(account, c.name, c.region)] : [];
+  patch(account.id, c, null, { accessEntries: entries });
+  c.data.accessEntries = entries;
+  return entries;
+}
+export function listAccessEntries(account: Account, region: string, name: string) {
+  return entriesOf(account, clusterByName(account.id, region, name));
+}
+export function describeAccessEntry(account: Account, region: string, name: string, principal: string) {
+  const entry = listAccessEntries(account, region, name).find((e) => e.principalArn === principal);
+  if (!entry) throw new EksError("ResourceNotFoundException", "Access entry not found.");
+  return entry;
+}
+export const createAccessEntry = serialized(async (account: Account, region: string, name: string, input: EksCreateAccessEntryInput) => {
+  const c = clusterByName(account.id, region, name);
+  const entries = entriesOf(account, c);
+  if (!new RegExp(`^arn:aws:iam::${account.accountId}:(root|user/[^\\s]+|role/[^\\s]+)$`).test(input.principalArn ?? "")) throw invalid({ principalArn: "Use an IAM principal ARN belonging to this account." });
+  if (input.type && input.type !== "STANDARD") throw invalid({ type: "Only STANDARD access entries are supported." });
+  if (input.username !== undefined && (typeof input.username !== "string" || !input.username || /^(system:|eks:|aws:|amazon:|iam:)/.test(input.username))) throw invalid({ username: "Invalid Kubernetes username." });
+  if (input.kubernetesGroups !== undefined && (!Array.isArray(input.kubernetesGroups) || input.kubernetesGroups.some((g) => typeof g !== "string" || !g || g.startsWith("system:") || g.startsWith("rivan:")))) throw invalid({ kubernetesGroups: "Invalid Kubernetes groups." });
+  const tags = Object.fromEntries(cleanEksTags(Object.entries(input.tags ?? {}).map(([key, value]) => ({ key, value })) ).map((t) => [t.key, t.value]));
+  if (entries.some((e) => e.principalArn === input.principalArn)) throw new EksError("ResourceInUseException", "Access entry already exists.");
+  const entry = newEntry(account, name, region, { ...input, tags });
+  patch(account.id, c, null, { accessEntries: [...entries, entry] });
+  return entry;
+});
+export const deleteAccessEntry = serialized(async (account: Account, region: string, name: string, principal: string) => {
+  describeAccessEntry(account, region, name, principal);
+  const c = clusterByName(account.id, region, name);
+  patch(account.id, c, null, { accessEntries: entriesOf(account, c).filter((e) => e.principalArn !== principal) });
+});
+export const associateAccessPolicy = serialized(async (account: Account, region: string, name: string, principal: string, policyArn: string, scope: EksAccessScope | null) => {
+  const c = clusterByName(account.id, region, name);
+  const entries = entriesOf(account, c);
+  const entry = describeAccessEntry(account, region, name, principal);
+  if (!EKS_ACCESS_POLICIES.some((p) => p.arn === policyArn)) throw invalid({ policyArn: "Unknown EKS access policy." });
+  if (scope && (scope.type !== "cluster" && scope.type !== "namespace" || scope.type === "namespace" && (!Array.isArray(scope.namespaces) || !scope.namespaces.length || scope.namespaces.some((n) => typeof n !== "string" || !/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/.test(n) || n.length > 63)))) throw invalid({ accessScope: "Choose cluster scope or explicit Kubernetes namespace names." });
+  const old = entry.associatedAccessPolicies.find((p) => p.policyArn === policyArn);
+  if (!scope && !old) throw new EksError("ResourceNotFoundException", "Associated access policy not found.");
+  const now = Date.now();
+  const updated = { ...entry, modifiedAt: now, associatedAccessPolicies: [...entry.associatedAccessPolicies.filter((p) => p.policyArn !== policyArn), ...(scope ? [{ policyArn, accessScope: scope.type === "cluster" ? { type: "cluster" as const } : scope, associatedAt: old?.associatedAt ?? now, modifiedAt: now }] : [])] };
+  patch(account.id, c, null, { accessEntries: entries.map((e) => e.principalArn === principal ? updated : e) });
+  return updated.associatedAccessPolicies.find((p) => p.policyArn === policyArn);
+});
+/** Groups include the immutable entry ID and full grant: old bindings cannot grant revoked access. */
+export function accessBindings(entry: EksAccessEntry) {
+  const roles: Record<string, string> = { AmazonEKSClusterAdminPolicy: "cluster-admin", AmazonEKSAdminPolicy: "admin", AmazonEKSEditPolicy: "edit", AmazonEKSViewPolicy: "view" };
+  return entry.associatedAccessPolicies.flatMap((p) => {
+    const role = roles[p.policyArn.split("/").at(-1)!];
+    const group = `rivan:eks:${createHash("sha256").update(JSON.stringify([entry.accessEntryArn, p.policyArn, p.accessScope])).digest("hex").slice(0, 32)}`;
+    return (p.accessScope.type === "cluster" ? [undefined] : p.accessScope.namespaces ?? []).map((namespace) => ({ group, role, namespace }));
+  });
+}
+
+
+/** Shared ARN tagging for AWS API cluster, node group, add-on and access-entry resources. */
+export function resourceTags(account: Account, region: string, arn: string, update?: { add?: Record<string, string>; remove?: string[] }) {
+  for (const c of list(account.id, region, "eks-cluster")) {
+    const groups = groupRows(account.id, c.id);
+    const clusterArn = arnOf(account, region, c.name);
+    const group = groups.find((g) => toGroup(account, g, []).arn === arn);
+    const addon = ((c.data.addons ?? []) as EksAddon[]).find((a) => `${clusterArn.replace(":cluster/", ":addon/")}/${a.name}/${c.id}` === arn);
+    const entry = entriesOf(account, c).find((e) => e.accessEntryArn === arn);
+    if (arn !== clusterArn && !group && !addon && !entry) continue;
+    const current = entry ? entry.tags : Object.fromEntries(((group ? group.data.tags ?? [] : addon ? addon.tags ?? [] : c.data.tags ?? []) as EksTag[]).map((t) => [t.key, t.value]));
+    if (!update) return current;
+    const next = { ...current, ...update.add };
+    for (const key of update.remove ?? []) delete next[key];
+    const cleaned = cleanEksTags(Object.entries(next).map(([key, value]) => ({ key, value })));
+    if (entry) patch(account.id, c, null, { accessEntries: entriesOf(account, c).map((e) => e.accessEntryArn === arn ? { ...e, tags: Object.fromEntries(cleaned.map((t) => [t.key, t.value])) } : e) });
+    else if (addon) patch(account.id, c, null, { addons: (c.data.addons as EksAddon[]).map((a) => a.name === addon.name ? { ...a, tags: cleaned } : a) });
+    else patch(account.id, group ?? c, null, { tags: cleaned });
+    return next;
+  }
+  throw new EksError("ResourceNotFoundException", "Resource not found.");
+}
+
+export const tagResource = serialized(async (account: Account, region: string, arn: string, update: { add?: Record<string, string>; remove?: string[] }) => resourceTags(account, region, arn, update));
