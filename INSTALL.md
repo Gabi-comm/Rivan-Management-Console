@@ -4,8 +4,10 @@ There are two ways to run Rivan Console:
 
 | Option | Use it for | What you get |
 |--------|------------|--------------|
-| **[A. Local development](#a-local-development-windows-macos-linux)** | Working on the code on your own PC | Console at `http://localhost:3000`. Email codes print in the terminal. No RivanShell. |
-| **[B. Lab server (VMware VM)](#b-lab-server-vmware-vm)** | Letting students use it from any PC on the LAN | Full stack with Docker: console, Mailpit inbox and RivanShell |
+| **[A. Local development](#a-local-development-windows-macos-linux)** | Working on the code on your own PC | Console at `http://localhost:3000` and S3 REST on port 9001. Email codes print in the terminal. RDS is simulated. No RivanShell. |
+| **[B. Lab server (VMware VM)](#b-lab-server-vmware-vm)** | Letting students use it from any PC on the LAN | Full stack in Docker: console, S3 REST on port 9000, real RDS databases, RivanShell and a Mailpit inbox |
+
+Already have the exported Rivan OVA? See [deploy/OVA_SHARING.md](deploy/OVA_SHARING.md) instead of building a VM.
 
 ---
 
@@ -17,7 +19,7 @@ There are two ways to run Rivan Console:
 | Node.js | **24 or newer** (needed for the built-in `node:sqlite`) | Not needed (runs inside Docker) |
 | Git | Yes | Yes |
 | Docker | Optional | **Docker Engine + Compose plugin** |
-| Hardware | Any recent PC | 2 vCPU, 4 GB RAM, 30 GB disk |
+| Hardware | Any recent PC | 2 vCPU, **4 GB RAM**, 30 GB+ disk (S3 objects and databases live on the VM disk) |
 
 Check your Node.js version:
 
@@ -42,15 +44,23 @@ cd Rivan-Management-Console
 npm install
 ```
 
+Run this again after every `git pull`; new features often add packages.
+
 ### 3. Configure (optional)
 
-The app runs with defaults. If you want your own settings, copy the example file:
+The app runs with defaults. To change settings, copy the example file:
 
 ```bash
 cp .env.example .env          # Windows PowerShell: Copy-Item .env.example .env
 ```
 
-For local work you only need to change `SESSION_SECRET` if you want sessions to survive restarts with a known key.
+Useful local settings:
+
+| Setting | Why you'd change it |
+|---------|---------------------|
+| `SESSION_SECRET` | Keep sessions and S3 encryption keys stable across restarts. |
+| `S3_REST_PORT=0` | Turn off the raw S3 listener if port 9001 is taken. |
+
 See [Configuration](#configuration) for every setting.
 
 ### 4. Start the dev server
@@ -61,7 +71,12 @@ npm run dev
 
 Open the URL it prints, usually **http://localhost:3000**. If port 3000 is busy, Next.js picks the next free one (3001, 3002…).
 
-The SQLite database is created on first run at `data/rivan.db`. It is git-ignored.
+On first run the app creates:
+
+- `data/rivan.db`: the SQLite database (accounts and all resources)
+- `data/s3/`: stored S3 object bytes (encrypted)
+
+Both are git-ignored. Stop the server with **Ctrl+C**.
 
 ### 5. Create your first account
 
@@ -79,7 +94,17 @@ The SQLite database is created on first run at `data/rivan.db`. It is git-ignore
 docker run -d --name mailpit -p 8025:8025 -p 1025:1025 axllent/mailpit:v1.27
 ```
 
-### 6. Run the checks
+### 6. What works locally
+
+| Feature | Local behavior |
+|---------|----------------|
+| VPC, EC2, CloudWatch, Billing | Fully works |
+| S3 (console) | Fully works; objects are stored in `data/s3/` |
+| S3 REST (AWS CLI / SDKs) | Works on `http://localhost:9001` with access keys from **Security credentials** |
+| RDS | **Simulated**: create, stop, start, snapshot and delete all work, but no real database starts |
+| RivanShell | Not available (needs Docker and the shell gateway). The drawer says it can't reach the gateway. |
+
+### 7. Run the checks
 
 ```bash
 npm test          # unit tests
@@ -87,19 +112,26 @@ npm run lint      # ESLint
 npm run build     # production build
 ```
 
-> **RivanShell** needs the shell gateway and Docker, so locally the terminal drawer shows "can't reach the gateway". Everything else works.
-
 ---
 
 ## B. Lab server (VMware VM)
 
 This gives Rivan Console its own IP on your LAN, for example `http://192.168.1.50`.
-The full step-by-step guide with screenshots-level detail is in **[deploy/VMWARE_SETUP.md](deploy/VMWARE_SETUP.md)**. The short version:
+The step-by-step guide is **[deploy/VMWARE_SETUP.md](deploy/VMWARE_SETUP.md)**. The short version:
+
+```
+Any LAN browser ──http://<vm-ip>────────▶ nginx :80   ─┬─▶ web (Next.js) ─▶ SQLite + S3 bytes (rivan-data volume)
+                                                        ├─▶ /shell/ ─▶ shell-gateway ─▶ rivanshell-<id> containers
+                                                        └─▶ (web) ─▶ rds-agent ─▶ rivandb-<id> MySQL / MariaDB / PostgreSQL
+AWS CLI / SDKs ──http://<vm-ip>:9000────▶ nginx :9000 ──▶ web S3 REST (:9001, internal)
+DB clients ─────<vm-ip>:20000-20999─────▶ public RDS databases
+Email inbox ────http://<vm-ip>:8025─────▶ Mailpit
+```
 
 ### 1. Create the VM
 
 - VMware Workstation/Player → **New Virtual Machine** → Ubuntu Server 24.04 ISO
-- 2 vCPU, 4 GB RAM, 30 GB disk
+- 2 vCPU, 4 GB RAM, 30 GB+ disk
 - **Network Adapter → Bridged** (so the VM gets its own LAN IP)
 - During install, tick **Install OpenSSH server**
 
@@ -147,9 +179,13 @@ git clone https://github.com/Gabi-comm/Rivan-Management-Console.git
 cd Rivan-Management-Console
 cp .env.example .env
 sed -i "s/^SESSION_SECRET=.*/SESSION_SECRET=$(openssl rand -hex 32)/" .env
+sed -i "s/^S3_MASTER_KEY=.*/S3_MASTER_KEY=$(openssl rand -hex 32)/" .env
 ```
 
-Leave `MAIL_INBOX_URL` and `SHELL_WS_URL` empty. The app works them out from the address students browse to.
+- `SESSION_SECRET` signs sessions, RivanShell tokens and RDS agent tokens.
+- `S3_MASTER_KEY` encrypts S3 object bytes and access-key secrets. Setting your own means you can rotate `SESSION_SECRET` later without losing S3 data. **Set it before any data is written, and back it up.**
+- Leave `MAIL_INBOX_URL` and `SHELL_WS_URL` empty. The app works them out from the address students browse to.
+- Docker Compose already sets the database path, S3 data folder, S3 port, mail server and RDS agent address. You don't need to put those in `.env`.
 
 ### 5. Build and start
 
@@ -158,24 +194,37 @@ docker compose up -d --build
 docker compose ps
 ```
 
-The first build takes a few minutes. When it finishes, `nginx`, `web`, `shell-gateway` and `mailpit` should show as running.
+The first build takes a few minutes. When it finishes, these should show as running: `nginx`, `web`, `shell-gateway`, `rds-agent` and `mailpit`.
 `shell-image` exits right away. That is expected: it only builds the `rivan/shell:ubuntu` image.
+
+Recommended: download the database images now. Otherwise the first database of each engine waits for the download and may time out.
+
+```bash
+docker pull mysql:8.4 && docker pull mariadb:11.4 && docker pull postgres:17
+```
 
 ### 6. Open the firewall
 
 ```bash
 sudo ufw allow OpenSSH
-sudo ufw allow 80/tcp
-sudo ufw allow 8025/tcp
+sudo ufw allow 80/tcp            # console
+sudo ufw allow 8025/tcp          # Mailpit inbox
+sudo ufw allow 9000/tcp          # S3 REST (AWS CLI / SDKs)
+sudo ufw allow 20000:20999/tcp   # public RDS databases
 sudo ufw enable
 ```
 
+Keep port **9001** closed. It's the internal S3 listener behind nginx.
+
 ### 7. Open it from any PC on the LAN
 
-| What | URL |
-|------|-----|
+| What | Address |
+|------|---------|
 | Rivan Console | `http://192.168.1.50` |
 | Verification emails (Mailpit) | `http://192.168.1.50:8025` |
+| S3 REST endpoint | `http://192.168.1.50:9000` (path-style, Signature V4) |
+| Public RDS database | `192.168.1.50:<port>` (the port is on the database's detail page) |
+| Private RDS database | From RivanShell: `rivandb-<id>` with `mysql` or `psql` |
 
 Optional friendly name: on each Windows PC, add this line to `C:\Windows\System32\drivers\etc\hosts`, then browse to `http://rivan.console`:
 
@@ -183,21 +232,67 @@ Optional friendly name: on each Windows PC, add this line to `C:\Windows\System3
 192.168.1.50  rivan.console
 ```
 
+### 8. Use the AWS CLI with Rivan S3
+
+1. In the console, open **Account menu → Security credentials** and create an access key. The secret is shown only once. Each account can have two keys.
+2. **Inside RivanShell**, the AWS CLI v2 is already installed and pointed at Rivan S3. Run `aws configure` with your key, then for example `aws s3 ls`.
+3. **From another PC**, add the endpoint flag:
+   ```bash
+   aws s3 ls --endpoint-url http://192.168.1.50:9000
+   ```
+4. For `aws s3control` (access points, batch jobs, account settings), the CLI puts your account ID in front of the host name. Add both names to that PC's hosts file and use the name instead of the IP:
+   ```
+   192.168.1.50  rivan.console
+   192.168.1.50  <12-digit-account-id>.rivan.console
+   ```
+   ```bash
+   aws s3control list-access-points --account-id <12-digit-account-id> --endpoint-url http://rivan.console:9000
+   ```
+
 ---
 
 ## Configuration
 
 All settings live in `.env`. Copy them from [.env.example](.env.example).
 
+**Core**
+
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `SESSION_SECRET` | *(required on the server)* | Signs session cookies and RivanShell tokens. Use 32+ random characters (`openssl rand -hex 32`). |
-| `DATABASE_PATH` | `./data/rivan.db` | SQLite file. Docker sets it to `/data/rivan.db` on the `rivan-data` volume. |
-| `SMTP_HOST` / `SMTP_PORT` | `localhost` / `1025` | Mail server. Docker sets them to `mailpit` / `1025`. |
+| `SESSION_SECRET` | *(required on the server)* | Signs sessions, RivanShell tokens and RDS agent tokens. Use 32+ random characters (`openssl rand -hex 32`). |
+| `DATABASE_PATH` | `./data/rivan.db` | SQLite file. Docker sets `/data/rivan.db` on the `rivan-data` volume. |
+| `COOKIE_SECURE` | `false` | Set to `true` once the site is served over HTTPS. |
+
+**Email**
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `SMTP_HOST` / `SMTP_PORT` | `localhost` / `1025` | Mail server. Docker sets `mailpit` / `1025`. |
 | `MAIL_FROM` | `Rivan Console <no-reply@rivan.local>` | Sender of verification emails. |
 | `MAIL_INBOX_URL` | *(empty)* | Inbox link on the sign-up page. Empty means `http://<same host>:8025`. |
+
+**S3**
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `S3_DATA_DIR` | folder of `DATABASE_PATH` + `/s3` | Where object bytes are stored. Docker sets `/data/s3`. |
+| `S3_REST_PORT` | `9001` | Internal S3 REST listener. `0` turns it off. On the VM, nginx publishes it as port 9000. |
+| `S3_REST_HOST` | `0.0.0.0` | Address the S3 listener binds to. |
+| `S3_MAX_OBJECT_MB` | `100` | Largest object size. |
+| `S3_MAX_PART_MB` | `100` | Largest single upload or multipart part (capped at 100). |
+| `S3_MASTER_KEY` | *(empty)* | Encryption key for object bytes and access-key secrets. Empty derives it from `SESSION_SECRET`. |
+| `S3_RESTORE_SCALE` | `1` | Speeds up Glacier restores for demos (lower is faster; `1` means 1/5/15 min Glacier, 12/30 min Deep Archive). |
+| `S3_ACCOUNT_QUOTA_MB` | `1024` | Storage per account, including old versions and unfinished uploads. |
+
+**RivanShell and RDS**
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
 | `SHELL_WS_URL` | *(empty)* | RivanShell WebSocket URL. Empty means the same host, path `/shell/`. |
-| `COOKIE_SECURE` | `false` | Set to `true` once the site is served over HTTPS. |
+| `RDS_AGENT_URL` | *(empty)* | RDS agent address. Empty means RDS is simulated. Docker sets `http://rds-agent:4100`. |
+| `RDS_PUBLIC_HOST` | *(empty)* | Host shown for public databases. Empty means the host in the browser's address bar. |
+
+Docker-only settings for the shell gateway (`SHELL_IMAGE`, `SHELL_NETWORK`, `SHELL_IDLE_MINUTES`) and the RDS agent (`DB_NETWORK`, `PUBLIC_PORTS`) live in `docker-compose.yml`.
 
 ---
 
@@ -219,38 +314,55 @@ git pull
 docker compose up -d --build
 ```
 
-Accounts and resources are kept: they live in the `rivan-data` Docker volume.
+Accounts, S3 objects and databases are kept: they live in the `rivan-data` and `rds-agent-data` Docker volumes.
 
 ---
 
 ## Backup and restore (lab server)
 
-Back up the database to the current folder:
+What to back up, together:
+
+| Item | Where |
+|------|-------|
+| Accounts and all resources | `rivan-data` volume: `rivan.db` |
+| S3 object bytes | `rivan-data` volume: `s3/` |
+| RDS snapshot dumps | `rds-agent-data` volume |
+| Encryption key | Your `.env` (`S3_MASTER_KEY`, or `SESSION_SECRET` if that's empty). **Without it, S3 data can't be read.** |
+
+Back up both volumes and `.env` into the current folder (the app is stopped briefly so the copy is consistent):
 
 ```bash
-docker run --rm -v rivan-management-console_rivan-data:/data -v "$PWD":/b alpine cp /data/rivan.db /b/
+docker compose stop web rds-agent
+docker run --rm -v rivan-management-console_rivan-data:/data -v "$PWD":/b alpine tar czf /b/rivan-data.tgz -C /data .
+docker run --rm -v rivan-management-console_rds-agent-data:/data -v "$PWD":/b alpine tar czf /b/rds-agent-data.tgz -C /data .
+cp .env rivan-env.backup
+docker compose start web rds-agent
 ```
 
-Restore it (stop the app first):
+Restore (same project folder, same `.env`):
 
 ```bash
-docker compose stop web
-docker run --rm -v rivan-management-console_rivan-data:/data -v "$PWD":/b alpine cp /b/rivan.db /data/
-docker compose start web
+docker compose stop web rds-agent
+docker run --rm -v rivan-management-console_rivan-data:/data -v "$PWD":/b alpine sh -c "rm -rf /data/* && tar xzf /b/rivan-data.tgz -C /data"
+docker run --rm -v rivan-management-console_rds-agent-data:/data -v "$PWD":/b alpine sh -c "rm -rf /data/* && tar xzf /b/rds-agent-data.tgz -C /data"
+docker compose start web rds-agent
 ```
+
+Volume names start with the project folder name. If your folder isn't `Rivan-Management-Console`, check the names with `docker volume ls`.
 
 ---
 
 ## Uninstall
 
-**Local:** delete the project folder. The database is inside it at `data/rivan.db`.
+**Local:** delete the project folder. The database and S3 data are inside it in `data/`.
 
 **Lab server:**
 
 ```bash
 docker compose down              # stop, keep data
-docker compose down -v           # stop and DELETE all accounts and resources
+docker compose down -v           # stop and DELETE all accounts, S3 objects and database dumps
 docker ps -aq --filter label=rivan.role=shell | xargs -r docker rm -f   # remove RivanShell containers
+docker ps -aq --filter name=rivandb- | xargs -r docker rm -f            # remove RDS database containers
 ```
 
 ---
@@ -261,17 +373,23 @@ docker ps -aq --filter label=rivan.role=shell | xargs -r docker rm -f   # remove
 |---------|-----|
 | `No such built-in module: node:sqlite` | Your Node.js is too old. Install Node 24 or newer. |
 | `Port 3000 is in use` | Normal: Next.js uses the next free port. Open the URL it prints. |
+| `EADDRINUSE` on port 9001 (local) | Another program uses 9001. Set `S3_REST_PORT=0` in `.env`, or pick another port. |
 | No verification email | Locally, look in the `npm run dev` terminal for the code. On the server, open `http://<vm-ip>:8025` and check `docker compose logs mailpit`. |
-| Page error after pulling new code in dev | Stop the dev server, delete the `.next` folder, run `npm run dev` again. |
-| "no such table" error | Restart the app. The database schema is applied on startup. |
-| RivanShell says it can't reach the gateway | Expected locally. On the server, run `docker compose logs shell-gateway` and make sure `shell-image` built (`docker images rivan/shell`). |
-| Other PCs can't open the console | Check the VM uses a **Bridged** adapter, the static IP is correct (`ip -br addr`), and `sudo ufw status` allows port 80. |
+| Page errors after pulling new code in dev | Stop the dev server, run `npm install`, delete the `.next` folder, run `npm run dev` again. |
+| RivanShell says it can't reach the gateway | Expected locally. On the server, run `docker compose logs shell-gateway` and make sure the shell image built (`docker images rivan/shell`). |
+| "The RDS agent isn't reachable" | On the server, run `docker compose ps rds-agent` and `docker compose logs rds-agent`. |
+| First database stuck in "creating" or fails | The engine image was still downloading. Pull it ahead of time (step B5), then create the database again. |
+| AWS CLI: `SignatureDoesNotMatch` | Check the key and secret, and that `--endpoint-url` uses exactly the address and port you're connecting to (`:9000` on the VM, `:9001` locally). |
+| `aws s3control` can't resolve the host | Add the `<account-id>.rivan.console` line to the hosts file (step B8). |
+| S3 upload rejected as too large | Single uploads are limited to `S3_MAX_PART_MB` (100 MiB). Use multipart (the AWS CLI does this automatically), or raise `S3_ACCOUNT_QUOTA_MB` if the account is full. |
+| Other PCs can't open the console | Check the VM uses a **Bridged** adapter, the static IP is correct (`ip -br addr`), and `sudo ufw status` allows the ports in step B6. |
 | Signed out after every restart | `SESSION_SECRET` is missing or changes. Set a fixed value in `.env`. |
 
 Logs on the server:
 
 ```bash
-docker compose logs -f web            # app
+docker compose logs -f web            # app and S3 REST
+docker compose logs -f rds-agent      # RDS
 docker compose logs -f shell-gateway  # RivanShell
 docker compose logs -f nginx          # web server
 ```
@@ -282,4 +400,6 @@ docker compose logs -f nginx          # web server
 
 - This setup is meant for a lab network. It serves plain HTTP.
 - Anyone who can reach port **8025** can read verification emails in Mailpit. Restrict it or set a Mailpit UI password (`MP_UI_AUTH_FILE`) outside a lab.
-- The shell gateway mounts the Docker socket, which is root-level access on the VM. Keep `SESSION_SECRET` private and only expose port 80 and 8025.
+- The shell gateway and the RDS agent both mount the Docker socket, which is root-level access on the VM. Neither has a published port, and both accept only short-lived tokens signed with `SESSION_SECRET`. Keep `.env` private.
+- Public RDS databases are reachable from the whole LAN on ports 20000-20999. Use strong database passwords.
+- Keep a copy of the encryption key (`S3_MASTER_KEY`, or `SESSION_SECRET`) with your backups. It protects S3 objects and access-key secrets.
