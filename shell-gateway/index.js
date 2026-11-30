@@ -25,6 +25,8 @@ const IDLE_MINUTES = Number(process.env.SHELL_IDLE_MINUTES || 15);
 const MAX_SESSIONS_PER_ACCOUNT = 3;
 // Rivan S3 REST endpoint as seen from shell containers (nginx :9000 on the Docker host).
 const S3_ENDPOINT = process.env.SHELL_S3_ENDPOINT || "http://s3.rivan.internal:9000";
+const EKS_ENDPOINT = process.env.SHELL_EKS_ENDPOINT || "http://eks.rivan.internal:9000";
+const EKS_HOST = process.env.SHELL_EKS_HOST || "eks.rivan.internal";
 const S3_HOST = process.env.SHELL_S3_HOST || "s3.rivan.internal";
 
 const secretValue = process.env.SESSION_SECRET;
@@ -90,6 +92,7 @@ async function ensureContainer(accountId, accountName, otherTabsOpen) {
         "TERM=xterm-256color",
         `AWS_ENDPOINT_URL_S3=${S3_ENDPOINT}`,
         `AWS_ENDPOINT_URL_S3_CONTROL=${S3_ENDPOINT}`,
+        `AWS_ENDPOINT_URL_EKS=${EKS_ENDPOINT}`,
       ],
       Labels: { "rivan.role": "shell", "rivan.account": accountId },
       HostConfig: {
@@ -104,7 +107,7 @@ async function ensureContainer(accountId, accountName, otherTabsOpen) {
         Binds: [`rivanshell-home-${accountId}:/home/rivan`],
         RestartPolicy: { Name: "no" },
         // The S3 endpoint is nginx's published :9000 on the Docker host.
-        ExtraHosts: [`${S3_HOST}:host-gateway`, `${accountId}.${S3_HOST}:host-gateway`],
+        ExtraHosts: [`${S3_HOST}:host-gateway`, `${accountId}.${S3_HOST}:host-gateway`, `${EKS_HOST}:host-gateway`],
         // Unprivileged ICMP so `ping` works without NET_RAW.
         Sysctls: { "net.ipv4.ping_group_range": "0 2147483647" },
       },

@@ -1,4 +1,5 @@
 import "server-only";
+import { handleEksRest, isEksHost } from "./eks-rest";
 import { randomBytes } from "node:crypto";
 import { Readable } from "node:stream";
 import { db } from "./db";
@@ -1241,6 +1242,7 @@ function requesterPays(ctx: RestContext) {
 
 /** Handle one REST request end to end. Never throws. */
 export async function handleS3Rest(req: RestRequest, now = Date.now()): Promise<RestResult> {
+  if (isEksHost(req.headers.host ?? "")) return handleEksRest(req, now);
   const requestId = randomBytes(8).toString("hex").toUpperCase();
   const started = Date.now();
   const head = req.method === "HEAD";

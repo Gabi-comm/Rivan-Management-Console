@@ -475,3 +475,107 @@ and successful deletion stops the associated billing meters.
 Downloaded real-cluster kubeconfigs always verify the cluster CA and hostname. If
 `EKS_PUBLIC_HOST` changes, recreate the cluster with the new host in its TLS SANs before
 using that endpoint; the agent no longer silently disables certificate verification.
+
+
+### EKS F5.2: AWS CLI and Kubernetes IAM tokens
+
+The existing nginx port 9000 now serves EKS JSON REST when the signed Host is
+`eks.rivan.internal` (also `eks.<region>.amazonaws.com` if DNS routes that host to the
+VM). All other hosts retain S3 behavior. Preserve the original Host including port:
+SigV4 uses service `eks`, the requested Region and the account's Security credentials
+access keys. No separate EKS credentials are needed.
+
+New RivanShell containers get `AWS_ENDPOINT_URL_EKS=http://eks.rivan.internal:9000`
+and a host-gateway DNS mapping. Rebuild `shell-image` and reconnect a shell without
+other active tabs to replace an older container while retaining its home volume.
+For public clusters, set `EKS_PUBLIC_HOST` to the VM hostname/IP reachable from shells
+and external clients. New cluster rows retain the hostname used at creation so the
+returned endpoint matches its TLS SAN. Legacy rows without this saved hostname use
+`EKS_PUBLIC_HOST` or the incoming EKS host; set `EKS_PUBLIC_HOST` to the original
+certificate SAN when upgrading an existing cluster.
+Configure the account's access key/secret and Region using `aws configure`, then:
+
+```sh
+aws eks list-clusters --region ap-southeast-1
+aws eks update-kubeconfig --name my-cluster --region ap-southeast-1
+kubectl get nodes
+```
+
+`update-kubeconfig` embeds the real API endpoint and CA from DescribeCluster; its exec
+credential provider runs `aws eks get-token`. EKS tokens are checked locally against
+the active Rivan access key; no STS network request is made. Tokens are bound to the
+cluster name through the signed `x-k8s-aws-id` header and expire 15 minutes after
+`X-Amz-Date`, matching awscli's 14-minute credential cache. An inactive/deleted key,
+a different account, missing access entry, bad signature or wrong cluster is rejected.
+The console download-kubeconfig continues to use its existing client certificate.
+
+Access entries are managed through the console session API or `aws eks`:
+
+```sh
+aws eks list-access-entries --cluster-name my-cluster
+aws eks create-access-entry --cluster-name my-cluster --principal-arn arn:aws:iam::123456789012:role/viewer
+aws eks associate-access-policy --cluster-name my-cluster --principal-arn arn:aws:iam::123456789012:role/viewer --policy-arn arn:aws:eks::aws:cluster-access-policy/AmazonEKSViewPolicy --access-scope type=namespace,namespaces=demo
+```
+
+Current Security credentials are root-owned; named IAM principal entries are metadata
+until that principal can own a Rivan access key. The four policies map to Kubernetes
+`cluster-admin`, `admin`, `edit`, and `view`. Cluster scope creates ClusterRoleBindings;
+namespace scope creates RoleBindings in the named namespaces. Create those namespaces
+with a cluster administrator before using the grant. Explicit namespace names are
+supported; namespace wildcard patterns are rejected. Custom public endpoint CIDRs
+are rejected (the existing lab endpoint supports `0.0.0.0/0`).
+
+New clusters bootstrap the creator root principal as cluster administrator unless
+`accessConfig.bootstrapClusterCreatorAdminPermissions=false`. Existing Wave 1 rows
+migrate once to this default; deleting the entry never bootstraps it again. Control
+plane client certificate access remains available for recovery when bootstrap is off.
+
+The agent joins `rivanshell-net` at startup with the DNS alias `eks-auth`, while keeping
+its Compose network connection to `web`. k3s gets these API server arguments:
+
+```text
+--kube-apiserver-arg=authentication-token-webhook-config-file=/etc/rancher/k3s/token-webhook.yaml
+--kube-apiserver-arg=authentication-token-webhook-cache-ttl=0s
+--kube-apiserver-arg=authentication-token-webhook-version=v1beta1
+```
+
+The mode-0600 webhook kubeconfig calls `http://eks-auth:4200/token-review/<cluster-id>`
+using a per-cluster HMAC bearer credential derived from SESSION_SECRET. The proxy rejects
+unauthenticated callers before parsing tokens, then calls `EKS_WEB_URL` (Compose default
+`http://web:3000`)/api/eks/token-review using a cluster-bound 60-second HS256 JWT with
+issuer/subject `rivan-eks-agent` and audience `eks-token-review`. Never publish agent
+port 4200. Authentication transport is internal HTTP, like the other agent transports.
+Policy bindings are installed with the existing admin certificate before returning the
+TokenReview identity. Grant groups hash the immutable access-entry ARN, policy and scope;
+revocation stops returning those groups immediately. Inert old RBAC bindings may remain
+until cluster deletion; they grant no current identity access. Existing authenticated
+long-running Kubernetes streams are not terminated by revocation.
+
+**Existing Wave 1 containers need a one-time control-plane recreation** to pick up the
+webhook arguments and kubeconfig. Rebuilding the agent alone cannot change a running
+container's argv. Use the authenticated agent `POST /clusters/<internal-id>/modify`
+with `{}` (same 60-second `eks-agent` JWT as other agent operations), or change endpoint
+public/private mode through the console and restore it afterwards. This briefly stops
+the control plane, keeps its data volume and node containers, and preserves certificate
+kubeconfig access. No automatic recreation is performed on agent restart. New clusters
+and later version/endpoint recreations have the flags automatically.
+
+VM acceptance after rebuilding web, eks-agent and shell-image:
+
+1. Verify `docker network inspect rivanshell-net` shows eks-agent with alias `eks-auth`;
+   inspect the k3s server command and mode-0600 webhook config above.
+2. Use `aws eks update-kubeconfig`, then `kubectl get nodes`, deploy a pod and leave
+   kubectl usable past one minute (token lifetime/cache regression).
+3. Give a principal each of the four policies in cluster and namespace scopes; verify
+   `kubectl auth can-i`, namespace isolation, and denial after disassociation/deletion.
+   With current root-only keys, temporarily replace the root bootstrap policy to test.
+4. Reject wrong-account, wrong-cluster, expired, tampered and inactive-key tokens.
+   Confirm direct unauthenticated calls to both webhook hops fail.
+5. Confirm the old downloaded certificate kubeconfig still works; restart agent and
+   control plane and repeat IAM authentication, scaling and deletion.
+
+The Windows implementation tests use mocked Docker/agent boundaries. Real AWS client
+smoke can be repeated locally (no Docker): install `boto3 awscli` with pip, set
+`EKS_AWSCLI_TEST=1`, and run `npx vitest run lib/eks-rest.test.ts`. It uses isolated
+SQLite data and a local HTTP REST harness, executes all supported boto3 operations,
+then real `aws eks update-kubeconfig` and `aws eks get-token` and verifies that token.

@@ -39,6 +39,7 @@ RUN arch="$(dpkg --print-architecture)" \
 # Docker host via host-gateway; the shell gateway sets it). Overridable per container.
 ENV AWS_ENDPOINT_URL_S3=http://s3.rivan.internal:9000
 ENV AWS_ENDPOINT_URL_S3_CONTROL=http://s3.rivan.internal:9000
+ENV AWS_ENDPOINT_URL_EKS=http://eks.rivan.internal:9000
 COPY rivan-aws.sh /etc/profile.d/rivan-aws.sh
 COPY rivan-kube.sh /etc/profile.d/rivan-kube.sh
 
