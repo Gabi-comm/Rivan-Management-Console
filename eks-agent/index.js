@@ -428,10 +428,11 @@ async function applyAddons(spec) {
     const want = spec.addons?.[addon] !== false;
     let result;
     // /readyz can succeed before the bundled deployments have been installed.
-    for (let attempt = 0; attempt < 20; attempt++) {
+    for (let attempt = 0; attempt < 40; attempt++) {
       result = await kubectl(container, ["-n", "kube-system", "scale", `deployment/${deployment}`, `--replicas=${want ? 1 : 0}`], 20_000);
       if (result.exitCode === 0) break;
-      if (!result.stderr.includes("NotFound")) break;
+      // kubectl reports either "NotFound" or 'deployments.apps "coredns" not found'.
+      if (!/not ?found/i.test(result.stderr)) break;
       await new Promise((resolve) => setTimeout(resolve, 3000));
     }
     if (result.exitCode !== 0) throw new Error(result.stderr.trim() || `couldn't configure ${addon}`);
