@@ -3,6 +3,7 @@ import { Breadcrumbs } from "@/components/vpc/ui";
 import { EncryptionControls } from "@/components/vpc/EncryptionControls";
 import { VpcList } from "@/components/vpc/VpcList";
 import { requireAccount } from "@/lib/session";
+import { bucketNamesForAccount } from "@/lib/s3-store";
 import { parentRegion } from "@/lib/vpc-plan";
 import { listResources, namesById } from "@/lib/vpc-store";
 import { listVpcViews } from "@/lib/vpc-views";
@@ -16,6 +17,7 @@ export default async function YourVpcsPage({ searchParams }: PageProps<"/console
   const account = await requireAccount();
   const region = parentRegion(account.region);
   const vpcs = listVpcViews(account.id, region);
+  const s3Buckets = bucketNamesForAccount(account);
 
   return (
     <div>
@@ -45,7 +47,7 @@ export default async function YourVpcsPage({ searchParams }: PageProps<"/console
       </div>
       <div className="mt-4">
         {tab === "vpcs" ? (
-          <VpcList key={filterVpc ?? "all"} vpcs={vpcs} filterVpc={filterVpc} />
+          <VpcList key={filterVpc ?? "all"} vpcs={vpcs} filterVpc={filterVpc} s3Buckets={s3Buckets} />
         ) : (
           <EncryptionTab accountUuid={account.id} region={region} vpcs={vpcs.map((v) => ({ id: v.id, name: v.name, hasControl: !!v.encryptionControlId }))} />
         )}

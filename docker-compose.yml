@@ -8,6 +8,7 @@ services:
     image: nginx:1.27-alpine
     ports:
       - "80:80"
+      - "9000:9000"
     volumes:
       - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
@@ -20,12 +21,30 @@ services:
     env_file: .env
     environment:
       DATABASE_PATH: /data/rivan.db
+      S3_DATA_DIR: /data/s3
+      S3_REST_PORT: "9001"
       SMTP_HOST: mailpit
       SMTP_PORT: "1025"
+      RDS_AGENT_URL: http://rds-agent:4100
     volumes:
       - rivan-data:/data
     depends_on:
       - mailpit
+      - rds-agent
+    restart: unless-stopped
+
+  # RDS: runs each DB instance as a MySQL/MariaDB/PostgreSQL container. Internal only.
+  # Private instances join the RivanShell network; public ones get a VM port in 20000-20999.
+  rds-agent:
+    build: ./rds-agent
+    environment:
+      SESSION_SECRET: ${SESSION_SECRET}
+      DB_NETWORK: rivanshell-net
+      PUBLIC_PORTS: "20000-20999"
+    volumes:
+      # Root-equivalent on the VM, like the shell gateway. Only the web service can reach it.
+      - /var/run/docker.sock:/var/run/docker.sock
+      - rds-agent-data:/data
     restart: unless-stopped
 
   shell-gateway:
@@ -64,3 +83,4 @@ services:
 
 volumes:
   rivan-data:
+  rds-agent-data:

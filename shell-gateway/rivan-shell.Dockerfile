@@ -5,7 +5,29 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       bash-completion ca-certificates curl wget dnsutils iproute2 iputils-ping \
       traceroute net-tools netcat-openbsd nano vim less htop jq git unzip \
+      mariadb-client postgresql-common gnupg \
     && rm -rf /var/lib/apt/lists/*
+
+# psql from the PostgreSQL project (PGDG), so it matches the newest RDS engine (17).
+# Ubuntu's own psql 16 breaks commands like \l against a 17 server; psql 17 also works with 15 and 16.
+RUN /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y \
+    && apt-get install -y --no-install-recommends postgresql-client-17 \
+    && rm -rf /var/lib/apt/lists/*
+
+# AWS CLI v2 (official bundle) for the Rivan S3 endpoint. No credentials are baked in:
+# each user runs `aws configure` with an access key from Security credentials.
+RUN arch="$(uname -m)" \
+    && curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-${arch}.zip" -o /tmp/awscliv2.zip \
+    && unzip -q /tmp/awscliv2.zip -d /tmp \
+    && /tmp/aws/install --bin-dir /usr/local/bin --install-dir /usr/local/aws-cli \
+    && rm -rf /tmp/aws /tmp/awscliv2.zip \
+    && aws --version
+
+# Path-style S3 through the VM's nginx :9000 listener (s3.rivan.internal maps to the
+# Docker host via host-gateway; the shell gateway sets it). Overridable per container.
+ENV AWS_ENDPOINT_URL_S3=http://s3.rivan.internal:9000
+ENV AWS_ENDPOINT_URL_S3_CONTROL=http://s3.rivan.internal:9000
+COPY rivan-aws.sh /etc/profile.d/rivan-aws.sh
 
 RUN useradd --create-home --uid 1001 --shell /bin/bash rivan
 

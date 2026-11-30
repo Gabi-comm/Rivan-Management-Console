@@ -220,6 +220,36 @@ export function planVpc(input: VpcInput): VpcPlan {
 }
 
 /** All validation errors for an input, keyed by field. Empty object = valid. */
+/**
+ * Fill fields an API caller left out from the form defaults, and reject fields of the wrong
+ * type with a field error instead of crashing later in validation or planning.
+ */
+export function normalizeVpcInput(raw: unknown, region: string): { input: VpcInput; errors: Record<string, string> } {
+  const base = defaultInput(region);
+  const errors: Record<string, string> = {};
+  const given = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const out: Record<string, unknown> = { ...base };
+  for (const [key, fallback] of Object.entries(base)) {
+    const v = given[key];
+    if (v === undefined || v === null) continue;
+    const ok = Array.isArray(fallback) ? Array.isArray(v) : typeof v === typeof fallback;
+    if (ok) out[key] = v;
+    else errors[key] = `Invalid value for ${key}.`;
+  }
+  const input = out as VpcInput;
+  if (!input.tags.every((t) => t && typeof t === "object" && typeof t.key === "string" && typeof t.value === "string")) {
+    errors.tags = "Each tag needs a text key and value.";
+    input.tags = [];
+  }
+  if (!input.azs.every((a) => typeof a === "string")) errors.azs = "Choose availability zones in this region.";
+  const sc = input.subnetCidrs as Partial<VpcInput["subnetCidrs"]>;
+  const list = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === "string");
+  if (!list(sc.public ?? []) || !list(sc.private ?? [])) errors.subnetCidrs = "Subnet CIDR blocks must be text.";
+  input.subnetCidrs = { public: list(sc.public) ? sc.public! : [], private: list(sc.private) ? sc.private! : [] };
+  if (![1, 2, 3].includes(input.azCount)) errors.azCount = "Choose 1, 2 or 3 availability zones.";
+  return { input, errors };
+}
+
 export function validateVpcInput(input: VpcInput): Record<string, string> {
   const errors: Record<string, string> = {};
   const cidrError = validateBlock(input.cidr);

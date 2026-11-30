@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Check, CheckCircle2, Copy, MinusCircle, X } from "lucide-react";
+import { copyText } from "@/lib/clipboard";
 
 export { btn, btnPrimary, field, fieldError } from "./styles";
 
@@ -60,7 +61,7 @@ export function CopyButton({ value, label }: { value: string; label?: string }) 
       type="button"
       onClick={(e) => {
         e.stopPropagation();
-        navigator.clipboard?.writeText(value).catch(() => {});
+        copyText(value);
         setDone(true);
         setTimeout(() => setDone(false), 1500);
       }}

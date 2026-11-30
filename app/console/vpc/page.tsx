@@ -35,7 +35,7 @@ export default async function VpcDashboard() {
             <Link href="/console/vpc/vpcs/create" className={`${btnPrimary} py-1.5`}>
               Create VPC
             </Link>
-            <Link href="/console/ec2" className={`${btn} py-1.5`}>
+            <Link href="/console/ec2/instances/launch" className={`${btn} py-1.5`}>
               Launch EC2 Instances
             </Link>
           </div>

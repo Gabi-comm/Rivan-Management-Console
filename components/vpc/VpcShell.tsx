@@ -3,8 +3,19 @@
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronLeft, ChevronRight, ExternalLink, PanelLeft } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, ExternalLink, PanelLeft, Plus } from "lucide-react";
+import { NETWORK_SPECS } from "@/lib/network-specs";
 import { VPC_NAV } from "@/lib/vpc-catalog";
+
+/** Sidebar "+" shortcuts: open the resource's create form straight from the navigation. */
+const CREATE_LINKS: Record<string, { href: string; label: string }> = {
+  vpcs: { href: "/console/vpc/vpcs/create", label: "Create VPC" },
+  ...Object.fromEntries(
+    Object.values(NETWORK_SPECS)
+      .filter((s) => s.service !== "rds")
+      .map((s) => [s.slug, { href: `/console/vpc/${s.slug}?create=1`, label: s.createLabel }]),
+  ),
+};
 
 /** VPC console frame: collapsible left navigation + page content. */
 export function VpcShell({ vpcs, children }: { vpcs: { id: string; name: string }[]; children: ReactNode }) {
@@ -132,11 +143,11 @@ function Sidebar({
             {!isCollapsed && (
               <ul className="mt-2 space-y-0.5">
                 {section.items.map((item) => (
-                  <li key={item.slug}>
+                  <li key={item.slug} className="group flex items-center pr-3">
                     <Link
                       href={`/console/vpc/${item.slug}${vpcFilter ? `?vpc=${vpcFilter}` : ""}`}
                       onClick={onNavigate}
-                      className={`flex items-center gap-2 py-1.5 pl-8 pr-4 text-[14.5px] leading-snug hover:text-link ${
+                      className={`flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-8 pr-2 text-[14.5px] leading-snug hover:text-link ${
                         isActive(item.slug) ? "font-bold text-link" : "text-black/85"
                       }`}
                     >
@@ -147,6 +158,17 @@ function Sidebar({
                         </span>
                       )}
                     </Link>
+                    {CREATE_LINKS[item.slug] && (
+                      <Link
+                        href={CREATE_LINKS[item.slug].href}
+                        onClick={onNavigate}
+                        title={CREATE_LINKS[item.slug].label}
+                        aria-label={CREATE_LINKS[item.slug].label}
+                        className="shrink-0 rounded p-1 text-black/45 hover:bg-[#f0f7ff] hover:text-link focus-visible:text-link"
+                      >
+                        <Plus size={15} />
+                      </Link>
+                    )}
                   </li>
                 ))}
               </ul>

@@ -1,11 +1,13 @@
 import "server-only";
 import { randomBytes } from "node:crypto";
 import { db } from "./db";
+import { settle } from "./ec2-settle";
 import { addNotification } from "./console-data";
+import { writeFlowLog } from "./s3-flow-logs";
 import { cidrSize, contains, overlaps, parseCidr, validateBlock } from "./cidr";
 import { hourlyRate } from "./pricing";
 import type { VpcType } from "./vpc-catalog";
-import { availabilityZones, planVpc, validateVpcInput, type EncryptionMode, type Tag, type VpcInput } from "./vpc-plan";
+import { availabilityZones, normalizeVpcInput, planVpc, validateVpcInput, type EncryptionMode, type Tag, type VpcInput } from "./vpc-plan";
 
 export type WorkflowStep = { label: string; resourceId?: string };
 
@@ -135,7 +137,10 @@ export class VpcInputError extends Error {
   }
 }
 
-export function createVpc(account: { id: string; accountId: string }, region: string, input: VpcInput) {
+export function createVpc(account: { id: string; accountId: string }, region: string, raw: VpcInput) {
+  const normalized = normalizeVpcInput(raw, region);
+  if (Object.keys(normalized.errors).length) throw new VpcInputError(normalized.errors);
+  const input = normalized.input;
   const errors = validateVpcInput(input);
   const validAzs = availabilityZones(region).map((a) => a.name);
   if (input.mode === "vpc-and-more" && input.azs.slice(0, input.azCount).some((a) => !validAzs.includes(a))) {
@@ -324,9 +329,21 @@ export function createVpc(account: { id: string; accountId: string }, region: st
 }
 
 export function deleteVpc(accountUuid: string, vpcId: string) {
+  settle(accountUuid);
   const vpc = getResource(accountUuid, vpcId);
   if (!vpc || vpc.type !== "vpc") return false;
   transaction(() => {
+    const instance = db.prepare("SELECT id FROM ec2_resources WHERE account_id = ? AND vpc_id = ? AND type = 'instance' AND state != 'terminated' LIMIT 1")
+      .get(accountUuid, vpcId) as { id: string } | undefined;
+    if (instance) throw new VpcInputError({ op: `Instance ${instance.id} still uses this VPC. Terminate its instances before deleting the VPC.` });
+    const database = db.prepare("SELECT type, name FROM vpc_resources WHERE account_id = ? AND vpc_id = ? AND type IN ('rds-instance', 'rds-proxy') LIMIT 1")
+      .get(accountUuid, vpcId) as { type: string; name: string } | undefined;
+    if (database) {
+      const what = database.type === "rds-proxy" ? "RDS proxy" : "DB instance";
+      throw new VpcInputError({ op: `${what} ${database.name} still uses this VPC. Delete it in RDS before deleting the VPC.` });
+    }
+    // DB snapshots outlive the VPC, like RDS: keep them, no longer tied to it.
+    db.prepare("UPDATE vpc_resources SET vpc_id = NULL WHERE account_id = ? AND vpc_id = ? AND type = 'rds-snapshot'").run(accountUuid, vpcId);
     const ids = (
       db.prepare("SELECT id FROM vpc_resources WHERE account_id = ? AND vpc_id = ?").all(accountUuid, vpcId) as { id: string }[]
     ).map((r) => r.id);
@@ -445,7 +462,7 @@ export function updateVpc(accountUuid: string, vpcId: string, change: VpcOp) {
       break;
     }
     case "create-flow-log": {
-      data.flowLogs = [...((data.flowLogs as FlowLog[]) ?? []), makeFlowLog(change.flowLog)];
+      data.flowLogs = [...((data.flowLogs as FlowLog[]) ?? []), createFlowLog(accountUuid, vpc, change.flowLog)];
       break;
     }
     case "delete-flow-logs": {
@@ -474,15 +491,31 @@ export function updateVpc(accountUuid: string, vpcId: string, change: VpcOp) {
 
 /** Running EC2 instances per region (for the dashboard "Running Instances" card). */
 export function runningInstancesByRegion(accountUuid: string): Record<string, number> {
+  settle(accountUuid);
   const rows = db
     .prepare(
-      "SELECT region, COUNT(*) AS n FROM resources WHERE account_id = ? AND service LIKE 'EC2%' AND type LIKE '%instance%' AND stopped_at IS NULL GROUP BY region",
+      "SELECT region, COUNT(*) AS n FROM ec2_resources WHERE account_id = ? AND type = 'instance' AND state IN ('pending', 'running') GROUP BY region",
     )
     .all(accountUuid) as { region: string; n: number }[];
   return Object.fromEntries(rows.map((r) => [r.region, r.n]));
 }
 
 /** Validate a "Create flow log" form; throws VpcInputError with field errors. */
+/** Validate a new flow log and, for S3 destinations, write a sample log object into the bucket. */
+export function createFlowLog(accountUuid: string, vpc: { id: string; region: string }, input: Partial<FlowLog> | undefined): FlowLog {
+  const log = makeFlowLog(input);
+  if (log.destinationType === "s3") {
+    const owner = db.prepare("SELECT account_id FROM accounts WHERE id = ?").get(accountUuid) as { account_id: string } | undefined;
+    if (!owner) throw new VpcInputError({ destinationName: "Account not found." });
+    try {
+      writeFlowLog({ id: accountUuid, accountId: owner.account_id }, vpc, log);
+    } catch (e) {
+      throw new VpcInputError({ destinationName: e instanceof Error ? e.message : "Could not write flow log to S3." });
+    }
+  }
+  return log;
+}
+
 export function makeFlowLog(input: Partial<FlowLog> | undefined): FlowLog {
   const f = input ?? {};
   const errors: Record<string, string> = {};

@@ -11,7 +11,7 @@ import {
   getResource,
   insertAll,
   listByVpc,
-  makeFlowLog,
+  createFlowLog,
   newResourceId,
   transaction,
   type FlowLog,
@@ -188,7 +188,7 @@ export function updateSubnet(accountUuid: string, id: string, change: SubnetOp) 
       break;
     }
     case "create-flow-log": {
-      data.flowLogs = [...((data.flowLogs as FlowLog[]) ?? []), makeFlowLog(change.flowLog)];
+      data.flowLogs = [...((data.flowLogs as FlowLog[]) ?? []), createFlowLog(accountUuid, { id: subnet.vpcId!, region: subnet.region }, change.flowLog)];
       break;
     }
     case "delete-flow-logs": {

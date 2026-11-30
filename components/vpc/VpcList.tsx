@@ -8,6 +8,7 @@ import type { VpcView } from "@/lib/vpc-views";
 import { FilterBar, VpcActionsMenu, VpcTabs } from "./VpcDetails";
 import { CopyButton, OffText, StatusText } from "./ui";
 import { btn, btnPrimary } from "./styles";
+import { copyText } from "@/lib/clipboard";
 
 const dash = "–";
 
@@ -49,7 +50,15 @@ export function RefreshButton({ onRefresh }: { onRefresh?: () => void }) {
   );
 }
 
-export function VpcList({ vpcs, filterVpc }: { vpcs: VpcView[]; filterVpc?: string }) {
+export function VpcList({
+  vpcs,
+  filterVpc,
+  s3Buckets = [],
+}: {
+  vpcs: VpcView[];
+  filterVpc?: string;
+  s3Buckets?: { name: string; region: string }[];
+}) {
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(filterVpc ?? (vpcs.length === 1 ? vpcs[0].id : null));
   const [paneOpen, setPaneOpen] = useState(true);
@@ -67,7 +76,7 @@ export function VpcList({ vpcs, filterVpc }: { vpcs: VpcView[]; filterVpc?: stri
 
   function copyArns() {
     const arns = (selected ? [selected] : rows).map((v) => v.arn).join("\n");
-    navigator.clipboard?.writeText(arns).catch(() => {});
+    copyText(arns);
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   }
@@ -197,7 +206,7 @@ export function VpcList({ vpcs, filterVpc }: { vpcs: VpcView[]; filterVpc?: stri
             </div>
             {paneOpen && (
               <div className="mt-3">
-                <VpcTabs key={selected.id} vpc={selected} withDetails />
+                <VpcTabs key={selected.id} vpc={selected} withDetails s3Buckets={s3Buckets} />
               </div>
             )}
           </>

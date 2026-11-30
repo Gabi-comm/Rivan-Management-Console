@@ -2,10 +2,62 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Search, Sparkles } from "lucide-react";
+import { Search } from "lucide-react";
 import { searchServices } from "@/lib/services";
 import { ServiceIcon } from "./ServiceIcon";
 import { useDismiss } from "./useDismiss";
+
+type SearchTarget = {
+  key: string;
+  href: string;
+  iconSlug: string;
+  name: string;
+  description: string;
+  keywords?: string[];
+};
+
+const S3_FEATURES: SearchTarget[] = [
+  {
+    key: "s3-access-points",
+    href: "/console/s3/access-points",
+    iconSlug: "s3",
+    name: "S3 Access Points",
+    description: "Manage named network endpoints with dedicated policies for S3 buckets",
+    keywords: ["s3", "access point", "alias", "vpc"],
+  },
+  {
+    key: "s3-batch-operations",
+    href: "/console/s3/batch-operations",
+    iconSlug: "s3",
+    name: "S3 Batch Operations",
+    description: "Run large-scale copy, tag, ACL, restore, Object Lock, and replication jobs",
+    keywords: ["s3", "batch", "operations", "jobs", "replication", "manifest"],
+  },
+  {
+    key: "s3-access-analyzer",
+    href: "/console/s3/access-analyzer",
+    iconSlug: "s3",
+    name: "IAM Access Analyzer for S3",
+    description: "Review buckets with public or cross-account access",
+    keywords: ["s3", "iam", "access analyzer", "public", "shared", "findings"],
+  },
+  {
+    key: "s3-account-bpa",
+    href: "/console/s3/account-bpa",
+    iconSlug: "s3",
+    name: "S3 Block Public Access (account settings)",
+    description: "Manage account-level Block Public Access settings for all S3 buckets",
+    keywords: ["s3", "block public access", "bpa", "account", "public"],
+  },
+  {
+    key: "s3-storage-lens",
+    href: "/console/s3/storage-lens",
+    iconSlug: "s3",
+    name: "S3 Storage Lens",
+    description: "Account-wide object storage metrics, activity, and trends",
+    keywords: ["s3", "storage lens", "metrics", "dashboard", "multipart"],
+  },
+];
 
 export function SearchBar() {
   const router = useRouter();
@@ -15,7 +67,23 @@ export function SearchBar() {
   const inputRef = useRef<HTMLInputElement>(null);
   const close = useCallback(() => setOpen(false), []);
   const ref = useDismiss<HTMLDivElement>(open, close);
-  const results = searchServices(q);
+  const serviceResults: SearchTarget[] = searchServices(q).map((s) => ({
+    key: s.slug,
+    href: `/console/${s.slug}`,
+    iconSlug: s.slug,
+    name: s.name,
+    description: s.description,
+  }));
+  const trimmed = q.trim().toLowerCase();
+  const featureResults = trimmed
+    ? S3_FEATURES.filter(
+        (f) =>
+          f.name.toLowerCase().includes(trimmed) ||
+          f.description.toLowerCase().includes(trimmed) ||
+          f.keywords?.some((k) => k.includes(trimmed) || trimmed.includes(k)),
+      )
+    : [];
+  const results = [...serviceResults, ...featureResults];
 
   // Alt+S focuses search, like the shortcut hint says.
   useEffect(() => {
@@ -30,11 +98,11 @@ export function SearchBar() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  function go(slug: string) {
+  function go(href: string) {
     setOpen(false);
     setQ("");
     inputRef.current?.blur();
-    router.push(`/console/${slug}`);
+    router.push(href);
   }
 
   return (
@@ -58,7 +126,7 @@ export function SearchBar() {
               e.preventDefault();
               setActive((a) => Math.max(a - 1, 0));
             } else if (e.key === "Enter" && results[active]) {
-              go(results[active].slug);
+              go(results[active].href);
             }
           }}
           placeholder="Search"
@@ -66,11 +134,10 @@ export function SearchBar() {
           className="min-w-0 flex-1 bg-transparent text-sm italic outline-none placeholder:text-black/55"
         />
         <span className="hidden text-xs text-black/55 sm:inline">[Alt+S]</span>
-        <Sparkles size={16} className="hidden text-black/60 sm:block" />
       </div>
 
       {open && (
-        <div className="absolute left-0 right-0 top-11 z-50 overflow-hidden rounded-lg border border-line bg-white shadow-xl">
+        <div className="absolute left-0 right-0 top-11 z-50 max-h-[70vh] overflow-y-auto rounded-lg border border-line bg-white shadow-xl">
           <p className="border-b border-line px-4 py-2 text-xs font-semibold text-muted">
             Services {q && `matching “${q}”`}
           </p>
@@ -79,13 +146,13 @@ export function SearchBar() {
           ) : (
             <ul role="listbox">
               {results.map((s, i) => (
-                <li key={s.slug} role="option" aria-selected={i === active}>
+                <li key={s.key} role="option" aria-selected={i === active}>
                   <button
                     onMouseEnter={() => setActive(i)}
-                    onClick={() => go(s.slug)}
+                    onClick={() => go(s.href)}
                     className={`flex w-full items-center gap-3 px-4 py-2.5 text-left ${i === active ? "bg-[#f0f7ff]" : ""}`}
                   >
-                    <ServiceIcon slug={s.slug} size={30} />
+                    <ServiceIcon slug={s.iconSlug} size={30} />
                     <span>
                       <span className="block text-sm font-semibold text-link">{s.name}</span>
                       <span className="block text-xs text-muted">{s.description}</span>
