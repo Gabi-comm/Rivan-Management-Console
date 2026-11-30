@@ -729,16 +729,18 @@ setTimeout(sampleMetrics, 5_000);
 // Auth transport: per-cluster HMAC bearer (never the session secret) inside the k3s
 // kubeconfig, then a short-lived cluster-bound JWT from agent to web on Compose network.
 const webhookBearer = (id) => crypto.createHmac("sha256", secretValue).update(`eks-token-review:${id}`).digest("base64url");
+// The secret also goes in the URL path: Kubernetes' client won't send the bearer token over plain HTTP.
 function webhookConfig(id) {
-  return JSON.stringify({ apiVersion: "v1", kind: "Config", clusters: [{ name: "rivan", cluster: { server: `http://eks-auth:4200/token-review/${id}` } }],
+  return JSON.stringify({ apiVersion: "v1", kind: "Config", clusters: [{ name: "rivan", cluster: { server: `http://eks-auth:4200/token-review/${id}/${webhookBearer(id)}` } }],
     users: [{ name: "rivan", user: { token: webhookBearer(id) } }], contexts: [{ name: "rivan", context: { cluster: "rivan", user: "rivan" } }], "current-context": "rivan" });
 }
-async function tokenReview(req, res, id) {
+const sameSecret = (a, b) => { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && crypto.timingSafeEqual(x, y); };
+async function tokenReview(req, res, id, pathSecret) {
   checkId(id);
-  const supplied = Buffer.from(req.headers.authorization ?? ""), expected = Buffer.from(`Bearer ${webhookBearer(id)}`);
-  if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) {
-    const scheme = String(req.headers.authorization ?? "").split(" ")[0] || "none";
-    log("token-review rejected", id, `scheme=${scheme} length=${supplied.length} expected=${expected.length}`);
+  const expected = webhookBearer(id);
+  const header = String(req.headers.authorization ?? "");
+  if (!sameSecret(header, `Bearer ${expected}`) && !(pathSecret && sameSecret(pathSecret, expected))) {
+    log("token-review rejected", id, `header=${header ? "present" : "none"} path=${pathSecret ? "present" : "none"}`);
     return send(res, 401, { error: "unauthorized" });
   }
   const review = await body(req);
@@ -783,8 +785,8 @@ const send = (res, code, data) => res.writeHead(code, { "Content-Type": "applica
 
 async function route(req, res) {
   const url = new URL(req.url, "http://agent");
-  const webhook = /^\/token-review\/([a-z][a-z0-9]{3,30})$/.exec(url.pathname);
-  if (webhook && req.method === "POST") return tokenReview(req, res, webhook[1]);
+  const webhook = /^\/token-review\/([a-z][a-z0-9]{3,30})(?:\/([A-Za-z0-9_-]{20,100}))?$/.exec(url.pathname);
+  if (webhook && req.method === "POST") return tokenReview(req, res, webhook[1], webhook[2]);
   if (url.pathname === "/healthz") {
     await docker.ping();
     return send(res, 200, { ok: true });
@@ -917,7 +919,7 @@ http
       if (res.headersSent || res.destroyed) { res.destroy(err); return; }
       if (err instanceof BadRequest || err instanceof SyntaxError) return send(res, 400, { error: err.message });
       if (err instanceof Conflict) return send(res, 409, { error: err.message });
-      log("error", req.method, req.url, err.message);
+      log("error", req.method, String(req.url).replace(/^(\/token-review\/[^/]+)\/.*/, "$1/<redacted>"), err.message);
       send(res, 500, { error: err.message });
     });
   })

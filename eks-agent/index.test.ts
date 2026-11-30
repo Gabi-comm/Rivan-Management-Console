@@ -173,7 +173,7 @@ it("configures a cluster-bound token webhook without replacing client certificat
     "--kube-apiserver-arg=authentication-token-webhook-cache-ttl=0s",
   ]) }));
   const config = JSON.parse(h.agent.webhookConfig(spec.id));
-  expect(config.clusters[0].cluster.server).toBe("http://eks-auth:4200/token-review/c1234");
+  expect(config.clusters[0].cluster.server).toBe(`http://eks-auth:4200/token-review/c1234/${config.users[0].user.token}`);
   expect(config.users[0].user.token).not.toContain("test-agent-secret");
   expect(config.users[0].user.token).not.toBe(JSON.parse(h.agent.webhookConfig("c5678")).users[0].user.token);
 });
@@ -184,6 +184,23 @@ it("rejects unauthenticated webhook callers before forwarding tokens or touching
   await h.agent.tokenReview({ headers: { authorization: "Bearer wrong" } }, res, "c1234");
   expect(res.writeHead).toHaveBeenCalledWith(401, expect.anything());
   expect(h.fetchMock).not.toHaveBeenCalled(); expect(h.container.putArchive).not.toHaveBeenCalled();
+  const res2 = { writeHead: vi.fn(), end: vi.fn() }; res2.writeHead.mockReturnValue(res2);
+  await h.agent.tokenReview({ headers: {} }, res2, "c1234", "x".repeat(43));
+  expect(res2.writeHead).toHaveBeenCalledWith(401, expect.anything());
+  const other = JSON.parse(h.agent.webhookConfig("c5678")).users[0].user.token;
+  const res3 = { writeHead: vi.fn(), end: vi.fn() }; res3.writeHead.mockReturnValue(res3);
+  await h.agent.tokenReview({ headers: {} }, res3, "c1234", other);
+  expect(res3.writeHead).toHaveBeenCalledWith(401, expect.anything());
+});
+it("accepts the cluster secret from the webhook URL path, since k3s sends no bearer header over HTTP", async () => {
+  const h = harness();
+  h.fetchMock.mockResolvedValue({ ok: true, json: async () => ({ review: { status: { authenticated: false } }, bindings: [] }) });
+  const secret = JSON.parse(h.agent.webhookConfig("c1234")).users[0].user.token;
+  const req = { headers: {}, async *[Symbol.asyncIterator]() { yield Buffer.from('{"kind":"TokenReview","spec":{"token":"t"}}'); } };
+  const res = { writeHead: vi.fn(), end: vi.fn() }; res.writeHead.mockReturnValue(res);
+  await h.agent.tokenReview(req, res, "c1234", secret);
+  expect(res.writeHead).toHaveBeenCalledWith(200, expect.anything());
+  expect(h.fetchMock).toHaveBeenCalled();
 });
 it("forwards only authenticated cluster-bound reviews and installs scoped RBAC before returning identity", async () => {
   const h = harness();
