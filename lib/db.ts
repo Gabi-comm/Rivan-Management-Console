@@ -236,7 +236,17 @@ function open(): DatabaseSync {
   mkdirSync(dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
   db.exec("PRAGMA busy_timeout = 5000");
-  db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+  // Switching to WAL can fail with SQLITE_BUSY without honouring busy_timeout while another
+  // process (a second Next.js worker) is doing the same, so retry it briefly.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+      break;
+    } catch (err) {
+      if ((err as { errcode?: number }).errcode !== 5 || attempt >= 100) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
   db.exec(SCHEMA);
   return db;
 }
