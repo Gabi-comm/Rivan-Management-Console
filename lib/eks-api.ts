@@ -18,7 +18,7 @@ export function publicHostOf(req: Request): string {
 /** The signed-in account, its parent Region and the view context, or a 401 response. */
 export async function eksContext(req: Request): Promise<EksRequestContext | Response> {
   const account = await getAccount();
-  if (!account) return Response.json({ error: "Unauthorized" }, { status: 401 });
+  if (!account) return Response.json({ error: "Unauthorized", code: "AccessDeniedException" }, { status: 401 });
   return { account, region: parentRegion(account.region), view: { publicHost: publicHostOf(req) } };
 }
 
@@ -39,6 +39,6 @@ export async function eksRespond(label: string, fn: () => Promise<unknown>): Pro
     if (err instanceof EksError) return Response.json({ error: err.message, errors: err.errors, code: err.code }, { status: err.status });
     if (err instanceof VpcInputError) return Response.json({ error: Object.values(err.errors)[0], errors: err.errors, code: "InvalidParameterException" }, { status: 400 });
     console.error(`[${label}]`, err);
-    return Response.json({ error: "Something went wrong. Try again." }, { status: 500 });
+    return Response.json({ error: "Something went wrong. Try again.", code: "ServerException" }, { status: 500 });
   }
 }

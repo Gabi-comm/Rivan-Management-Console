@@ -32,6 +32,7 @@ services:
       EKS_MAX_NODES_PER_ACCOUNT: ${EKS_MAX_NODES_PER_ACCOUNT:-3}
       EKS_MAX_NODES_TOTAL: ${EKS_MAX_NODES_TOTAL:-8}
       EKS_NODE_MAX_MB: ${EKS_NODE_MAX_MB:-1024}
+      EKS_NODE_MAX_CPUS: ${EKS_NODE_MAX_CPUS:-2}
       EKS_PUBLIC_HOST: ${EKS_PUBLIC_HOST:-}
     volumes:
       - rivan-data:/data
@@ -68,6 +69,7 @@ services:
       EKS_PUBLIC_HOST: ${EKS_PUBLIC_HOST:-}
       EKS_ALLOW_PRIVILEGED: ${EKS_ALLOW_PRIVILEGED:-0}
       EKS_NODE_MAX_MB: ${EKS_NODE_MAX_MB:-1024}
+      EKS_NODE_MAX_CPUS: ${EKS_NODE_MAX_CPUS:-2}
     volumes:
       # Root-equivalent on the VM, like the RDS agent. Only the web service can reach it.
       - /var/run/docker.sock:/var/run/docker.sock

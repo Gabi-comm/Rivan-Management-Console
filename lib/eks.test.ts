@@ -345,3 +345,75 @@ describe("EKS cost", () => {
     expect(summary.runningHourly).toBeCloseTo(0.1 + 2 * 0.0264, 4);
   });
 });
+
+
+describe("EKS review regressions", () => {
+  it("isolates cluster reads and mutations by account and region", async () => {
+    await activeCluster();
+    const other = { id: "other-account", accountId: "999999999999" };
+    expect(await eks.listClusters(other, region, view)).toEqual([]);
+    await fails(eks.describeCluster(other, region, "lab", view), "ResourceNotFoundException");
+    await fails(eks.getKubeconfig(other, region, "lab", view), "ResourceNotFoundException");
+    await fails(eks.getResources(other, region, "lab"), "ResourceNotFoundException");
+    await fails(eks.getMetrics(other, region, "lab", 60), "ResourceNotFoundException");
+    await fails(eks.deleteCluster(other, region, "lab"), "ResourceNotFoundException");
+    await fails(eks.createCluster(other, region, input(), view), "InvalidParameterException");
+    await fails(eks.describeCluster(account, "us-east-1", "lab", view), "ResourceNotFoundException");
+    expect(agent.kubeconfig).not.toHaveBeenCalled();
+    expect(agent.deleteCluster).not.toHaveBeenCalled();
+  });
+  it("enforces quotas for concurrent cluster and node-group creates", async () => {
+    const clusters = await Promise.allSettled([create(), create({ name: "another" })]);
+    expect(clusters.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(agent.createCluster).toHaveBeenCalledTimes(1);
+    await eks.syncAccount(account, region);
+    const groups = await Promise.allSettled([
+      eks.createNodeGroup(account, region, "lab", group()),
+      eks.createNodeGroup(account, region, "lab", group({ name: "other-workers" })),
+    ]);
+    expect(groups.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(agent.setNodeGroup).toHaveBeenCalledTimes(1);
+    expect(eks.getLimits(account.id).usage.nodes).toBe(2);
+  });
+  it("detects a lost ACTIVE control plane and stops its meter", async () => {
+    await activeCluster();
+    agent.clusterStatus.mockResolvedValue({ state: "deleted" });
+    const [c] = await eks.listClusters(account, region, view);
+    expect(c.status).toBe("FAILED");
+    expect(running()).toEqual([]);
+  });
+  it("retains billing and metadata when cluster cleanup fails, and allows retry", async () => {
+    const c = await activeCluster();
+    agent.deleteCluster.mockRejectedValueOnce(new Error("volume busy"));
+    await eks.deleteCluster(account, region, "lab");
+    await vi.waitFor(() => expect(vpcStore.getResource(account.id, c.id)?.state).toBe("FAILED"));
+    expect(running()).toHaveLength(1);
+    await eks.deleteCluster(account, region, "lab");
+    await vi.waitFor(() => expect(vpcStore.getResource(account.id, c.id)).toBeNull());
+    expect(running()).toEqual([]);
+  });
+  it("meters only existing nodes after a partial scale failure", async () => {
+    await activeCluster();
+    await eks.createNodeGroup(account, region, "lab", group());
+    await eks.syncAccount(account, region);
+    agent.nodeGroupStatus.mockResolvedValue({ state: "failed", desired: 2, message: "out of memory", nodes: [{ name: "existing", ready: true }] });
+    await eks.syncAccount(account, region);
+    expect(running().filter((m) => m.type === "EKS node")).toHaveLength(1);
+    expect((await eks.describeNodeGroup(account, region, "lab", "workers")).status).toBe("DEGRADED");
+    const calls = agent.setNodeGroup.mock.calls.length;
+    const retried = await eks.updateNodeGroup(account, region, "lab", "workers", { scaling: group().scaling });
+    expect(agent.setNodeGroup).toHaveBeenCalledTimes(calls + 1);
+    expect(retried.nodeGroup.status).toBe("UPDATING");
+  });
+  it("supports rapid meter restarts in the same millisecond", async () => {
+    await activeCluster({ version: "1.31" });
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      await eks.updateCluster(account, region, "lab", { version: "1.32" }, view);
+      await eks.syncAccount(account, region);
+      await eks.updateCluster(account, region, "lab", { version: "1.33" }, view);
+      expect(running()).toHaveLength(1);
+    } finally { clock.mockRestore(); }
+  });
+});

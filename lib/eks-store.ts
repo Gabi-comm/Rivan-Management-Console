@@ -31,6 +31,17 @@ const list = (accountUuid: string, region: string, type: string) => listResource
 export const SIM_MS = 8000;
 const SIM_DELETE_MS = 4000;
 
+// Serialize mutations across route bundles in the web process. In particular, a quota
+// check and its agent call/row insert must not overlap another create or scale request.
+const mutationState = globalThis as typeof globalThis & { eksMutationQueue?: Promise<unknown> };
+function serialized<T extends unknown[], R>(fn: (...args: T) => Promise<R>): (...args: T) => Promise<R> {
+  return (...args) => {
+    const result = (mutationState.eksMutationQueue ?? Promise.resolve()).then(() => fn(...args));
+    mutationState.eksMutationQueue = result.catch(() => {});
+    return result;
+  };
+}
+
 // ---------------- Errors ----------------
 
 export type EksErrorCode =
@@ -83,7 +94,7 @@ function stopMeters(accountUuid: string, prefix: string) {
   );
 }
 const startClusterMeter = (accountUuid: string, id: string, name: string, region: string, support: EksSupportType) =>
-  meter(accountUuid, `${id}@${Date.now()}`, "Elastic Kubernetes Service", "EKS cluster", name, region, clusterRate(support, region));
+  meter(accountUuid, `${id}@${Date.now()}-${hex(8)}`, "Elastic Kubernetes Service", "EKS cluster", name, region, clusterRate(support, region));
 
 /** Nodes are billed as EC2 instances of their type, one meter per node: <ng>:node:<n>. */
 function syncNodeMeters(accountUuid: string, ng: VpcResource, desired: number) {
@@ -91,7 +102,7 @@ function syncNodeMeters(accountUuid: string, ng: VpcResource, desired: number) {
   const have = new Set(live.map((r) => Number(r.id.split(":node:")[1].split("@")[0])));
   const label = `${String(ng.data.clusterName)}/${ng.name}`;
   for (let i = 0; i < desired; i++) {
-    if (!have.has(i)) meter(accountUuid, `${ng.id}:node:${i}@${Date.now()}`, "EC2 - Compute", "EKS node", `${label} node ${i + 1}`, ng.region, Number(ng.data.nodeHourlyRate));
+    if (!have.has(i)) meter(accountUuid, `${ng.id}:node:${i}@${Date.now()}-${hex(8)}`, "EC2 - Compute", "EKS node", `${label} node ${i + 1}`, ng.region, Number(ng.data.nodeHourlyRate));
   }
   for (const i of have) if (i >= desired) stopMeters(accountUuid, `${ng.id}:node:${i}`);
 }
@@ -190,6 +201,7 @@ const ROLE_ARN = /^arn:aws:iam::\d{12}:role\/[\w+=,.@/-]{1,512}$/;
 const ACCESS: EksEndpointAccess[] = ["private", "public", "public-and-private"];
 
 export function cleanEksTags(input: unknown): EksTag[] {
+  if (input !== undefined && !Array.isArray(input)) throw invalid({ tags: "Tags must be a list." });
   const raw = Array.isArray(input) ? input : [];
   if (raw.length > 50) throw invalid({ tags: "You can add up to 50 tags." });
   const seen = new Set<string>();
@@ -352,7 +364,7 @@ const toUpdate = (u: VpcResource): EksUpdate => ({
 const inflight = new Set<string>(); // background agent deletes in progress
 
 /** Bring transitional clusters and node groups up to date with the agent (or the simulation clock). */
-export async function syncAccount(account: Account, region: string): Promise<void> {
+async function syncAccountImpl(account: Account, region: string): Promise<void> {
   for (const c of clusterRows(account.id, region)) {
     await syncCluster(account, region, c).catch(() => {});
   }
@@ -361,7 +373,7 @@ export async function syncAccount(account: Account, region: string): Promise<voi
 async function syncCluster(account: Account, region: string, c: VpcResource) {
   const groups = groupRows(account.id, c.id);
   for (const g of groups) await syncGroup(account, region, c, g).catch(() => {});
-  if (!["CREATING", "UPDATING", "DELETING"].includes(c.state)) return;
+  if (!["CREATING", "UPDATING", "DELETING", "ACTIVE"].includes(c.state)) return;
   const since = Number(c.data.stateSince ?? c.createdAt);
   if (c.data.simulated || EKS_SIMULATED) {
     if (c.state === "DELETING") {
@@ -380,7 +392,7 @@ async function syncCluster(account: Account, region: string, c: VpcResource) {
     return;
   }
   const s = await eksAgent.clusterStatus(c.id);
-  if (s.state === "active") {
+  if (s.state === "active" && c.state !== "ACTIVE") {
     settleClusterActive(account, region, c, s.ca ?? null, s.hostPort ?? null);
     if (c.state === "CREATING") addNotification(account.id, "eks", `EKS cluster ${c.name} is active.`);
   } else if (s.state === "failed" || s.state === "deleted") {
@@ -407,7 +419,10 @@ async function syncGroup(account: Account, region: string, c: VpcResource, g: Vp
   const since = Number(g.data.stateSince ?? g.createdAt);
   const sim = !!g.data.simulated || EKS_SIMULATED;
   if (sim) {
-    if (g.state === "DELETING" && Date.now() - since > SIM_DELETE_MS) remove(account.id, g.id);
+    if (g.state === "DELETING" && Date.now() - since > SIM_DELETE_MS) {
+      stopNodeMetersFor(account.id, g.id);
+      remove(account.id, g.id);
+    }
     else if ((g.state === "CREATING" || g.state === "UPDATING") && Date.now() - since > SIM_MS) {
       patch(account.id, g, "ACTIVE", { failure: null });
       finishUpdates(account.id, region, c.id, g.name, true);
@@ -424,13 +439,21 @@ async function syncGroup(account: Account, region: string, c: VpcResource, g: Vp
   const s = await eksAgent.nodeGroupStatus(c.id, g.id);
   const was = g.state;
   if (s.state === "scaling") return;
+  // Once an operation ends, bill the containers that actually exist, including a
+  // partial scale failure, rather than continuing to charge for missing nodes.
+  if (s.desired !== undefined) syncNodeMeters(account.id, g, s.nodes.length);
   if (s.state === "failed") {
     const message = s.message ?? "Nodes failed to start.";
     if (was === "CREATING") {
       patch(account.id, g, "CREATE_FAILED", { failure: message });
-      stopNodeMetersFor(account.id, g.id);
+      if (s.desired === undefined) stopNodeMetersFor(account.id, g.id);
     } else patch(account.id, g, "DEGRADED", { failure: message });
     finishUpdates(account.id, region, c.id, g.name, false, message);
+    return;
+  }
+  const desired = (g.data.scaling as EksScaling).desiredSize;
+  if (s.state === "active" && s.desired !== undefined && s.nodes.length !== desired) {
+    patch(account.id, g, "DEGRADED", { failure: "Node count differs from the desired size. Apply the scaling configuration again." });
     return;
   }
   if (s.state === "active" && was !== "ACTIVE") {
@@ -445,6 +468,7 @@ async function syncGroup(account: Account, region: string, c: VpcResource, g: Vp
 }
 
 function finalizeClusterDelete(account: Account, region: string, c: VpcResource) {
+  stopMeters(account.id, c.id);
   remove(account.id, c.id);
   for (const u of list(account.id, region, "eks-update").filter((x) => x.data.clusterId === c.id)) remove(account.id, u.id);
   addNotification(account.id, "eks", `Deleted EKS cluster ${c.name}.`);
@@ -466,7 +490,7 @@ function startAgentGroupDelete(account: Account, c: VpcResource, g: VpcResource)
   if (inflight.has(g.id)) return;
   inflight.add(g.id);
   eksAgent.deleteNodeGroup(c.id, g.id)
-    .then(() => remove(account.id, g.id))
+    .then(() => { stopNodeMetersFor(account.id, g.id); remove(account.id, g.id); })
     .catch((err: unknown) => {
       const row = getResource(account.id, g.id);
       if (row) patch(account.id, row, "DELETE_FAILED", { failure: err instanceof Error ? err.message : "Deleting the node group failed." });
@@ -508,7 +532,7 @@ export async function describeNodeGroup(account: Account, region: string, name: 
 
 // ---------------- Create cluster ----------------
 
-export async function createCluster(account: Account, region: string, input: EksCreateClusterInput, ctx: ViewContext): Promise<EksCluster> {
+async function createClusterImpl(account: Account, region: string, input: EksCreateClusterInput, ctx: ViewContext): Promise<EksCluster> {
   const errors: Record<string, string> = {};
   const name = String(input.name ?? "").trim();
   if (!NAME.test(name)) errors.name = "Use 1 to 100 letters, numbers, hyphens and underscores, starting with a letter or number.";
@@ -577,8 +601,8 @@ export async function createCluster(account: Account, region: string, input: Eks
 
 // ---------------- Update / delete cluster ----------------
 
-export async function updateCluster(account: Account, region: string, name: string, input: EksUpdateClusterInput, ctx: ViewContext) {
-  await syncAccount(account, region);
+async function updateClusterImpl(account: Account, region: string, name: string, input: EksUpdateClusterInput, ctx: ViewContext) {
+  await syncAccountImpl(account, region);
   const c = clusterByName(account.id, region, name);
   if (input.tags !== undefined) patch(account.id, c, null, { tags: cleanEksTags(input.tags) });
   const row = getResource(account.id, c.id)!;
@@ -628,8 +652,8 @@ export async function updateCluster(account: Account, region: string, name: stri
   };
 }
 
-export async function deleteCluster(account: Account, region: string, name: string) {
-  await syncAccount(account, region);
+async function deleteClusterImpl(account: Account, region: string, name: string) {
+  await syncAccountImpl(account, region);
   const c = clusterByName(account.id, region, name);
   if (groupRows(account.id, c.id).length) {
     throw new EksError("ResourceInUseException", "Cluster has nodegroups attached. Delete the node groups first.");
@@ -637,15 +661,14 @@ export async function deleteCluster(account: Account, region: string, name: stri
   if (!["ACTIVE", "FAILED"].includes(c.state)) {
     throw new EksError("ResourceInUseException", `The cluster is ${c.state}. Wait until it is ACTIVE (or FAILED) to delete it.`);
   }
-  stopMeters(account.id, c.id);
   const next = patch(account.id, c, "DELETING", { stateSince: Date.now() });
   if (!EKS_SIMULATED && !c.data.simulated) startAgentDelete(account, region, next);
 }
 
 // ---------------- Node groups ----------------
 
-export async function createNodeGroup(account: Account, region: string, clusterName: string, input: EksCreateNodeGroupInput) {
-  await syncAccount(account, region);
+async function createNodeGroupImpl(account: Account, region: string, clusterName: string, input: EksCreateNodeGroupInput) {
+  await syncAccountImpl(account, region);
   const c = clusterByName(account.id, region, clusterName);
   const errors: Record<string, string> = {};
   const name = String(input.name ?? "").trim();
@@ -660,6 +683,7 @@ export async function createNodeGroup(account: Account, region: string, clusterN
   if (c.state !== "ACTIVE") throw new EksError("ResourceInUseException", `The cluster is ${c.state}. Wait until it is ACTIVE to add node groups.`);
   if (groupRows(account.id, c.id).some((g) => g.name === name)) throw invalid({ name: `A node group named ${name} already exists in this cluster.` });
   const clusterSubnets = (c.data.subnetIds as string[]) ?? [];
+  if (input.subnetIds !== undefined && !Array.isArray(input.subnetIds)) throw invalid({ subnetIds: "Subnets must be a list." });
   const subnetIds = [...new Set(input.subnetIds?.length ? input.subnetIds.map(String) : clusterSubnets)];
   if (!subnetIds.length || subnetIds.some((s) => !clusterSubnets.includes(s))) throw invalid({ subnetIds: "Choose subnets that belong to the cluster." });
   checkNodeLimits(account.id, scaling.desiredSize);
@@ -688,8 +712,8 @@ export async function createNodeGroup(account: Account, region: string, clusterN
 
 const nodeMaxCpus = () => Math.max(1, Number(process.env.EKS_NODE_MAX_CPUS) || 2);
 
-export async function updateNodeGroup(account: Account, region: string, clusterName: string, ngName: string, input: EksUpdateNodeGroupInput) {
-  await syncAccount(account, region);
+async function updateNodeGroupImpl(account: Account, region: string, clusterName: string, ngName: string, input: EksUpdateNodeGroupInput) {
+  await syncAccountImpl(account, region);
   const c = clusterByName(account.id, region, clusterName);
   const g = groupByName(account.id, c, ngName);
   if (input.tags !== undefined) patch(account.id, g, null, { tags: cleanEksTags(input.tags) });
@@ -702,16 +726,17 @@ export async function updateNodeGroup(account: Account, region: string, clusterN
     if (c.state !== "ACTIVE") throw new EksError("ResourceInUseException", `The cluster is ${c.state}. Wait until it is ACTIVE.`);
     const scaling = cleanScaling(input.scaling);
     const old = row.data.scaling as EksScaling;
-    if (scaling.desiredSize !== old.desiredSize || scaling.minSize !== old.minSize || scaling.maxSize !== old.maxSize) {
+    const reconcile = row.state === "DEGRADED";
+    if (reconcile || scaling.desiredSize !== old.desiredSize || scaling.minSize !== old.minSize || scaling.maxSize !== old.maxSize) {
       checkNodeLimits(account.id, scaling.desiredSize - old.desiredSize);
       const type = findNodeType(String(row.data.instanceType))!;
-      if (!EKS_SIMULATED && !row.data.simulated && scaling.desiredSize !== old.desiredSize) {
+      if (!EKS_SIMULATED && !row.data.simulated && (reconcile || scaling.desiredSize !== old.desiredSize)) {
         await requireAvailable();
         await eksAgent.setNodeGroup(c.id, g.id, {
           count: scaling.desiredSize, memMb: labMemoryMb(type.memoryGiB), cpus: Math.min(type.vcpu, nodeMaxCpus()), version: String(row.data.version),
         });
       }
-      row = patch(account.id, row, scaling.desiredSize !== old.desiredSize ? "UPDATING" : row.state, { scaling, stateSince: Date.now() });
+      row = patch(account.id, row, reconcile || scaling.desiredSize !== old.desiredSize ? "UPDATING" : row.state, { scaling, stateSince: Date.now() });
       syncNodeMeters(account.id, row, scaling.desiredSize);
       updateId = recordUpdate(account, region, c, "ScalingConfigUpdate",
         `Change scaling of ${ngName} to min ${scaling.minSize}, max ${scaling.maxSize}, desired ${scaling.desiredSize}.`, ngName);
@@ -725,14 +750,13 @@ export async function updateNodeGroup(account: Account, region: string, clusterN
   };
 }
 
-export async function deleteNodeGroup(account: Account, region: string, clusterName: string, ngName: string) {
-  await syncAccount(account, region);
+async function deleteNodeGroupImpl(account: Account, region: string, clusterName: string, ngName: string) {
+  await syncAccountImpl(account, region);
   const c = clusterByName(account.id, region, clusterName);
   const g = groupByName(account.id, c, ngName);
   if (["CREATING", "UPDATING", "DELETING"].includes(g.state)) {
     throw new EksError("ResourceInUseException", `The node group is ${g.state}. Wait until it finishes to delete it.`);
   }
-  stopNodeMetersFor(account.id, g.id);
   const next = patch(account.id, g, "DELETING", { stateSince: Date.now() });
   if (!EKS_SIMULATED && !g.data.simulated) startAgentGroupDelete(account, c, next);
   addNotification(account.id, "eks", `Deleting node group ${ngName} in cluster ${clusterName}.`);
@@ -746,8 +770,8 @@ export async function listAddons(account: Account, region: string, name: string)
   return { addons: (c.data.addons as EksAddon[]) ?? [], catalog: EKS_ADDONS };
 }
 
-export async function installAddon(account: Account, region: string, name: string, addon: string) {
-  await syncAccount(account, region);
+async function installAddonImpl(account: Account, region: string, name: string, addon: string) {
+  await syncAccountImpl(account, region);
   const c = clusterByName(account.id, region, name);
   const item = EKS_ADDONS.find((a) => a.name === addon);
   if (!item) throw invalid({ name: "Choose an add-on from the list." });
@@ -760,11 +784,11 @@ export async function installAddon(account: Account, region: string, name: strin
   patch(account.id, c, null, { addons: [...addons, { name: item.name, version: addonVersion(item.name, String(c.data.version)), status: "ACTIVE", fixed: item.fixed, createdAt: Date.now() }] });
   recordUpdate(account, region, c, "AddonUpdate", `Install add-on ${item.name}.`);
   finishUpdates(account.id, region, c.id, null, true);
-  return listAddons(account, region, name);
+  return { addons: (getResource(account.id, c.id)!.data.addons as EksAddon[]) ?? [], catalog: EKS_ADDONS };
 }
 
-export async function removeAddon(account: Account, region: string, name: string, addon: string) {
-  await syncAccount(account, region);
+async function removeAddonImpl(account: Account, region: string, name: string, addon: string) {
+  await syncAccountImpl(account, region);
   const c = clusterByName(account.id, region, name);
   const item = EKS_ADDONS.find((a) => a.name === addon);
   if (!item) throw new EksError("ResourceNotFoundException", `No add-on found for name: ${addon}.`);
@@ -778,7 +802,7 @@ export async function removeAddon(account: Account, region: string, name: string
   patch(account.id, c, null, { addons: addons.filter((a) => a.name !== item.name) });
   recordUpdate(account, region, c, "AddonUpdate", `Remove add-on ${item.name}.`);
   finishUpdates(account.id, region, c.id, null, true);
-  return listAddons(account, region, name);
+  return { addons: (getResource(account.id, c.id)!.data.addons as EksAddon[]) ?? [], catalog: EKS_ADDONS };
 }
 
 // ---------------- Kubeconfig, resources, metrics ----------------
@@ -836,3 +860,21 @@ export function agentToEks(err: unknown): EksError | unknown {
   }
   return err;
 }
+
+export const syncAccount = serialized(syncAccountImpl);
+
+export const createCluster = serialized(createClusterImpl);
+
+export const updateCluster = serialized(updateClusterImpl);
+
+export const deleteCluster = serialized(deleteClusterImpl);
+
+export const createNodeGroup = serialized(createNodeGroupImpl);
+
+export const updateNodeGroup = serialized(updateNodeGroupImpl);
+
+export const deleteNodeGroup = serialized(deleteNodeGroupImpl);
+
+export const installAddon = serialized(installAddonImpl);
+
+export const removeAddon = serialized(removeAddonImpl);

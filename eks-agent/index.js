@@ -35,6 +35,9 @@ const ALLOW_PRIVILEGED = process.env.EKS_ALLOW_PRIVILEGED === "1";
 const NODE_MAX_MB = Number(process.env.EKS_NODE_MAX_MB || 1024);
 const METRIC_POINTS = 24 * 60; // one sample a minute for 24 hours
 const MAX_NODES_PER_GROUP = 10;
+const NODE_MAX_CPUS = Number(process.env.EKS_NODE_MAX_CPUS || 2);
+const reservedPorts = new Set();
+let recovering = true;
 
 const secretValue = process.env.SESSION_SECRET;
 if (!secretValue || secretValue.length < 16) {
@@ -146,7 +149,7 @@ async function inspectOrNull(name) {
 }
 
 async function usedPorts() {
-  const list = await docker.listContainers({ all: true, filters: { label: ["rivan.role=eks"] } });
+  const list = await docker.listContainers({ all: true });
   const ports = new Set();
   for (const c of list) {
     const inspect = await docker.getContainer(c.Id).inspect().catch(() => null);
@@ -157,9 +160,14 @@ async function usedPorts() {
 
 async function pickPort(preferred) {
   const used = await usedPorts();
-  if (preferred && !used.has(preferred)) return preferred;
-  for (let p = PORT_MIN; p <= PORT_MAX; p++) if (!used.has(p)) return p;
-  throw new Error("no free public ports left");
+  const candidates = [...(preferred ? [preferred] : []), ...Array.from({ length: PORT_MAX - PORT_MIN + 1 }, (_, i) => PORT_MIN + i)];
+  for (const p of candidates) {
+    if (p >= PORT_MIN && p <= PORT_MAX && !used.has(p) && !reservedPorts.has(p)) {
+      reservedPorts.add(p); // reserve before yielding to another create/modify
+      return p;
+    }
+  }
+  throw new Conflict("no free public ports left");
 }
 
 function hostPortOf(info) {
@@ -194,7 +202,9 @@ const kubectl = (container, args, timeoutMs) => run(container, [...KUBECTL, ...a
 // ---------------- Spec files ----------------
 
 function saveSpec(spec) {
-  fs.writeFileSync(specFile(spec.id), JSON.stringify(spec), { mode: 0o600 });
+  const target = specFile(spec.id);
+  fs.writeFileSync(`${target}.tmp`, JSON.stringify(spec), { mode: 0o600 });
+  fs.renameSync(`${target}.tmp`, target);
 }
 function loadSpec(id) {
   try {
@@ -355,9 +365,22 @@ async function nodeContainers(id, ng) {
   }));
 }
 
+async function ignoreMissing(promise) {
+  return promise.catch((err) => { if (err.statusCode !== 404) throw err; });
+}
 async function removeContainerAndVolume(name) {
-  await docker.getContainer(name).remove({ force: true, v: true }).catch(() => {});
-  await docker.getVolume(volumeFor(name)).remove({ force: true }).catch(() => {});
+  await ignoreMissing(docker.getContainer(name).remove({ force: true, v: true }));
+  await ignoreMissing(docker.getVolume(volumeFor(name)).remove({ force: true }));
+}
+
+// Keep the name until both removals succeed: after a container is gone Docker can no
+// longer discover its named volume from container labels on the next retry/restart.
+async function removeManaged(id, name) {
+  const spec = loadSpec(id);
+  saveSpec({ ...spec, cleanup: [...new Set([...(spec.cleanup ?? []), name])] });
+  await removeContainerAndVolume(name);
+  const current = loadSpec(id);
+  saveSpec({ ...current, cleanup: (current.cleanup ?? []).filter((n) => n !== name) });
 }
 
 /** Which nodes does Kubernetes report as Ready? name -> boolean */
@@ -375,21 +398,27 @@ async function readyNodes(id) {
 // ---------------- Cluster operations ----------------
 
 async function provisionCluster(spec) {
+  let hostPort;
   work.set(spec.id, { phase: "creating" });
   try {
     const rt = await requireRuntime();
     await ensureNetwork();
     await ensureImage(VERSIONS[spec.version]);
-    const hostPort = spec.public ? await pickPort() : null;
-    await createServer(spec, rt.runtime, hostPort);
+    const existing = await inspectOrNull(serverName(spec.id));
+    hostPort = existing ? hostPortOf(existing) : spec.public ? await pickPort() : null;
+    if (!existing) await createServer(spec, rt.runtime, hostPort);
     await waitServerReady(spec);
     await applyAddons(spec);
+    saveSpec({ ...loadSpec(spec.id), operation: null, failure: null });
     work.delete(spec.id);
     log("cluster ready", spec.id);
   } catch (err) {
     log("cluster create failed", spec.id, err.message);
     work.set(spec.id, { phase: "failed", message: err.message });
-    await removeContainerAndVolume(serverName(spec.id));
+    saveSpec({ ...loadSpec(spec.id), operation: "failed", failure: err.message });
+    await removeManaged(spec.id, serverName(spec.id)).catch((cleanup) => log("cleanup failed", spec.id, cleanup.message));
+  } finally {
+    reservedPorts.delete(hostPort);
   }
 }
 
@@ -397,43 +426,68 @@ async function applyAddons(spec) {
   const container = docker.getContainer(serverName(spec.id));
   for (const [addon, deployment] of Object.entries(ADDON_DEPLOYMENTS)) {
     const want = spec.addons?.[addon] !== false;
-    await kubectl(container, ["-n", "kube-system", "scale", `deployment/${deployment}`, `--replicas=${want ? 1 : 0}`], 20_000).catch(() => {});
+    let result;
+    // /readyz can succeed before the bundled deployments have been installed.
+    for (let attempt = 0; attempt < 20; attempt++) {
+      result = await kubectl(container, ["-n", "kube-system", "scale", `deployment/${deployment}`, `--replicas=${want ? 1 : 0}`], 20_000);
+      if (result.exitCode === 0) break;
+      if (!result.stderr.includes("NotFound")) break;
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+    }
+    if (result.exitCode !== 0) throw new Error(result.stderr.trim() || `couldn't configure ${addon}`);
   }
 }
 
 /** Recreate the control plane (and the nodes) for a version upgrade or a public-port change. */
 async function modifyCluster(id, changes) {
-  const spec = { ...loadSpec(id), ...changes };
+  const previous = loadSpec(id);
+  const spec = { ...previous, ...changes, operation: "updating",
+    upgradeNodes: previous.upgradeNodes || !!(changes.version && changes.version !== previous.version) };
+  if (spec.upgradeNodes) spec.groups = Object.fromEntries(Object.entries(spec.groups ?? {}).map(([ng, group]) => [ng, { ...group, version: spec.version }]));
+  saveSpec(spec); // durable intent, before replacing any containers
+  let hostPort;
   work.set(id, { phase: "updating" });
   try {
     const rt = await requireRuntime();
-    const upgrading = changes.version && changes.version !== loadSpec(id).version;
+    const upgrading = spec.upgradeNodes;
     const name = serverName(id);
     const old = await inspectOrNull(name);
     const keepPort = hostPortOf(old);
     await ensureImage(VERSIONS[spec.version]);
-    await docker.getContainer(name).remove({ force: true, v: false }).catch(() => {});
-    const hostPort = spec.public ? await pickPort(keepPort ?? undefined) : null;
+    await ignoreMissing(docker.getContainer(name).remove({ force: true, v: false }));
+    hostPort = spec.public ? await pickPort(keepPort ?? undefined) : null;
     await createServer(spec, rt.runtime, hostPort);
     await waitServerReady(spec);
     if (upgrading) {
       // Rolling replace of every node onto the new image; each keeps its volume.
       for (const n of await nodeContainers(id)) {
-        await docker.getContainer(n.name).remove({ force: true, v: false }).catch(() => {});
+        // Re-registration uses a new /etc/rancher/node password after recreation.
+        // Delete the old Node and its k3s password secret first.
+        const removed = await kubectl(docker.getContainer(name), ["delete", "node", n.name, "--ignore-not-found=true"], 30_000);
+        if (removed.exitCode !== 0) throw new Error(removed.stderr || "couldn't remove old node registration");
+        const password = await kubectl(docker.getContainer(name), ["-n", "kube-system", "delete", "secret", `${n.name}.node-password.k3s`, "--ignore-not-found=true"], 30_000);
+        if (password.exitCode !== 0) throw new Error(password.stderr || "couldn't remove old node password");
+        await ignoreMissing(docker.getContainer(n.name).remove({ force: true, v: false }));
         await createNode(spec, n.ng, n.index, rt.runtime, { memMb: n.memMb, cpus: n.cpus }, spec.version);
       }
     }
-    saveSpec(spec);
+    await applyAddons(spec);
+    saveSpec({ ...loadSpec(id), operation: null, upgradeNodes: false, failure: null });
     work.delete(id);
   } catch (err) {
     log("cluster modify failed", id, err.message);
     work.set(id, { phase: "failed", message: err.message });
+    saveSpec({ ...spec, operation: "failed", failure: err.message });
+  } finally {
+    reservedPorts.delete(hostPort);
   }
 }
 
 async function deleteCluster(id) {
-  for (const n of await nodeContainers(id)) await removeContainerAndVolume(n.name);
-  await removeContainerAndVolume(serverName(id));
+  saveSpec({ ...(fs.existsSync(specFile(id)) ? loadSpec(id) : { id, groups: {} }), operation: "deleting" });
+  for (const name of loadSpec(id).cleanup ?? []) await removeManaged(id, name);
+  for (const n of await nodeContainers(id)) await removeManaged(id, n.name);
+  await removeManaged(id, serverName(id));
   fs.rmSync(specFile(id), { force: true });
   for (const key of [...work.keys()]) if (key === id || key.startsWith(`${id}/`)) work.delete(key);
   for (const key of [...metrics.keys()]) if (key.startsWith(`rivaneks-${id}`)) metrics.delete(key);
@@ -442,6 +496,8 @@ async function deleteCluster(id) {
 async function clusterStatus(id) {
   const w = work.get(id);
   const info = await inspectOrNull(serverName(id));
+  const spec = fs.existsSync(specFile(id)) ? loadSpec(id) : null;
+  if (w?.phase === "failed" || spec?.operation === "failed") return { state: "failed", message: w?.message ?? spec.failure, hostPort: hostPortOf(info) };
   if (w && w.phase !== "failed") return { state: w.phase, hostPort: hostPortOf(info) };
   if (!info) return w ? { state: "failed", message: w.message } : { state: "deleted" };
   if (!info.State.Running) return { state: "failed", message: "the control plane container isn't running", hostPort: hostPortOf(info) };
@@ -462,11 +518,13 @@ async function clusterStatus(id) {
 async function setNodeGroup(id, ng, body) {
   const spec = loadSpec(id);
   const desired = checkNumber(body.count, 0, MAX_NODES_PER_GROUP, "node count");
+  if (!Number.isInteger(desired)) throw new BadRequest("node count must be an integer");
   const memMb = Math.round(checkNumber(body.memMb, 256, NODE_MAX_MB, "node memory"));
-  const cpus = checkNumber(body.cpus, 0.25, 8, "node CPUs");
+  const cpus = checkNumber(body.cpus, 0.25, NODE_MAX_CPUS, "node CPUs");
   const version = checkVersion(body.version ?? spec.version);
   const key = `${id}/${ng}`;
   if (work.get(key)?.phase === "scaling") throw new Conflict("that node group is still changing");
+  saveSpec({ ...spec, groups: { ...spec.groups, [ng]: { count: desired, memMb, cpus, version } } });
   work.set(key, { phase: "scaling", desired });
   (async () => {
     try {
@@ -479,7 +537,7 @@ async function setNodeGroup(id, ng, body) {
         for (const n of existing.slice(desired).reverse()) {
           const server = docker.getContainer(serverName(id));
           await kubectl(server, ["delete", "node", n.name, "--wait=false"], 15_000).catch(() => {});
-          await removeContainerAndVolume(n.name);
+          await removeManaged(id, n.name);
         }
       } else {
         const used = new Set(existing.map((n) => n.index));
@@ -503,25 +561,33 @@ async function nodeGroupStatus(id, ng) {
   const nodes = await nodeContainers(id, ng);
   const ready = await readyNodes(id);
   const list = nodes.map((n) => ({ name: n.name, ready: n.running && ready.get(n.name) === true }));
-  if (w?.phase === "failed") return { state: "failed", message: w.message, nodes: list };
+  if (w?.phase === "failed") return { state: "failed", desired: loadSpec(id).groups?.[ng]?.count, message: w.message, nodes: list };
   if (w?.phase === "scaling") return { state: "scaling", desired: w.desired, nodes: list };
-  const down = list.some((n) => !n.ready);
-  return { state: down ? "degraded" : "active", nodes: list };
+  const desired = loadSpec(id).groups?.[ng]?.count;
+  const down = (desired !== undefined && list.length !== desired) || list.some((n) => !n.ready);
+  return { state: down ? "degraded" : "active", desired, nodes: list };
 }
 
 async function deleteNodeGroup(id, ng) {
+  const current = loadSpec(id);
+  if (current.groups?.[ng]) saveSpec({ ...current, groups: { ...current.groups, [ng]: { ...current.groups[ng], count: 0 } } });
   const server = docker.getContainer(serverName(id));
+  for (const name of loadSpec(id).cleanup ?? []) if (name.startsWith(`rivaneks-${id}-${ng}-`)) await removeManaged(id, name);
   for (const n of await nodeContainers(id, ng)) {
     await kubectl(server, ["delete", "node", n.name, "--wait=false"], 15_000).catch(() => {});
-    await removeContainerAndVolume(n.name);
+    await removeManaged(id, n.name);
   }
+  const spec = loadSpec(id);
+  const groups = { ...spec.groups };
+  delete groups[ng];
+  saveSpec({ ...spec, groups });
   work.delete(`${id}/${ng}`);
 }
 
 // ---------------- Kubeconfig ----------------
 
 async function kubeconfig(id, server, contextName) {
-  const spec = loadSpec(id);
+  loadSpec(id);
   const container = docker.getContainer(serverName(id));
   const [cfg, ca] = await Promise.all([
     run(container, ["cat", "/etc/rancher/k3s/k3s.yaml"]),
@@ -532,12 +598,9 @@ async function kubeconfig(id, server, contextName) {
   const cert = grab("client-certificate-data");
   const key = grab("client-key-data");
   if (!cert || !key) throw new Error("couldn't read the cluster credentials");
-  const url = new URL(server);
-  // Only a host named in the certificate can be verified; anything else skips verification.
-  const known = url.hostname === serverName(id) || spec.sans.includes(url.hostname);
-  const clusterTls = known
-    ? `    certificate-authority-data: ${Buffer.from(ca.stdout).toString("base64")}`
-    : "    insecure-skip-tls-verify: true";
+  // Keep verification enabled even when an operator changes the public hostname.
+  // A missing SAN should fail closed rather than expose cluster-admin credentials.
+  const clusterTls = `    certificate-authority-data: ${Buffer.from(ca.stdout).toString("base64")}`;
   return `apiVersion: v1
 kind: Config
 clusters:
@@ -674,7 +737,7 @@ async function route(req, res) {
   }
   const token = (req.headers.authorization ?? "").replace(/^Bearer /, "");
   try {
-    await jwtVerify(token, secret, { audience: "eks-agent", issuer: "rivan-console" });
+    await jwtVerify(token, secret, { audience: "eks-agent", issuer: "rivan-console", subject: "rivan-console", algorithms: ["HS256"] });
   } catch {
     return send(res, 401, { error: "unauthorized" });
   }
@@ -682,6 +745,7 @@ async function route(req, res) {
   const parts = url.pathname.split("/").filter(Boolean); // ["clusters", id, "nodegroups", ng]
   const [root, id, sub, arg] = parts;
   const m = req.method;
+  if (recovering && m !== "GET") throw new Conflict("the agent is recovering cluster operations");
 
   if (root === "info" && m === "GET") return send(res, 200, { ...(await runtimeInfo()), publicHost: PUBLIC_HOST || null });
   if (root !== "clusters") return send(res, 404, { error: "not found" });
@@ -696,6 +760,8 @@ async function route(req, res) {
     await requireRuntime();
     const spec = {
       id: b.id,
+      operation: "creating",
+      groups: {},
       version: b.version,
       public: !!b.public,
       sans,
@@ -707,6 +773,9 @@ async function route(req, res) {
     return send(res, 202, { state: "creating" });
   }
   checkId(id);
+  // All cluster operations share one lifecycle lock, including node-group work.
+  const busy = [...work.entries()].some(([key, value]) => (key === id || key.startsWith(`${id}/`)) && value.phase !== "failed");
+  if (m !== "GET" && busy) throw new Conflict("the cluster or a node group is still changing");
 
   if (!sub && m === "GET") return send(res, 200, await clusterStatus(id));
   if (!sub && m === "DELETE") {
@@ -747,8 +816,8 @@ async function route(req, res) {
     const b = await body(req);
     const spec = loadSpec(id);
     spec.addons = { ...spec.addons, [arg]: !!b.enabled };
-    saveSpec(spec);
     await applyAddons(spec);
+    saveSpec(spec);
     return send(res, 200, { ok: true });
   }
   if (sub === "nodegroups" && arg) {
@@ -766,6 +835,27 @@ async function route(req, res) {
   return send(res, 404, { error: "not found" });
 }
 
+// Resume durable intents after an agent restart. Existing containers are adopted.
+async function recover() {
+  for (const file of fs.readdirSync(path.join(DATA_DIR, "clusters"))) {
+    if (!file.endsWith(".json")) continue;
+    const id = file.slice(0, -5);
+    try {
+      const spec = loadSpec(checkId(id));
+      if (spec.operation === "deleting") { await deleteCluster(id); continue; }
+      for (const name of spec.cleanup ?? []) await removeManaged(id, name);
+      if (spec.operation === "failed") continue;
+      if (spec.operation === "creating") await provisionCluster(spec);
+      else if (spec.operation === "updating") await modifyCluster(id, {});
+      else if (await inspectOrNull(serverName(id))) await applyAddons(spec);
+      if (work.get(id)?.phase === "failed") continue;
+      for (const [ng, group] of Object.entries(loadSpec(id).groups ?? {})) {
+        await setNodeGroup(id, ng, group);
+      }
+    } catch (err) { log("recovery failed", id, err.message); }
+  }
+}
+
 http
   .createServer((req, res) => {
     route(req, res).catch((err) => {
@@ -776,4 +866,7 @@ http
       send(res, 500, { error: err.message });
     });
   })
-  .listen(PORT, () => log(`Rivan EKS agent listening on :${PORT}`));
+  .listen(PORT, () => {
+    log(`Rivan EKS agent listening on :${PORT}`);
+    recover().catch((err) => log("recovery failed", err.message)).finally(() => { recovering = false; });
+  });

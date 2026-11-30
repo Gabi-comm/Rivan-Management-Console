@@ -323,6 +323,7 @@ All settings live in `.env`. Copy them from [.env.example](.env.example).
 | `EKS_MAX_NODES_PER_ACCOUNT` | `3` | Desired nodes one account may run. |
 | `EKS_MAX_NODES_TOTAL` | `8` | Nodes across the whole lab server. |
 | `EKS_NODE_MAX_MB` | `1024` | Memory cap per node container (smaller instance types get less). |
+| `EKS_NODE_MAX_CPUS` | `2` | Hard CPU cap per node container (smaller instance types get less). |
 | `EKS_PUBLIC_HOST` | *(empty)* | Host shown for public cluster endpoints. Empty means the host in the browser's address bar. |
 | `EKS_ALLOW_PRIVILEGED` | `0` | `1` runs EKS containers `--privileged` when Sysbox is missing. Trusted single-user labs only. |
 
@@ -437,3 +438,40 @@ docker compose logs -f nginx          # web server
 - The shell gateway and the RDS agent both mount the Docker socket, which is root-level access on the VM. Neither has a published port, and both accept only short-lived tokens signed with `SESSION_SECRET`. Keep `.env` private.
 - Public RDS databases are reachable from the whole LAN on ports 20000-20999. Use strong database passwords.
 - Keep a copy of the encryption key (`S3_MASTER_KEY`, or `SESSION_SECRET`) with your backups. It protects S3 objects and access-key secrets.
+
+
+### EKS runtime limits and recovery
+
+Node containers have Docker `Memory`, `MemorySwap` (no additional swap), and `NanoCpus`
+limits. On Ubuntu 24.04 with Sysbox 0.7.2, kubelet can still advertise the VM's full CPU
+and memory capacity in `kubectl get nodes`. This is a known lab limitation: the advertised
+capacity is not the Docker allowance, and the scheduler can overcommit a node. Size workload
+requests for the configured lab limits. Kubelet reserved-resource flags affect allocatable
+resources, not capacity; the agent does not guess host-dependent reservations.
+
+Verify the actual Docker limits on the VM (substitute a node container name):
+
+```bash
+docker inspect rivaneks-CLUSTER-NODEGROUP-0 \
+  --format 'Memory={{.HostConfig.Memory}} MemorySwap={{.HostConfig.MemorySwap}} NanoCpus={{.HostConfig.NanoCpus}}'
+```
+
+The agent persists create, update, delete, desired-node and pending-volume-cleanup intent
+under its `/data` volume. On restart it adopts existing containers and resumes unfinished
+operations. Failed operations remain visible rather than being reported as active. Add-on
+replica settings are reapplied after a control-plane replacement and on agent startup;
+a k3s manifest reconciliation or control-plane-only restart can still reset them. kube-proxy
+is built into k3s; its Wave 1 add-on entry is metadata only.
+
+Run one web process and one EKS agent, as in the supplied Compose file. The console serializes
+mutations and state settling in that process to enforce quotas for overlapping requests.
+Multiple web replicas require database-backed reservations before they are supported. The
+internal agent trusts the console's service JWT and receives opaque resource IDs; account
+ownership is checked in the authenticated console API/store, not independently by the agent.
+The shared `rivanshell-net` network belongs to RivanShell and remains after cluster deletion.
+Container removal releases public port bindings; failed named-volume removal remains retryable,
+and successful deletion stops the associated billing meters.
+
+Downloaded real-cluster kubeconfigs always verify the cluster CA and hostname. If
+`EKS_PUBLIC_HOST` changes, recreate the cluster with the new host in its TLS SANs before
+using that endpoint; the agent no longer silently disables certificate verification.
