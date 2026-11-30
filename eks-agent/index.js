@@ -226,24 +226,34 @@ plugins:
         namespaces: [kube-system]
 `;
 
-/** A one-file tar archive, so the PSA config can be placed in the container before it starts. */
-function tarOfFile(name, content, mode = 0o444) {
+/**
+ * A tar archive holding one file plus its parent directories, so the PSA config can be
+ * placed in the container before it starts (putArchive does not create missing parents).
+ */
+function tarOfFile(path, content, mode = 0o444) {
+  const parts = path.split("/");
+  const blocks = [];
+  for (let i = 1; i < parts.length; i++) blocks.push(tarHeader(parts.slice(0, i).join("/") + "/", 0, 0o755, "5"));
   const body = Buffer.from(content);
+  blocks.push(tarHeader(path, body.length, mode, "0"), body, Buffer.alloc((512 - (body.length % 512)) % 512));
+  return Buffer.concat([...blocks, Buffer.alloc(1024)]);
+}
+
+function tarHeader(name, size, mode, type) {
   const header = Buffer.alloc(512);
   header.write(name, 0, 100, "utf8");
-  header.write(mode.toString(8).padStart(7, "0") + "\0", 100);
-  header.write("0000000\0", 108);
-  header.write("0000000\0", 116);
-  header.write(body.length.toString(8).padStart(11, "0") + "\0", 124);
-  header.write(Math.floor(Date.now() / 1000).toString(8).padStart(11, "0") + "\0", 136);
+  header.write(mode.toString(8).padStart(7, "0") + " ", 100);
+  header.write("0000000 ", 108);
+  header.write("0000000 ", 116);
+  header.write(size.toString(8).padStart(11, "0") + " ", 124);
+  header.write(Math.floor(Date.now() / 1000).toString(8).padStart(11, "0") + " ", 136);
   header.write("        ", 148);
-  header.write("0", 156);
-  header.write("ustar\0" + "00", 257);
+  header.write(type, 156);
+  header.write("ustar " + "00", 257);
   let sum = 0;
   for (const b of header) sum += b;
-  header.write(sum.toString(8).padStart(6, "0") + "\0 ", 148);
-  const pad = Buffer.alloc((512 - (body.length % 512)) % 512);
-  return Buffer.concat([header, body, pad, Buffer.alloc(1024)]);
+  header.write(sum.toString(8).padStart(6, "0") + "  ", 148);
+  return header;
 }
 
 // ---------------- Containers ----------------
@@ -285,7 +295,7 @@ async function createServer(spec, runtime, hostPort) {
     },
   });
   // The PSA config goes in read-only (mode 0444) before the server starts.
-  await container.putArchive(tarOfFile("psa.yaml", PSA_FILE), { path: "/etc/rancher/k3s" });
+  await container.putArchive(tarOfFile("etc/rancher/k3s/psa.yaml", PSA_FILE), { path: "/" });
   await container.start();
   return container;
 }
