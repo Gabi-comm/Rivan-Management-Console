@@ -5,11 +5,12 @@
  * so later price edits never rewrite past bills.
  */
 export type CostService =
-  "Relational Database Service" | "EC2 - Compute" | "Virtual Private Cloud" | "EC2 - Other" | "S3" | "Others";
+  "Relational Database Service" | "Elastic Kubernetes Service" | "EC2 - Compute" | "Virtual Private Cloud" | "EC2 - Other" | "S3" | "Others";
 
 /** Display order + colors for the Cost and usage chart (matches the console legend). */
 export const COST_SERVICES: { name: CostService; color: string }[] = [
   { name: "Relational Database Service", color: "#688ae8" },
+  { name: "Elastic Kubernetes Service", color: "#d9a441" },
   { name: "EC2 - Compute", color: "#c33d69" },
   { name: "Virtual Private Cloud", color: "#2ea597" },
   { name: "EC2 - Other", color: "#8456ce" },
@@ -44,6 +45,9 @@ export const HOURLY_PRICES: Record<string, { service: CostService; rate: number 
   "rds:db.t3.small": { service: "Relational Database Service", rate: 0.052 },
   "rds:db.t3.medium": { service: "Relational Database Service", rate: 0.104 },
   "rds:storage-gb": { service: "Relational Database Service", rate: 0.138 / 730 },
+  // EKS control plane (nodes are billed as EC2 instances under "EC2 - Compute")
+  "eks:cluster": { service: "Elastic Kubernetes Service", rate: 0.1 },
+  "eks:cluster-extended": { service: "Elastic Kubernetes Service", rate: 0.6 },
   // S3 (per GB-month → hourly)
   "s3:standard-gb": { service: "S3", rate: 0.025 / 730 },
   "s3:intelligent-tiering-gb": { service: "S3", rate: 0.025 / 730 },

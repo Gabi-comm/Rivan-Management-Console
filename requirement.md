@@ -36,13 +36,13 @@ Status legend: ✅ done (Phases 1–5) · 🔜 planned (later phase)
 | Requirement | Value |
 |-------------|-------|
 | OS | Ubuntu Server **24.04 LTS** (64-bit) |
-| vCPU | 2 (minimum) |
-| RAM | 4 GB (minimum), +256 MB per active RivanShell user |
+| vCPU | 2 (minimum); **4 for EKS** |
+| RAM | 4 GB (minimum), +256 MB per active RivanShell user; **8 GB for EKS** (each Kubernetes node is a container of up to 1 GB) |
 | Disk | 30 GB |
 | Network adapter | **Bridged** (Replicate physical network connection state) |
 | IP | **Static IPv4** set with netplan, outside the router's DHCP range |
-| Open ports | 22 (SSH), **80** (console), **9000** (S3 REST), **8025** (Mailpit inbox), **20000–20999** (public RDS databases) |
-| Software | Docker Engine 24+ with the Compose plugin, Git, OpenSSL |
+| Open ports | 22 (SSH), **80** (console), **9000** (S3 REST), **8025** (Mailpit inbox), **20000–20999** (public RDS databases), **21000–21099** (public EKS API endpoints) |
+| Software | Docker Engine 24+ with the Compose plugin, Git, OpenSSL; **Sysbox** for EKS (see INSTALL.md) |
 
 ### 2.3 Docker services
 
@@ -178,6 +178,7 @@ Status legend: ✅ done (Phases 1–5) · 🔜 planned (later phase)
 | FR-V1 | **VPC**: create VPCs (CIDR), subnets, route tables, Internet Gateway, NAT Gateway, security groups | ✅ Phase 2 |
 | FR-E1 | **EC2**: dashboard, instances with state actions/Connect/Actions, launch wizard (AMI, instance type, key pair, subnet, security group, root volume), key pairs, volumes, instance types and AMI catalog | ✅ Phase 3 |
 | FR-D1 | **RDS**: create MySQL, MariaDB and PostgreSQL instances in a VPC subnet group; endpoint and port; start/stop/reboot/modify/delete; snapshots, automated backups, parameter groups, event subscriptions | ✅ Phase 4 |
+| FR-K1 | **EKS** (F5 Wave 1): real k3s clusters usable with `kubectl`; node groups, add-ons, kubeconfig download, version upgrades, limits and billing ($0.10/hour per cluster, $0.60 for extended-support versions, nodes at EC2 prices) | 🚧 F5 Wave 1 |
 | FR-W1 | **CloudWatch**: overview CPU charts and Database Insights for RDS, with alarm states; S3 storage charts | ✅ Phase 4 + 5 |
 | FR-B1 | **S3**: buckets, streamed upload/download/delete objects with real disk storage | ✅ Phase 5 |
 | FR-B2 | Global names, account/region scope, folders, prefixes and pagination | ✅ Phase 5 |

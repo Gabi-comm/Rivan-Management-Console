@@ -23,11 +23,24 @@ RUN arch="$(uname -m)" \
     && rm -rf /tmp/aws /tmp/awscliv2.zip \
     && aws --version
 
+# kubectl, pinned and checksum-verified, for Rivan EKS clusters. Download a cluster's kubeconfig
+# from the console; rivan-kube.sh points KUBECONFIG at ~/.kube/config.
+ARG KUBECTL_VERSION=v1.33.5
+ARG KUBECTL_SHA256_AMD64=6a12d6c39e4a611a3687ee24d8c733961bb4bae1ae975f5204400c0a6930c6fc
+ARG KUBECTL_SHA256_ARM64=6db7c5d846c3b3ddfd39f3137a93fe96af3938860eefdbf2429805ee1656e381
+RUN arch="$(dpkg --print-architecture)" \
+    && case "$arch" in amd64) sum="$KUBECTL_SHA256_AMD64";; arm64) sum="$KUBECTL_SHA256_ARM64";; *) echo "unsupported arch $arch" >&2; exit 1;; esac \
+    && curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${arch}/kubectl" -o /usr/local/bin/kubectl \
+    && echo "${sum}  /usr/local/bin/kubectl" | sha256sum -c - \
+    && chmod 0755 /usr/local/bin/kubectl \
+    && kubectl version --client
+
 # Path-style S3 through the VM's nginx :9000 listener (s3.rivan.internal maps to the
 # Docker host via host-gateway; the shell gateway sets it). Overridable per container.
 ENV AWS_ENDPOINT_URL_S3=http://s3.rivan.internal:9000
 ENV AWS_ENDPOINT_URL_S3_CONTROL=http://s3.rivan.internal:9000
 COPY rivan-aws.sh /etc/profile.d/rivan-aws.sh
+COPY rivan-kube.sh /etc/profile.d/rivan-kube.sh
 
 RUN useradd --create-home --uid 1001 --shell /bin/bash rivan
 

@@ -39,6 +39,15 @@ export const SERVICES: ServiceInfo[] = [
     keywords: ["database", "mysql", "postgres", "sql", "db"],
   },
   {
+    slug: "eks",
+    name: "EKS",
+    short: "EKS",
+    description: "Managed Kubernetes clusters you can reach with kubectl",
+    category: "Containers",
+    color: "#ed7100",
+    keywords: ["kubernetes", "k8s", "kubectl", "cluster", "container", "node group", "pods"],
+  },
+  {
     slug: "s3",
     name: "S3",
     short: "S3",

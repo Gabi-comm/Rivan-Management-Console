@@ -26,11 +26,19 @@ services:
       SMTP_HOST: mailpit
       SMTP_PORT: "1025"
       RDS_AGENT_URL: http://rds-agent:4100
+      EKS_AGENT_URL: http://eks-agent:4200
+      EKS_ENABLED: ${EKS_ENABLED:-1}
+      EKS_MAX_CLUSTERS_PER_ACCOUNT: ${EKS_MAX_CLUSTERS_PER_ACCOUNT:-1}
+      EKS_MAX_NODES_PER_ACCOUNT: ${EKS_MAX_NODES_PER_ACCOUNT:-3}
+      EKS_MAX_NODES_TOTAL: ${EKS_MAX_NODES_TOTAL:-8}
+      EKS_NODE_MAX_MB: ${EKS_NODE_MAX_MB:-1024}
+      EKS_PUBLIC_HOST: ${EKS_PUBLIC_HOST:-}
     volumes:
       - rivan-data:/data
     depends_on:
       - mailpit
       - rds-agent
+      - eks-agent
     restart: unless-stopped
 
   # RDS: runs each DB instance as a MySQL/MariaDB/PostgreSQL container. Internal only.
@@ -45,6 +53,25 @@ services:
       # Root-equivalent on the VM, like the shell gateway. Only the web service can reach it.
       - /var/run/docker.sock:/var/run/docker.sock
       - rds-agent-data:/data
+    restart: unless-stopped
+
+  # EKS: runs each cluster as a k3s server container and each node as a k3s agent container,
+  # under the Sysbox runtime (see INSTALL.md). Internal only. Public API endpoints get a VM
+  # port in 21000-21099. Without Sysbox the agent refuses to create clusters, unless
+  # EKS_ALLOW_PRIVILEGED=1 (trusted single-user lab only: containers then run --privileged).
+  eks-agent:
+    build: ./eks-agent
+    environment:
+      SESSION_SECRET: ${SESSION_SECRET}
+      EKS_NETWORK: rivanshell-net
+      EKS_PUBLIC_PORTS: "21000-21099"
+      EKS_PUBLIC_HOST: ${EKS_PUBLIC_HOST:-}
+      EKS_ALLOW_PRIVILEGED: ${EKS_ALLOW_PRIVILEGED:-0}
+      EKS_NODE_MAX_MB: ${EKS_NODE_MAX_MB:-1024}
+    volumes:
+      # Root-equivalent on the VM, like the RDS agent. Only the web service can reach it.
+      - /var/run/docker.sock:/var/run/docker.sock
+      - eks-agent-data:/data
     restart: unless-stopped
 
   shell-gateway:
@@ -84,3 +111,4 @@ services:
 volumes:
   rivan-data:
   rds-agent-data:
+  eks-agent-data:
