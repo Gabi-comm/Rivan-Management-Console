@@ -758,8 +758,11 @@ async function tokenReview(req, res, id, pathSecret) {
       metadata: { name: `rivan-${b.group.split(":").at(-1)}`, ...(b.namespace ? { namespace: b.namespace } : {}), labels: { "rivan.eks.access": "true" } },
       roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "ClusterRole", name: b.role }, subjects: [{ kind: "Group", apiGroup: "rbac.authorization.k8s.io", name: b.group }] }));
     // A per-request file avoids overlapping putArchive writes across authentications.
-    const file = `tmp/eks-access-${crypto.randomUUID()}.json`;
-    await container.putArchive(tarOfFile(file, JSON.stringify({ apiVersion: "v1", kind: "List", items }), 0o600), { path: "/" });
+    // Extract straight into the existing /tmp (no "tmp/" entry that would reset its permissions).
+    // Under Sysbox, archive files appear owned by an unmapped user, so the file must be world-readable
+    // for kubectl (container root) to open it. It holds only RBAC bindings, no secrets.
+    const name = `eks-access-${crypto.randomUUID()}.json`, file = `tmp/${name}`;
+    await container.putArchive(tarOfFile(name, JSON.stringify({ apiVersion: "v1", kind: "List", items }), 0o644), { path: "/tmp" });
     try {
       const applied = await kubectl(container, ["apply", "-f", `/${file}`]);
       if (applied.exitCode !== 0) throw new Error(`access bindings unavailable: ${(applied.stderr || applied.stdout || "").trim().slice(0, 300)}`);
