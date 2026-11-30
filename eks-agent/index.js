@@ -736,7 +736,11 @@ function webhookConfig(id) {
 async function tokenReview(req, res, id) {
   checkId(id);
   const supplied = Buffer.from(req.headers.authorization ?? ""), expected = Buffer.from(`Bearer ${webhookBearer(id)}`);
-  if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) return send(res, 401, { error: "unauthorized" });
+  if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) {
+    const scheme = String(req.headers.authorization ?? "").split(" ")[0] || "none";
+    log("token-review rejected", id, `scheme=${scheme} length=${supplied.length} expected=${expected.length}`);
+    return send(res, 401, { error: "unauthorized" });
+  }
   const review = await body(req);
   const jwt = await new SignJWT({ clusterId: id }).setProtectedHeader({ alg: "HS256" }).setIssuer("rivan-eks-agent").setSubject("rivan-eks-agent").setAudience("eks-token-review").setIssuedAt().setExpirationTime("60s").sign(secret);
   const response = await fetch(`${process.env.EKS_WEB_URL || "http://web:3000"}/api/eks/token-review`, {
