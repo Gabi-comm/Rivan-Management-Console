@@ -704,7 +704,9 @@ async function sampleMetrics() {
     const list = await docker.listContainers({ filters: { label: ["rivan.role=eks", "rivan.eks.kind=node"] } });
     for (const c of list) {
       const name = c.Names[0].replace(/^\//, "");
-      const st = await docker.getContainer(c.Id).stats({ stream: false });
+      const st = await docker.getContainer(c.Id).stats({ stream: false }).catch(() => null);
+      // A node that is stopping or being removed reports stats without CPU data; skip it this round.
+      if (!st?.cpu_stats?.cpu_usage) continue;
       const cpuDelta = st.cpu_stats.cpu_usage.total_usage - (st.precpu_stats.cpu_usage?.total_usage ?? 0);
       const sysDelta = (st.cpu_stats.system_cpu_usage ?? 0) - (st.precpu_stats.system_cpu_usage ?? 0);
       const cpus = st.cpu_stats.online_cpus || 1;
