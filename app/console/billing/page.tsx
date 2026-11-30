@@ -18,6 +18,7 @@ const when = (ms: number) => new Date(ms).toISOString().slice(0, 16).replace("T"
 /** Where each service's resources live, so a bill line links back to its console. */
 const SERVICE_HREF: Record<string, string> = {
   "Relational Database Service": "/console/rds/databases",
+  "Elastic Kubernetes Service": "/console/eks/clusters",
   "EC2 - Compute": "/console/ec2/instances",
   "EC2 - Other": "/console/ec2/volumes",
   "Virtual Private Cloud": "/console/vpc",

@@ -342,6 +342,9 @@ export function deleteVpc(accountUuid: string, vpcId: string) {
       const what = database.type === "rds-proxy" ? "RDS proxy" : "DB instance";
       throw new VpcInputError({ op: `${what} ${database.name} still uses this VPC. Delete it in RDS before deleting the VPC.` });
     }
+    const cluster = db.prepare("SELECT name FROM vpc_resources WHERE account_id = ? AND vpc_id = ? AND type = 'eks-cluster' LIMIT 1")
+      .get(accountUuid, vpcId) as { name: string } | undefined;
+    if (cluster) throw new VpcInputError({ op: `EKS cluster ${cluster.name} still uses this VPC. Delete it in EKS before deleting the VPC.` });
     // DB snapshots outlive the VPC, like RDS: keep them, no longer tied to it.
     db.prepare("UPDATE vpc_resources SET vpc_id = NULL WHERE account_id = ? AND vpc_id = ? AND type = 'rds-snapshot'").run(accountUuid, vpcId);
     const ids = (

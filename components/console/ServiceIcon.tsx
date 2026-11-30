@@ -1,10 +1,11 @@
-import { Activity, Database, HardDrive, Network, Receipt, Server, type LucideIcon } from "lucide-react";
+import { Activity, Boxes, Database, HardDrive, Network, Receipt, Server, type LucideIcon } from "lucide-react";
 import { findService } from "@/lib/services";
 
 const ICONS: Record<string, LucideIcon> = {
   vpc: Network,
   ec2: Server,
   rds: Database,
+  eks: Boxes,
   s3: HardDrive,
   billing: Receipt,
   cloudwatch: Activity,

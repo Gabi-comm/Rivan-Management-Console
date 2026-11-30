@@ -19,7 +19,7 @@ Already have the exported Rivan OVA? See [deploy/OVA_SHARING.md](deploy/OVA_SHAR
 | Node.js | **24 or newer** (needed for the built-in `node:sqlite`) | Not needed (runs inside Docker) |
 | Git | Yes | Yes |
 | Docker | Optional | **Docker Engine + Compose plugin** |
-| Hardware | Any recent PC | 2 vCPU, **4 GB RAM**, 30 GB+ disk (S3 objects and databases live on the VM disk) |
+| Hardware | Any recent PC | 2 vCPU, **4 GB RAM**, 30 GB+ disk (S3 objects and databases live on the VM disk). For **EKS**: **4 vCPU, 8 GB RAM** |
 
 Check your Node.js version:
 
@@ -102,6 +102,7 @@ docker run -d --name mailpit -p 8025:8025 -p 1025:1025 axllent/mailpit:v1.27
 | S3 (console) | Fully works; objects are stored in `data/s3/` |
 | S3 REST (AWS CLI / SDKs) | Works on `http://localhost:9001` with access keys from **Security credentials** |
 | RDS | **Simulated**: create, stop, start, snapshot and delete all work, but no real database starts |
+| EKS | **Simulated**: clusters and node groups are recorded and billed, but no Kubernetes containers start |
 | RivanShell | Not available (needs Docker and the shell gateway). The drawer says it can't reach the gateway. |
 
 ### 7. Run the checks
@@ -172,6 +173,24 @@ newgrp docker
 docker compose version
 ```
 
+### 3b. Install Sysbox (needed for EKS)
+
+Rivan EKS runs every Kubernetes node as a container, and those containers must run containers of their own. The **Sysbox** runtime makes that safe without `--privileged`. Skip this section if you don't need EKS; the console then shows "EKS unavailable: install Sysbox".
+
+```bash
+# Find the newest .deb for Ubuntu 24.04 on https://github.com/nestybox/sysbox/releases
+# (the file is named sysbox-ce_<version>.linux_amd64.deb) and put its URL here:
+SYSBOX_DEB_URL=https://github.com/nestybox/sysbox/releases/download/<version>/sysbox-ce_<version>.linux_amd64.deb
+sudo apt-get update && sudo apt-get install -y jq wget
+wget -O /tmp/sysbox.deb "$SYSBOX_DEB_URL"
+sudo apt-get install -y /tmp/sysbox.deb   # the installer restarts Docker; stop other containers first if it asks
+docker info | grep -i runtimes            # must list sysbox-runc
+```
+
+If `docker info` doesn't list `sysbox-runc`, restart Docker once more and check `systemctl status sysbox`. Then run `docker compose up -d` again; the agent re-checks the runtime every 30 seconds.
+
+**Trusted single-user labs only:** if you can't install Sysbox, set `EKS_ALLOW_PRIVILEGED=1` in `.env`. The k3s containers then run `--privileged`, which gives them root-equivalent access to the VM. Don't do this on a shared lab server.
+
 ### 4. Get the code and configure it
 
 ```bash
@@ -194,7 +213,7 @@ docker compose up -d --build
 docker compose ps
 ```
 
-The first build takes a few minutes. When it finishes, these should show as running: `nginx`, `web`, `shell-gateway`, `rds-agent` and `mailpit`.
+The first build takes a few minutes. When it finishes, these should show as running: `nginx`, `web`, `shell-gateway`, `rds-agent`, `eks-agent` and `mailpit`.
 `shell-image` exits right away. That is expected: it only builds the `rivan/shell:ubuntu` image.
 
 Recommended: download the database images now. Otherwise the first database of each engine waits for the download and may time out.
@@ -211,6 +230,7 @@ sudo ufw allow 80/tcp            # console
 sudo ufw allow 8025/tcp          # Mailpit inbox
 sudo ufw allow 9000/tcp          # S3 REST (AWS CLI / SDKs)
 sudo ufw allow 20000:20999/tcp   # public RDS databases
+sudo ufw allow 21000:21099/tcp   # public EKS API endpoints
 sudo ufw enable
 ```
 
@@ -225,6 +245,7 @@ Keep port **9001** closed. It's the internal S3 listener behind nginx.
 | S3 REST endpoint | `http://192.168.1.50:9000` (path-style, Signature V4) |
 | Public RDS database | `192.168.1.50:<port>` (the port is on the database's detail page) |
 | Private RDS database | From RivanShell: `rivandb-<id>` with `mysql` or `psql` |
+| EKS cluster | Download the kubeconfig from the cluster's **Access** tab, or use `kubectl` in RivanShell |
 
 Optional friendly name: on each Windows PC, add this line to `C:\Windows\System32\drivers\etc\hosts`, then browse to `http://rivan.console`:
 
@@ -292,7 +313,21 @@ All settings live in `.env`. Copy them from [.env.example](.env.example).
 | `RDS_AGENT_URL` | *(empty)* | RDS agent address. Empty means RDS is simulated. Docker sets `http://rds-agent:4100`. |
 | `RDS_PUBLIC_HOST` | *(empty)* | Host shown for public databases. Empty means the host in the browser's address bar. |
 
-Docker-only settings for the shell gateway (`SHELL_IMAGE`, `SHELL_NETWORK`, `SHELL_IDLE_MINUTES`) and the RDS agent (`DB_NETWORK`, `PUBLIC_PORTS`) live in `docker-compose.yml`.
+**EKS**
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `EKS_AGENT_URL` | *(empty)* | EKS agent address. Empty means EKS is simulated. Docker sets `http://eks-agent:4200`. |
+| `EKS_ENABLED` | `1` | `0` turns EKS off (the console shows a banner). |
+| `EKS_MAX_CLUSTERS_PER_ACCOUNT` | `1` | Clusters one account may own. |
+| `EKS_MAX_NODES_PER_ACCOUNT` | `3` | Desired nodes one account may run. |
+| `EKS_MAX_NODES_TOTAL` | `8` | Nodes across the whole lab server. |
+| `EKS_NODE_MAX_MB` | `1024` | Memory cap per node container (smaller instance types get less). |
+| `EKS_NODE_MAX_CPUS` | `2` | Hard CPU cap per node container (smaller instance types get less). |
+| `EKS_PUBLIC_HOST` | *(empty)* | Host shown for public cluster endpoints. Empty means the host in the browser's address bar. |
+| `EKS_ALLOW_PRIVILEGED` | `0` | `1` runs EKS containers `--privileged` when Sysbox is missing. Trusted single-user labs only. |
+
+Docker-only settings for the shell gateway (`SHELL_IMAGE`, `SHELL_NETWORK`, `SHELL_IDLE_MINUTES`) the RDS agent (`DB_NETWORK`, `PUBLIC_PORTS`) and the EKS agent (`EKS_NETWORK`, `EKS_PUBLIC_PORTS`) live in `docker-compose.yml`.
 
 ---
 
@@ -403,3 +438,40 @@ docker compose logs -f nginx          # web server
 - The shell gateway and the RDS agent both mount the Docker socket, which is root-level access on the VM. Neither has a published port, and both accept only short-lived tokens signed with `SESSION_SECRET`. Keep `.env` private.
 - Public RDS databases are reachable from the whole LAN on ports 20000-20999. Use strong database passwords.
 - Keep a copy of the encryption key (`S3_MASTER_KEY`, or `SESSION_SECRET`) with your backups. It protects S3 objects and access-key secrets.
+
+
+### EKS runtime limits and recovery
+
+Node containers have Docker `Memory`, `MemorySwap` (no additional swap), and `NanoCpus`
+limits. On Ubuntu 24.04 with Sysbox 0.7.2, kubelet can still advertise the VM's full CPU
+and memory capacity in `kubectl get nodes`. This is a known lab limitation: the advertised
+capacity is not the Docker allowance, and the scheduler can overcommit a node. Size workload
+requests for the configured lab limits. Kubelet reserved-resource flags affect allocatable
+resources, not capacity; the agent does not guess host-dependent reservations.
+
+Verify the actual Docker limits on the VM (substitute a node container name):
+
+```bash
+docker inspect rivaneks-CLUSTER-NODEGROUP-0 \
+  --format 'Memory={{.HostConfig.Memory}} MemorySwap={{.HostConfig.MemorySwap}} NanoCpus={{.HostConfig.NanoCpus}}'
+```
+
+The agent persists create, update, delete, desired-node and pending-volume-cleanup intent
+under its `/data` volume. On restart it adopts existing containers and resumes unfinished
+operations. Failed operations remain visible rather than being reported as active. Add-on
+replica settings are reapplied after a control-plane replacement and on agent startup;
+a k3s manifest reconciliation or control-plane-only restart can still reset them. kube-proxy
+is built into k3s; its Wave 1 add-on entry is metadata only.
+
+Run one web process and one EKS agent, as in the supplied Compose file. The console serializes
+mutations and state settling in that process to enforce quotas for overlapping requests.
+Multiple web replicas require database-backed reservations before they are supported. The
+internal agent trusts the console's service JWT and receives opaque resource IDs; account
+ownership is checked in the authenticated console API/store, not independently by the agent.
+The shared `rivanshell-net` network belongs to RivanShell and remains after cluster deletion.
+Container removal releases public port bindings; failed named-volume removal remains retryable,
+and successful deletion stops the associated billing meters.
+
+Downloaded real-cluster kubeconfigs always verify the cluster CA and hostname. If
+`EKS_PUBLIC_HOST` changes, recreate the cluster with the new host in its TLS SANs before
+using that endpoint; the agent no longer silently disables certificate verification.

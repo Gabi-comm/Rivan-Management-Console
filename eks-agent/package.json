@@ -1,0 +1,16 @@
+{
+  "name": "rivan-eks-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Rivan EKS: runs each cluster as a k3s server container and each node as a k3s agent container",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "check": "node --check index.js"
+  },
+  "dependencies": {
+    "dockerode": "^4.0.7",
+    "jose": "^6.2.18"
+  }
+}
