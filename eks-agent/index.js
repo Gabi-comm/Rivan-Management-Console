@@ -762,7 +762,7 @@ async function tokenReview(req, res, id, pathSecret) {
     await container.putArchive(tarOfFile(file, JSON.stringify({ apiVersion: "v1", kind: "List", items }), 0o600), { path: "/" });
     try {
       const applied = await kubectl(container, ["apply", "-f", `/${file}`]);
-      if (applied.exitCode !== 0) throw new Error("access bindings unavailable");
+      if (applied.exitCode !== 0) throw new Error(`access bindings unavailable: ${(applied.stderr || applied.stdout || "").trim().slice(0, 300)}`);
     } finally { await run(container, ["rm", "-f", `/${file}`]).catch(() => {}); }
   }
   return send(res, 200, result.review);
