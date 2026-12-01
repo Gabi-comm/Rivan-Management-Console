@@ -1,3 +1,4 @@
+import { InfoLink } from "@/components/console/InfoLink";
 import Link from "next/link";
 import { Breadcrumbs, CopyButton } from "@/components/vpc/ui";
 import { btnPrimary } from "@/components/vpc/styles";
@@ -15,7 +16,7 @@ export default async function AmiCatalogPage() {
       <div className="px-4 pb-10 pt-4 sm:px-6">
         <div className="mb-4">
           <h1 className="text-2xl font-bold">
-            AMI Catalog <span className="ml-1 text-xs font-bold text-link">Info</span>
+            AMI Catalog <InfoLink topic="ami-catalog" />
           </h1>
           <p className="mt-1 text-sm text-[#414d5c]">
             Quick Start Amazon Machine Images (AMIs) pre-configured for the Rivan Console lab.

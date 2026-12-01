@@ -1,4 +1,4 @@
-import { Activity, Boxes, Database, HardDrive, Network, Receipt, Server, type LucideIcon } from "lucide-react";
+import { Activity, Boxes, Database, HardDrive, Network, Receipt, Server, ShieldCheck, type LucideIcon } from "lucide-react";
 import { findService } from "@/lib/services";
 
 const ICONS: Record<string, LucideIcon> = {
@@ -9,6 +9,7 @@ const ICONS: Record<string, LucideIcon> = {
   s3: HardDrive,
   billing: Receipt,
   cloudwatch: Activity,
+  iam: ShieldCheck,
 };
 
 export function ServiceIcon({ slug, size = 28 }: { slug: string; size?: number }) {

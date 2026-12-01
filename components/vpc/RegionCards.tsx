@@ -1,5 +1,6 @@
 "use client";
 
+import { InfoLink } from "@/components/console/InfoLink";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
@@ -31,7 +32,7 @@ export function RegionCards({
     <section className="rounded-2xl border border-line bg-white shadow-sm">
       <div className="flex flex-wrap items-center gap-3 px-5 pb-1 pt-4">
         <h2 className="text-lg font-bold">
-          Resources by Region <span className="ml-1 text-xs font-bold text-link">Info</span>
+          Resources by Region <InfoLink topic="resources-by-region" />
         </h2>
         <button
           className={`${btn} ml-auto`}

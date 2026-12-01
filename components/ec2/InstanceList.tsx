@@ -1,5 +1,6 @@
 "use client";
 
+import { InfoLink } from "@/components/console/InfoLink";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -125,7 +126,7 @@ export function InstanceList({
               <span className="font-normal text-muted">
                 ({selectedInstances.length}/{rows.length})
               </span>
-              <span className="ml-2 text-xs font-bold text-link">Info</span>
+              <InfoLink topic="instances" />
             </h1>
             <div className="ml-auto flex flex-wrap items-center gap-2">
               <span className="text-right text-xs leading-tight text-muted">

@@ -1,5 +1,6 @@
 "use client";
 
+import { InfoLink } from "@/components/console/InfoLink";
 import { copyText } from "@/lib/clipboard";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -532,7 +533,7 @@ export function BucketObjectsTab({
             <span className="font-normal text-muted">
               ({selectedRows.length}/{visibleRows.length})
             </span>
-            <span className="ml-2 text-xs font-bold text-link">Info</span>
+            <InfoLink topic="objects" />
           </h2>
           <p className="mt-0.5 text-sm text-[#414d5c]">
             Objects are the fundamental entities stored in Amazon S3.

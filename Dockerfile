@@ -23,6 +23,8 @@ ENV NODE_ENV=production \
 COPY --from=build --chown=node:node /app/.next/standalone ./
 COPY --from=build --chown=node:node /app/.next/static ./.next/static
 COPY --from=build --chown=node:node /app/public ./public
+# IAM action catalog (read at runtime, not traced by the bundler).
+COPY --from=build --chown=node:node /app/lib/iam-catalog ./lib/iam-catalog
 # svg-captcha reads its font file at runtime; ship the whole package.
 COPY --from=build --chown=node:node /app/node_modules/svg-captcha ./node_modules/svg-captcha
 

@@ -8,6 +8,7 @@ import { RDS_SIMULATED, agent, AgentError } from "./rds-agent";
 import { RDS_CA, RDS_CLASSES, RDS_PARAMETERS, engineInfo, engineOfFamily, familyOf, majorOf, type RdsEngine } from "./rds-catalog";
 import type { VpcType } from "./vpc-catalog";
 import { VpcInputError, getResource, listResources, type VpcResource } from "./vpc-store";
+import { ensureServiceLinkedRole } from "./iam-store";
 
 /**
  * Rivan RDS. DB instances, snapshots and their settings are rows in vpc_resources
@@ -177,6 +178,7 @@ export type CreateInput = {
 };
 
 export async function createInstance(account: Account, region: string, input: CreateInput): Promise<{ id: string; password?: string }> {
+  ensureServiceLinkedRole(account, "rds");
   const errors: Record<string, string> = {};
   const identifier = String(input.identifier ?? "").trim().toLowerCase();
   const engine = engineInfo(String(input.engine));

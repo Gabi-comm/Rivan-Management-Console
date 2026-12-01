@@ -1,5 +1,6 @@
 "use client";
 
+import { InfoLink } from "@/components/console/InfoLink";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useMemo, useState, type ReactNode } from "react";
@@ -76,7 +77,7 @@ export function CreateVpcForm({ region }: { region: string }) {
   return (
     <div className="px-4 pb-10 sm:px-6">
       <h1 className="pt-3 text-2xl font-bold">
-        Create VPC <span className="ml-1 text-xs font-bold text-link">Info</span>
+        Create VPC <InfoLink topic="create-vpc" />
       </h1>
       <p className="mt-1 max-w-3xl text-sm text-[#414d5c]">
         A VPC is an isolated portion of the Rivan Cloud populated by Rivan objects, such as EC2 instances.
@@ -412,7 +413,7 @@ function Group({ label, hint, info, children }: { label: string; hint?: string; 
     <div>
       <p className="text-sm font-bold">
         {label}
-        {info && <span className="ml-1.5 text-xs text-link">Info</span>}
+        {info && <InfoLink title={label} variant="dotted" />}
       </p>
       {hint && <p className="mb-2 text-xs text-[#414d5c]">{hint}</p>}
       {!hint && <div className="mb-1.5" />}

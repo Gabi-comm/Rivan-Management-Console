@@ -1,5 +1,6 @@
 "use client";
 
+import { InfoLink } from "@/components/console/InfoLink";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState, useTransition, type ReactNode } from "react";
@@ -113,7 +114,7 @@ export function VpcList({
         <div className="flex flex-wrap items-start gap-3 pt-2">
           <h2 className="text-xl font-bold">
             Your VPCs <span className="font-normal text-muted">({selected ? 1 : 0}/{rows.length})</span>
-            <span className="ml-2 text-xs font-bold text-link">Info</span>
+            <InfoLink topic="your-vpcs" />
           </h2>
           <div className="ml-auto flex flex-wrap items-center gap-2">
             <span className="text-right text-xs leading-tight text-muted">

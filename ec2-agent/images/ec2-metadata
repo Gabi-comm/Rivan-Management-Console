@@ -1,0 +1,27 @@
+#!/bin/sh
+# Minimal ec2-metadata (like Amazon Linux's): queries the instance metadata service with IMDSv2.
+BASE="${AWS_EC2_METADATA_SERVICE_ENDPOINT:-http://169.254.169.254/}"
+BASE="${BASE%/}"
+TOKEN=$(curl -s -X PUT "$BASE/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+get() { curl -s -H "X-aws-ec2-metadata-token: $TOKEN" "$BASE/latest/$1"; }
+show() { printf '%s: %s\n' "$1" "$(get "meta-data/$2")"; }
+[ $# -eq 0 ] && set -- --all
+for arg in "$@"; do
+  case "$arg" in
+    -i|--instance-id) show instance-id instance-id ;;
+    -t|--instance-type) show instance-type instance-type ;;
+    -a|--ami-id) show ami-id ami-id ;;
+    -o|--local-ipv4) show local-ipv4 local-ipv4 ;;
+    -v|--public-ipv4) show public-ipv4 public-ipv4 ;;
+    -z|--availability-zone) show placement placement/availability-zone ;;
+    -R|--region) show region placement/region ;;
+    -s|--security-groups) show security-groups security-groups ;;
+    -d|--user-data) printf 'user-data: %s\n' "$(get user-data)" ;;
+    --all)
+      show instance-id instance-id; show instance-type instance-type; show ami-id ami-id
+      show local-hostname local-hostname; show local-ipv4 local-ipv4; show public-ipv4 public-ipv4
+      show placement placement/availability-zone; show security-groups security-groups ;;
+    -h|--help) echo "usage: ec2-metadata [-i|-t|-a|-o|-v|-z|-R|-s|-d|--all]"; exit 0 ;;
+    *) echo "unknown option $arg" >&2; exit 1 ;;
+  esac
+done

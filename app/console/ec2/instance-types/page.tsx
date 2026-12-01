@@ -1,3 +1,4 @@
+import { InfoLink } from "@/components/console/InfoLink";
 import { formatHourly } from "@/components/ec2/format";
 import { ResourceTable, type TableRow } from "@/components/vpc/ResourceTable";
 import { Breadcrumbs } from "@/components/vpc/ui";
@@ -52,7 +53,7 @@ export default async function InstanceTypesPage() {
       <div className="px-4 pb-10 pt-4 sm:px-6">
         <div className="mb-4">
           <h1 className="text-2xl font-bold">
-            Instance types <span className="ml-1 text-xs font-bold text-link">Info</span>
+            Instance types <InfoLink topic="instance-types" />
           </h1>
           <p className="mt-1 text-sm text-[#414d5c]">
             Showing on-demand Linux pricing for {regionName} ({region}). Windows AMIs add a per-vCPU license fee.

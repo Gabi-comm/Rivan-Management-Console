@@ -1,5 +1,6 @@
 "use client";
 
+import { InfoLink } from "@/components/console/InfoLink";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, type MouseEvent, type ReactNode } from "react";
@@ -478,7 +479,7 @@ export function CreateRouteTableForm({ vpcs, initialVpc }: { vpcs: { id: string;
   }
   return (
     <div className="mx-auto max-w-[1620px] px-4 pb-10 sm:px-6 xl:px-24">
-      <h1 className="pt-3 text-2xl font-bold">Create route table <span className="ml-1 text-xs font-bold text-link">Info</span></h1>
+      <h1 className="pt-3 text-2xl font-bold">Create route table <InfoLink topic="create-route-table" /></h1>
       <p className="mt-1 text-sm text-[#414d5c]">A route table specifies how packets are forwarded between the subnets within your VPC, the internet, and your VPN connection.</p>
       <div className="mt-3"><ErrorAlert message={errors.form ?? Object.values(errors)[0]} /></div>
       <section className="mt-2 space-y-4 rounded-2xl border border-line bg-white px-5 py-4 shadow-sm">

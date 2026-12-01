@@ -1,5 +1,6 @@
 "use client";
 
+import { InfoLink } from "@/components/console/InfoLink";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, type ReactNode } from "react";
@@ -276,7 +277,7 @@ export function LaunchWizard({
     <>
       <form onSubmit={submit} className="px-4 pb-12 pt-3 sm:px-6" noValidate>
       <h1 className="text-2xl font-bold">
-        Launch an instance <span className="ml-1 text-xs font-bold text-link">Info</span>
+        Launch an instance <InfoLink topic="launch-an-instance" />
       </h1>
       <p className="mt-1 max-w-3xl text-sm text-[#414d5c]">
         Rivan EC2 allows you to create virtual machines, or instances, that run on your lab VPC in {regionName} ({options.region}).
@@ -831,6 +832,32 @@ export function LaunchWizard({
                   </label>
                   {fieldErr("terminationProtection")}
                 </div>
+
+                <label className="block text-sm">
+                  <span className="font-bold">IAM instance profile</span>
+                  <span className="block text-xs text-muted">
+                    The instance gets the role&apos;s temporary credentials from the instance metadata service, so the AWS CLI on it works without access keys.
+                  </span>
+                  <select
+                    className={`${field} mt-1 ${errors.iamInstanceProfile ? fieldError : ""}`}
+                    value={input.iamInstanceProfile ?? ""}
+                    onChange={(e) => update({ iamInstanceProfile: e.target.value })}
+                  >
+                    <option value="">Select</option>
+                    {options.instanceProfiles.map((p) => (
+                      <option key={p.name} value={p.name}>
+                        {p.name}
+                        {p.role && p.role !== p.name ? ` (role ${p.role})` : ""}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="mt-1 block text-xs">
+                    <Link className="text-link hover:underline" href="/console/iam/roles/create" target="_blank">
+                      Create new IAM role
+                    </Link>
+                  </span>
+                  {fieldErr("iamInstanceProfile")}
+                </label>
 
                 <label className="block text-sm">
                   <span className="font-bold">User data - optional</span>

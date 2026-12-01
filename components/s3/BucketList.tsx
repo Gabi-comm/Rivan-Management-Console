@@ -1,5 +1,6 @@
 "use client";
 
+import { InfoLink } from "@/components/console/InfoLink";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, type ReactNode } from "react";
@@ -195,7 +196,7 @@ export function BucketList({
               <span className="font-normal text-muted">
                 ({selected ? 1 : 0}/{rows.length})
               </span>
-              <span className="ml-2 text-xs font-bold text-link">Info</span>
+              <InfoLink topic="general-purpose-buckets" />
             </h2>
             <p className="mt-0.5 text-sm text-[#414d5c]">
               Buckets are containers for data stored in Amazon S3. Bucket names are globally unique across all Rivan accounts.

@@ -229,6 +229,42 @@ CREATE TABLE IF NOT EXISTS access_keys (
 );
 CREATE INDEX IF NOT EXISTS access_keys_owner ON access_keys(account_id, owner_type, owner_name);
 `;
+const IAM_SCHEMA = `
+CREATE TABLE IF NOT EXISTS help_feedback (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  topic      TEXT NOT NULL,
+  helpful    INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS iam_resources (
+  id         TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  type       TEXT NOT NULL,
+  name       TEXT NOT NULL,
+  path       TEXT NOT NULL DEFAULT '/',
+  arn        TEXT NOT NULL,
+  data       TEXT NOT NULL DEFAULT '{}',
+  created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS iam_resources_name ON iam_resources(account_id, type, lower(name));
+CREATE TABLE IF NOT EXISTS iam_sessions (
+  access_key_id     TEXT PRIMARY KEY,
+  account_id        TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  role_id           TEXT NOT NULL,
+  session_name      TEXT NOT NULL,
+  secret_ciphertext TEXT NOT NULL,
+  token_hash        TEXT NOT NULL,
+  source            TEXT NOT NULL DEFAULT '',
+  created_at        INTEGER NOT NULL,
+  expires_at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS iam_sessions_role ON iam_sessions(account_id, role_id);
+CREATE TABLE IF NOT EXISTS iam_account_settings (
+  account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  data       TEXT NOT NULL DEFAULT '{}'
+);
+`;
 const globalForDb = globalThis as unknown as { rivanDb?: DatabaseSync };
 
 function open(): DatabaseSync {
@@ -257,6 +293,7 @@ export const db: DatabaseSync = globalForDb.rivanDb ?? (globalForDb.rivanDb = op
 db.exec(SCHEMA);
 db.exec(F4_SCHEMA);
 db.exec(ACCESS_KEY_SCHEMA);
+db.exec(IAM_SCHEMA);
 // Multiple Next workers can initialize the same database concurrently.
 // The schema check and ALTER must hold one write lock to avoid duplicate-column races.
 db.exec("BEGIN IMMEDIATE");

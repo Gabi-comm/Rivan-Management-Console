@@ -1,5 +1,6 @@
 "use client";
 
+import { InfoLink } from "@/components/console/InfoLink";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { ChevronDown } from "lucide-react";
@@ -44,7 +45,7 @@ export function AutomatedBackups({ current, retained, subnetGroups }: { current:
       {notice && <div role="status" className="rounded-lg border-l-4 border-link bg-[#f0f7ff] px-4 py-3 text-sm">{notice}</div>}
       <section className="rounded-2xl border border-line bg-white px-5 py-4 shadow-sm">
         <div className="flex flex-wrap items-start gap-3">
-          <h2 className="text-xl font-bold">{title} <span className="font-normal text-muted">({rows.length})</span> <span className="ml-1 text-xs font-bold text-link">Info</span></h2>
+          <h2 className="text-xl font-bold">{title} <span className="font-normal text-muted">({rows.length})</span> <InfoLink topic="automated-backups" /></h2>
           <div className="ml-auto flex gap-2">
             <RefreshButton />
             <div ref={ref} className="relative">

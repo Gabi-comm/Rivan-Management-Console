@@ -1,3 +1,4 @@
+import { InfoLink } from "@/components/console/InfoLink";
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { AlertTriangle, CheckCircle2, ExternalLink, Rocket, Settings2 } from "lucide-react";
@@ -56,7 +57,7 @@ export default async function RdsDashboard() {
     <div>
       <Breadcrumbs items={[{ label: "RDS", href: "/console/rds" }, { label: "Dashboard" }]} />
       <div className="space-y-5 px-4 pb-12 pt-4 sm:px-6">
-        <Card title={<>Welcome to Rivan RDS <span className="ml-2 text-xs font-bold text-link">Info</span></>}>
+        <Card title={<>Welcome to Rivan RDS <InfoLink topic="welcome-to-rivan-rds" /></>}>
           <p className="text-sm text-[#414d5c]">
             Rivan Relational Database Service runs MySQL, MariaDB and PostgreSQL for you: setup, backups, snapshots and monitoring are handled by the console.
           </p>

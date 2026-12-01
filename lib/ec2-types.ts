@@ -45,6 +45,9 @@ export type InstanceView = {
   createdAt: number;
   /** Current on-demand price per hour (compute + public IPv4 while running; EBS is per volume). */
   hourlyRate: number;
+  /** IAM instance profile (and its role) whose credentials the instance metadata service hands out. */
+  iamInstanceProfile: string | null;
+  iamRole: string | null;
 };
 
 export type KeyPairView = {
@@ -94,6 +97,8 @@ export type Ec2LaunchOptions = {
   keyPairs: { name: string; keyType: "rsa" | "ed25519" }[];
   /** Next free "launch-wizard-N" name for a new security group. */
   suggestedGroupName: string;
+  /** IAM instance profiles (and their roles) the instance can use. */
+  instanceProfiles: { name: string; role: string | null }[];
 };
 
 export type Ec2Counts = {
@@ -115,7 +120,8 @@ export type InstanceOp =
   | { op: "tags"; tags: Tag[] } // full list, Name included
   | { op: "instance-type"; instanceType: string } // instance must be stopped
   | { op: "security-groups"; securityGroupIds: string[] } // 1-5 groups in the instance's VPC
-  | { op: "termination-protection"; enabled: boolean };
+  | { op: "termination-protection"; enabled: boolean }
+  | { op: "iam-role"; instanceProfile: string | null }; // "Modify IAM role"
 
 /** POST /api/ec2/key-pairs */
 export type KeyPairRequest =

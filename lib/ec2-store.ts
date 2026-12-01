@@ -28,6 +28,7 @@ import {
 import { generateKeyPair, parsePublicKey } from "./ec2-keys";
 import { getResource, listResources, type VpcResource } from "./vpc-store";
 import { arnFor } from "./vpc-views";
+import { listInstanceProfiles, roleForInstanceProfile } from "./iam-store";
 import type { Tag } from "./vpc-plan";
 import type {
   CreatedKeyPair,
@@ -89,6 +90,9 @@ type InstanceData = {
   eipId?: string;
   computeHourlyRate: number;
   ipHourlyRate: number;
+  /** IAM instance profile name and its role at the time it was set (role deletion checks this). */
+  iamInstanceProfile?: string | null;
+  iamRole?: string | null;
 };
 type VolumeData = {
   type: VolumeType;
@@ -389,6 +393,7 @@ export function launchInstances(
     if (!subnet || subnet.vpcId !== vpc.id) fail("subnetId", "Choose a subnet in this VPC.");
     if (input.keyName && !rows<KeyData>(account.id, "key-pair", region).some((k) => k.name === input.keyName))
       fail("keyName", "Choose a key pair in this region.");
+    const profile = instanceProfile(account.id, input.iamInstanceProfile);
     const used = usedIps(account.id, subnet.id);
     const ips = allocateIps(String(subnet.data.cidr), used, input.count);
     if (!ips)
@@ -463,6 +468,8 @@ export function launchInstances(
           stateReason: reason(now),
           computeHourlyRate: 0,
           ipHourlyRate: 0,
+          iamInstanceProfile: profile?.name ?? null,
+          iamRole: profile?.role ?? null,
         },
       };
       startMeters(account.id, r, now);
@@ -607,11 +614,27 @@ export function updateInstance(account: Account, id: string, op: InstanceOp): vo
         if (typeof op.enabled !== "boolean") fail("enabled", "Choose enabled or disabled.");
         r.data.terminationProtection = op.enabled;
         break;
+      case "iam-role": {
+        const profile = instanceProfile(account.id, op.instanceProfile ?? "");
+        r.data.iamInstanceProfile = profile?.name ?? null;
+        r.data.iamRole = profile?.role ?? null;
+        break;
+      }
       default:
         fail("op", "Choose a valid instance operation.");
     }
     save(account.id, r);
   });
+}
+
+/** Validate an instance profile name ("" or null = none) and find its role. */
+function instanceProfile(accountUuid: string, name: string | null | undefined): { name: string; role: string | null } | null {
+  if (name === undefined || name === null || name === "") return null;
+  if (typeof name !== "string") fail("iamInstanceProfile", "Choose an IAM instance profile.");
+  const role = roleForInstanceProfile(accountUuid, name);
+  const exists = role || db.prepare("SELECT 1 FROM iam_resources WHERE account_id = ? AND type = 'instance-profile' AND lower(name) = lower(?)").get(accountUuid, name);
+  if (!exists) fail("iamInstanceProfile", `Instance profile ${name} doesn't exist.`);
+  return { name, role: role?.name ?? null };
 }
 
 function keyName(accountUuid: string, region: string, name: string): string {
@@ -764,6 +787,8 @@ function instanceView(account: Account, r: Resource<InstanceData>): InstanceView
     hourlyRate: ["pending", "running"].includes(r.state)
       ? d.computeHourlyRate + (d.publicIp ? d.ipHourlyRate : 0)
       : 0,
+    iamInstanceProfile: d.iamInstanceProfile ?? null,
+    iamRole: d.iamRole ?? null,
   };
 }
 
@@ -849,6 +874,7 @@ export function launchOptions(account: Account, region: string): Ec2LaunchOption
       keyType: r.data.keyType,
     })),
     suggestedGroupName: `launch-wizard-${n}`,
+    instanceProfiles: listInstanceProfiles(account).map((p) => ({ name: p.name, role: p.roles[0] ?? null })),
   };
 }
 

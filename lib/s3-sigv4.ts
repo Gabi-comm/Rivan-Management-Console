@@ -1,6 +1,10 @@
 import "server-only";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { resolveAccessKey, type ResolvedAccessKey } from "./access-keys";
+import type { ResolvedAccessKey } from "./access-keys";
+import { resolveCredentials } from "./iam-auth";
+
+/** accessKeyId (+ X-Amz-Security-Token for temporary keys) -> credentials. */
+export type KeyResolver = (accessKeyId: string, sessionToken?: string | null) => ResolvedAccessKey | null;
 import { checksummer } from "./s3-checksum";
 import type { ChecksumAlgorithm } from "./s3-types";
 
@@ -213,8 +217,10 @@ function checkScope(cred: Credential, amzDate: string, service = "s3") {
     );
 }
 
-function lookup(accessKeyId: string, resolve: typeof resolveAccessKey) {
-  const key = resolve(accessKeyId);
+function lookup(accessKeyId: string, resolve: KeyResolver, sessionToken: string | null) {
+  const key = resolve(accessKeyId, sessionToken);
+  if (!key && accessKeyId.startsWith("ASIA"))
+    throw new S3RestError("InvalidToken", "The provided token is malformed, expired or otherwise invalid.", 400);
   if (!key)
     throw new S3RestError(
       "InvalidAccessKeyId",
@@ -232,7 +238,7 @@ function lookup(accessKeyId: string, resolve: typeof resolveAccessKey) {
 export function verifySigV4(
   req: RawRequest,
   now = Date.now(),
-  resolve: typeof resolveAccessKey = resolveAccessKey,
+  resolve: KeyResolver = resolveCredentials,
   service = "s3",
   payloadHashOverride?: string,
   presignLifetimeSeconds?: number,
@@ -318,7 +324,7 @@ export function verifySigV4(
     if (!/^[a-z0-9-]+$/.test(h))
       throw new S3RestError("AuthorizationHeaderMalformed", "The authorization header is malformed; invalid SignedHeaders.", 400);
 
-  const key = lookup(cred.accessKeyId, resolve);
+  const key = lookup(cred.accessKeyId, resolve, (authorization ? req.headers["x-amz-security-token"] : query.get("X-Amz-Security-Token")) ?? null);
   const scope = `${cred.date}/${cred.region}/${service}/aws4_request`;
   const kSigning = signingKey(key.secretAccessKey, cred.date, cred.region, service);
   const queryString = canonicalQuery(pairs, presigned ? "X-Amz-Signature" : undefined);

@@ -35,7 +35,7 @@ export function reviewEksToken(clusterId: string, token: string, apiVersion: Eks
     // The SigV4 generic verifier allows clock skew. EKS tokens may be at most 60s in the future.
     const date = auth.amzDate.replace(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/, "$1-$2-$3T$4:$5:$6Z");
     if (Date.parse(date) > now + 60_000) throw new Error("Token not yet valid");
-    const entry = describeAccessEntry({ id: row.account_id, accountId: auth.key.accountId }, row.region, row.name, auth.key.principalArn);
+    const entry = describeAccessEntry({ id: row.account_id, accountId: auth.key.accountId }, row.region, row.name, auth.key.session ? `arn:aws:iam::${auth.key.accountId}:role/${auth.key.session.roleName}` : auth.key.principalArn);
     const bindings = accessBindings(entry);
     review.status = { authenticated: true, user: { username: entry.username, uid: entry.accessEntryArn, groups: [...new Set([...entry.kubernetesGroups, ...bindings.map((b) => b.group)])] } };
     markAccessKeyUsed(auth.key.accessKeyId, "eks", row.region, now);

@@ -14,10 +14,7 @@ export default async function ConsoleHome() {
 
   return (
     <div className="mx-auto max-w-[1400px] px-4 py-6 sm:px-6">
-      <PageInfo title="Console Home">
-        Your starting point: services you used recently and what your lab resources cost. Pick a service from the
-        search bar (Alt+S) or the services menu. Resources live in the Region shown at the top right.
-      </PageInfo>
+      <PageInfo title="Console Home" topic="console-home" />
       <div className="grid gap-5 lg:grid-cols-2">
         <RecentlyVisited visits={visits} />
         <CostAndUsage summary={cost} />

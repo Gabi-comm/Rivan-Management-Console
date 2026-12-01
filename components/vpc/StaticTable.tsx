@@ -1,5 +1,6 @@
 "use client";
 
+import { InfoLink } from "@/components/console/InfoLink";
 import Link from "next/link";
 import { useState } from "react";
 import { ExternalLink } from "lucide-react";
@@ -48,7 +49,7 @@ export function StaticTable({
         <div>
           <h2 className="text-xl font-bold">
             {title} <span className="font-normal text-muted">({rows.length})</span>
-            <span className="ml-2 text-xs font-bold text-link">Info</span>
+            <InfoLink title={title} />
           </h2>
           {description && <p className="mt-0.5 text-sm text-[#414d5c]">{description}</p>}
         </div>

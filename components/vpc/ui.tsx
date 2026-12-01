@@ -26,9 +26,8 @@ export function Breadcrumbs({ items }: { items: { label: string; href?: string }
   );
 }
 
-export function InfoLink() {
-  return <span className="ml-2 text-xs font-bold text-link">Info</span>;
-}
+import { InfoLink } from "@/components/console/InfoLink";
+export { InfoLink };
 
 export function StatusText({ state, ok: forceOk }: { state: string; ok?: boolean }) {
   const ok = forceOk ?? ["available", "attached", "associated", "active"].includes(state);
@@ -124,7 +123,7 @@ export function Panel({
         <h2 className="text-lg font-bold">
           {title}
           {count && <span className="font-normal text-muted"> {count}</span>}
-          <InfoLink />
+          <InfoLink title={typeof title === "string" ? title : undefined} />
         </h2>
         {actions && <div className="ml-auto flex flex-wrap items-center gap-2">{actions}</div>}
       </div>

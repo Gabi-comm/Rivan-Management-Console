@@ -1,0 +1,456 @@
+<title>Rivan Day 1 Cloud Lab</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo+Black&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
+<style>
+  /* Layout: one printable lab sheet. Diagram first, then fill-in tables, then the task sequence. */
+  /* Single light "paper" look on purpose: it is a handout meant to be printed. */
+  :root {
+    --paper: #ffffff;
+    --ink: #111418;
+    --muted: #59606b;
+    --rule: #c9ced6;
+    --blue: #1f57c3;
+    --red: #c62a30;
+    --orange: #a25808;
+    --teal: #1b7fa0;
+    --teal-soft: #e6f6fb;
+    --blue-soft: #eef3fc;
+    --display: "Archivo Black", "Arial Black", Impact, sans-serif;
+    --body: "Inter", "Segoe UI", system-ui, sans-serif;
+    --mono: "JetBrains Mono", Consolas, "Courier New", monospace;
+    color-scheme: light;
+  }
+  * { box-sizing: border-box; }
+  body { background: var(--paper); color: var(--ink); font-family: var(--body); font-size: 14px; line-height: 1.5; }
+  .sheet {
+    max-width: 1120px; margin: 0 auto;
+    padding-block: 28px 48px;
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+    display: grid; gap: 28px;
+  }
+  .sheet > *, section > * { min-width: 0; }
+  .mono { font-family: var(--mono); }
+
+  /* Header */
+  header { display: flex; flex-wrap: wrap; gap: 16px 24px; align-items: center; justify-content: space-between; }
+  .brand { display: flex; gap: 16px; align-items: center; }
+  .brand img { width: 76px; height: 76px; object-fit: contain; }
+  h1 { font-family: var(--display); font-size: clamp(26px, 4vw, 38px); line-height: 1; margin: 0; text-decoration: underline; text-decoration-thickness: 3px; text-underline-offset: 6px; letter-spacing: .01em; }
+  .tag { display: inline-block; margin-top: 12px; border: 2px solid var(--ink); padding: 4px 14px; font-family: var(--mono); font-weight: 700; letter-spacing: .28em; font-size: 13px; }
+  .who { display: grid; grid-template-columns: auto auto; gap: 6px 12px; font-family: var(--mono); font-size: 13px; align-items: end; }
+  .who span:nth-child(odd) { color: var(--muted); text-align: right; }
+  .blank { display: inline-block; min-width: 12ch; border-bottom: 1.5px solid var(--ink); height: 1.2em; }
+  .blank.w6 { min-width: 6ch; } .blank.w20 { min-width: 20ch; }
+
+  .mission { border-left: 4px solid var(--blue); background: var(--blue-soft); padding: 12px 16px; max-width: 80ch; }
+  .mission b { font-family: var(--mono); }
+
+  h2 { font-family: var(--display); font-size: 20px; margin: 0 0 10px; letter-spacing: .01em; text-wrap: balance; }
+  h2 small { font-family: var(--mono); font-size: 12px; color: var(--muted); font-weight: 400; margin-left: 8px; letter-spacing: 0; }
+  section { display: grid; gap: 10px; }
+
+  /* Diagram */
+  .diagram { overflow-x: auto; border: 1.5px solid var(--rule); border-radius: 6px; background: var(--paper); }
+  .diagram svg { display: block; min-width: 900px; width: 100%; height: auto; }
+  .diagram text { font-family: var(--mono); fill: var(--ink); }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px 20px; font-size: 12.5px; color: var(--muted); }
+  .legend i { display: inline-block; width: 22px; height: 0; border-top: 3px solid; vertical-align: middle; margin-right: 6px; }
+
+  /* Tables */
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 24px; }
+  .grid2 > * { min-width: 0; }
+  .tablewrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { border: 1.5px solid var(--ink); padding: 6px 8px; text-align: left; vertical-align: top; }
+  th { background: var(--ink); color: var(--paper); font-family: var(--mono); font-weight: 600; font-size: 12px; letter-spacing: .04em; }
+  td.fill { font-family: var(--mono); color: var(--muted); min-width: 10ch; }
+  td.given { font-family: var(--mono); }
+  caption { caption-side: top; text-align: left; font-weight: 700; padding-bottom: 6px; }
+
+  /* Tasks */
+  ol.tasks { list-style: none; margin: 0; padding: 0; display: grid; gap: 14px; counter-reset: t; }
+  ol.tasks > li { counter-increment: t; border: 1.5px solid var(--ink); border-radius: 6px; padding: 12px 16px 14px 64px; position: relative; break-inside: avoid; }
+  ol.tasks > li::before {
+    content: counter(t); position: absolute; left: 14px; top: 12px;
+    width: 34px; height: 34px; display: grid; place-items: center;
+    background: var(--ink); color: var(--paper); font-family: var(--display); font-size: 17px; border-radius: 4px;
+  }
+  ol.tasks h3 { margin: 4px 0 6px; font-size: 16px; }
+  ol.tasks h3 .svc { font-family: var(--mono); font-size: 11px; font-weight: 700; letter-spacing: .08em; padding: 2px 7px; border-radius: 3px; color: var(--paper); margin-left: 8px; vertical-align: 2px; }
+  .svc.iam { background: var(--red); } .svc.vpc { background: var(--teal); } .svc.ec2 { background: var(--orange); }
+  .svc.rds { background: var(--blue); } .svc.s3 { background: #237a3f; } .svc.test { background: var(--ink); }
+  ol.tasks ul { margin: 0; padding-left: 18px; display: grid; gap: 3px; }
+  .record { margin-top: 8px; font-family: var(--mono); font-size: 13px; display: flex; flex-wrap: wrap; gap: 6px 22px; }
+  .record b { color: var(--muted); font-weight: 600; }
+  pre { margin: 8px 0 0; background: #f3f5f8; border: 1px solid var(--rule); border-radius: 4px; padding: 10px 12px; font-family: var(--mono); font-size: 12.5px; overflow-x: auto; line-height: 1.55; }
+  kbd { font-family: var(--mono); font-size: 12px; border: 1px solid var(--rule); border-bottom-width: 2px; border-radius: 3px; padding: 0 5px; background: #f7f8fa; }
+  .why { color: var(--muted); font-size: 13px; margin-top: 6px; }
+
+  /* Checks and questions */
+  .checks { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
+  .checks li::before { content: ""; display: inline-block; width: 14px; height: 14px; border: 1.5px solid var(--ink); margin-right: 10px; vertical-align: -2px; }
+  .q { display: grid; gap: 14px; counter-reset: q; padding: 0; margin: 0; list-style: none; }
+  .q li { counter-increment: q; }
+  .q li::before { content: "Q" counter(q) "  "; font-family: var(--mono); font-weight: 700; }
+  .q .line { display: block; border-bottom: 1.5px solid var(--rule); height: 26px; }
+
+  .notes { border: 1.5px dashed var(--muted); border-radius: 6px; padding: 12px 16px; font-size: 13px; color: var(--muted); }
+  .notes strong { color: var(--ink); }
+  .sign { display: flex; flex-wrap: wrap; gap: 12px 40px; font-family: var(--mono); font-size: 13px; }
+  footer { font-family: var(--mono); font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; border-top: 1.5px solid var(--ink); padding-top: 10px; }
+
+  @media print {
+    .sheet { padding: 0; gap: 18px; }
+    .diagram svg { min-width: 0; }
+    .pagebreak { break-before: page; }
+    pre { white-space: pre-wrap; }
+  }
+</style>
+
+<div class="sheet">
+
+  <header>
+    <div class="brand">
+      <img src="rivan-logo.png" alt="Rivan Security Academy logo">
+      <div>
+        <h1>REAL WORLD LABS</h1>
+        <div class="tag">RIVAN DAY 1 · CLOUD LAB</div>
+      </div>
+    </div>
+    <div class="who">
+      <span>Name</span><span class="blank w20"></span>
+      <span>Student # (N)</span><span class="blank w6"></span>
+      <span>Account ID</span><span>____ ____ ____</span>
+      <span>Region</span><span>ap-southeast-1</span>
+    </div>
+  </header>
+
+  <p class="mission">
+    <strong>Mission:</strong> build a two-tier app network in your own cloud region.
+    A web server in a <b>public</b> subnet, a database in <b>private</b> subnets, each behind its own security group.
+    The web server reaches your S3 bucket through a <b>gateway endpoint</b> without leaving the region, and IAM decides who may touch the bucket.
+    Replace every <b>__</b> with your student number <b>N</b>, and fill every blank as you build.
+  </p>
+
+  <section>
+    <h2>Lab topology <small>fill the blanks from the console</small></h2>
+    <div class="diagram">
+      <svg viewBox="0 0 1000 690" role="img" aria-label="Lab topology: region with S3 and IAM outside a VPC. The VPC has an internet gateway, a public subnet with an EC2 web server in web-sg, private subnets with an RDS database in db-sg, and a gateway endpoint linking the public route table to S3.">
+        <defs>
+          <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#111418"/></marker>
+          <marker id="arrR" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#c62a30"/></marker>
+          <marker id="arrG" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#237a3f"/></marker>
+          <marker id="arrB" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#1f57c3"/></marker>
+        </defs>
+
+        <!-- Internet / student PC -->
+        <rect x="560" y="8" width="260" height="50" rx="25" fill="#ffffff" stroke="#111418" stroke-width="2"/>
+        <text x="690" y="29" text-anchor="middle" font-size="13" font-weight="700">INTERNET · YOUR PC</text>
+        <text x="690" y="47" text-anchor="middle" font-size="11.5">SecureCRT / browser  ___.___.___.___</text>
+
+        <!-- Region -->
+        <rect x="10" y="78" width="980" height="602" rx="10" fill="#ffffff" stroke="#111418" stroke-width="2" stroke-dasharray="8 6"/>
+        <rect x="24" y="66" width="390" height="24" fill="#111418"/>
+        <text x="34" y="83" font-size="12.5" font-weight="700" fill="#ffffff" style="fill:#ffffff">REGION  ap-southeast-1 (Singapore)</text>
+
+        <!-- VPC -->
+        <rect x="330" y="132" width="645" height="530" rx="8" fill="#e6f6fb" stroke="#1b7fa0" stroke-width="4"/>
+        <rect x="344" y="120" width="252" height="24" fill="#1b7fa0"/>
+        <text x="354" y="137" font-size="12.5" font-weight="700" style="fill:#ffffff">VPC  studentN-vpc</text>
+        <text x="350" y="166" font-size="13">10.__.0.0/16    vpc-________________</text>
+
+        <!-- IGW on VPC top edge -->
+        <rect x="625" y="112" width="130" height="40" rx="4" fill="#ffffff" stroke="#111418" stroke-width="2"/>
+        <text x="690" y="129" text-anchor="middle" font-size="12" font-weight="700">INTERNET GW</text>
+        <text x="690" y="145" text-anchor="middle" font-size="11">igw-____________</text>
+        <line x1="690" y1="58" x2="690" y2="110" stroke="#111418" stroke-width="2" marker-end="url(#arr)"/>
+
+        <!-- Public subnet -->
+        <rect x="350" y="185" width="300" height="355" rx="6" fill="#ffffff" stroke="#a25808" stroke-width="2.5"/>
+        <text x="362" y="206" font-size="12.5" font-weight="700">PUBLIC SUBNET  ap-southeast-1a</text>
+        <text x="362" y="224" font-size="12">10.__.1.0/24  subnet-____________</text>
+
+        <!-- web-sg -->
+        <rect x="368" y="240" width="264" height="190" rx="4" fill="none" stroke="#c62a30" stroke-width="2" stroke-dasharray="6 4"/>
+        <text x="378" y="258" font-size="11.5" font-weight="700" fill="#c62a30" style="fill:#c62a30">SECURITY GROUP  web-sg</text>
+        <text x="378" y="274" font-size="11">sg-_________________</text>
+
+        <!-- EC2 -->
+        <rect x="386" y="286" width="228" height="132" rx="4" fill="#fff6ea" stroke="#a25808" stroke-width="2"/>
+        <text x="398" y="306" font-size="13" font-weight="700">EC2  studentN-web</text>
+        <text x="398" y="326" font-size="11.5">i-_________________</text>
+        <text x="398" y="345" font-size="11.5">Private 10.__.1.____</text>
+        <text x="398" y="364" font-size="11.5">Public  ___.___.___.___</text>
+        <text x="398" y="383" font-size="11.5">t3.micro · Ubuntu 24.04</text>
+        <text x="398" y="402" font-size="11.5">Key     studentN-key</text>
+
+        <!-- public route table -->
+        <rect x="368" y="444" width="264" height="84" rx="4" fill="#ffffff" stroke="#111418" stroke-width="1.5"/>
+        <text x="378" y="462" font-size="11.5" font-weight="700">ROUTE TABLE  public-rt</text>
+        <text x="378" y="480" font-size="11">10.__.0.0/16 → local</text>
+        <text x="378" y="497" font-size="11">0.0.0.0/0    → igw-________</text>
+        <text x="378" y="514" font-size="11">pl-______    → vpce-_______</text>
+
+        <!-- Private subnets -->
+        <rect x="670" y="185" width="290" height="355" rx="6" fill="#ffffff" stroke="#1f57c3" stroke-width="2.5"/>
+        <text x="682" y="206" font-size="12.5" font-weight="700">PRIVATE SUBNETS (DB subnet group)</text>
+        <text x="682" y="224" font-size="11.5">a: 10.__.2.0/24  (ap-southeast-1a)</text>
+        <text x="682" y="241" font-size="11.5">b: 10.__.3.0/24  (ap-southeast-1b)</text>
+
+        <!-- db-sg -->
+        <rect x="686" y="258" width="258" height="172" rx="4" fill="none" stroke="#c62a30" stroke-width="2" stroke-dasharray="6 4"/>
+        <text x="696" y="276" font-size="11.5" font-weight="700" style="fill:#c62a30">SECURITY GROUP  db-sg</text>
+        <text x="696" y="292" font-size="11">sg-_________________</text>
+
+        <!-- RDS -->
+        <rect x="704" y="304" width="222" height="114" rx="4" fill="#eef3fc" stroke="#1f57c3" stroke-width="2"/>
+        <text x="716" y="324" font-size="13" font-weight="700">RDS  studentN-db</text>
+        <text x="716" y="343" font-size="11.5">MySQL 8.4 · db.t3.micro</text>
+        <text x="716" y="362" font-size="11.5">Endpoint ______________</text>
+        <text x="716" y="381" font-size="11.5">Port 3306 · Public: No</text>
+        <text x="716" y="400" font-size="11.5">User admin</text>
+
+        <text x="682" y="458" font-size="11">private route table: local only</text>
+        <text x="682" y="476" font-size="11">(no route to the internet)</text>
+
+        <!-- EC2 -> RDS -->
+        <line x1="614" y1="352" x2="702" y2="352" stroke="#1f57c3" stroke-width="2.5" marker-end="url(#arrB)"/>
+        <text x="658" y="344" text-anchor="middle" font-size="10.5" font-weight="700" style="fill:#1f57c3">3306</text>
+
+        <!-- Gateway endpoint -->
+        <rect x="350" y="566" width="300" height="72" rx="6" fill="#ffffff" stroke="#237a3f" stroke-width="2.5"/>
+        <text x="362" y="586" font-size="12.5" font-weight="700" style="fill:#237a3f">GATEWAY ENDPOINT (S3)</text>
+        <text x="362" y="605" font-size="11">vpce-_________________</text>
+        <text x="362" y="623" font-size="11">com.rivan.ap-southeast-1.s3</text>
+        <line x1="500" y1="530" x2="500" y2="564" stroke="#237a3f" stroke-width="2" stroke-dasharray="4 3"/>
+
+        <!-- S3 -->
+        <rect x="40" y="150" width="250" height="150" rx="6" fill="#ffffff" stroke="#237a3f" stroke-width="2.5"/>
+        <rect x="40" y="150" width="250" height="28" rx="6" fill="#237a3f"/>
+        <text x="52" y="169" font-size="13" font-weight="700" style="fill:#ffffff">S3 BUCKET</text>
+        <text x="52" y="200" font-size="11.5">rivan-__________-__</text>
+        <text x="52" y="220" font-size="11.5">backups/shop-____.sql</text>
+        <text x="52" y="240" font-size="11.5">hello.txt</text>
+        <text x="52" y="260" font-size="11">Block public access: ON</text>
+        <text x="52" y="280" font-size="11">Lives in the region,</text>
+        <text x="52" y="294" font-size="11">outside your VPC</text>
+
+        <!-- IAM -->
+        <rect x="40" y="410" width="250" height="150" rx="6" fill="#ffffff" stroke="#c62a30" stroke-width="2.5"/>
+        <rect x="40" y="410" width="250" height="28" rx="6" fill="#c62a30"/>
+        <text x="52" y="429" font-size="13" font-weight="700" style="fill:#ffffff">IAM</text>
+        <text x="52" y="460" font-size="11.5">Access key ID</text>
+        <text x="52" y="479" font-size="11.5">AKIA________________</text>
+        <text x="52" y="499" font-size="11">Secret: never write it down</text>
+        <text x="52" y="519" font-size="11">Used by: aws CLI</text>
+        <text x="52" y="537" font-size="11">Keys allowed: 2</text>
+
+        <!-- IAM grants permission to S3 -->
+        <line x1="165" y1="408" x2="165" y2="304" stroke="#c62a30" stroke-width="2.5" marker-end="url(#arrR)"/>
+        <rect x="174" y="342" width="130" height="22" fill="#ffffff"/>
+        <text x="178" y="357" font-size="11" font-weight="700" style="fill:#c62a30">grants permission</text>
+
+        <!-- EC2 to S3 through endpoint loop -->
+        <path d="M350 602 H316 V225 H292" fill="none" stroke="#237a3f" stroke-width="2.5" marker-end="url(#arrG)"/>
+        <text x="306" y="330" font-size="10.5" font-weight="700" style="fill:#237a3f" transform="rotate(-90 306 330)" text-anchor="middle">private path to S3</text>
+
+        <!-- SSH arrow -->
+        <path d="M660 152 V300 H616" fill="none" stroke="#111418" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arr)"/>
+        <text x="668" y="174" font-size="10.5" font-weight="700">SSH 22 · HTTP 80</text>
+      </svg>
+    </div>
+    <div class="legend">
+      <span><i style="border-color:var(--orange)"></i>public tier</span>
+      <span><i style="border-color:var(--blue)"></i>private tier / DB traffic</span>
+      <span><i style="border-color:var(--red);border-top-style:dashed"></i>security group</span>
+      <span><i style="border-color:#237a3f"></i>S3 via gateway endpoint</span>
+      <span><i style="border-color:var(--ink);border-top-style:dashed"></i>your traffic from the internet</span>
+    </div>
+  </section>
+
+  <div class="grid2">
+    <section>
+      <h2>Address plan <small>AWS keeps the first 4 and the last address</small></h2>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>Subnet</th><th>CIDR</th><th>AZ</th><th>First usable</th><th>Last usable</th><th>Usable</th></tr></thead>
+          <tbody>
+            <tr><td>VPC</td><td class="given">10.__.0.0/16</td><td>-</td><td class="fill">-</td><td class="fill">-</td><td class="fill">______</td></tr>
+            <tr><td>public-a</td><td class="given">10.__.1.0/24</td><td class="given">1a</td><td class="fill">10.__.1.___</td><td class="fill">10.__.1.___</td><td class="fill">____</td></tr>
+            <tr><td>private-a</td><td class="given">10.__.2.0/24</td><td class="given">1a</td><td class="fill">10.__.2.___</td><td class="fill">10.__.2.___</td><td class="fill">____</td></tr>
+            <tr><td>private-b</td><td class="given">10.__.3.0/24</td><td class="given">1b</td><td class="fill">10.__.3.___</td><td class="fill">10.__.3.___</td><td class="fill">____</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>Security group rules <small>inbound</small></h2>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>Group</th><th>Type</th><th>Port</th><th>Source</th></tr></thead>
+          <tbody>
+            <tr><td rowspan="2">web-sg</td><td class="given">SSH</td><td class="fill">____</td><td class="fill">My IP ___.___.___.___/32</td></tr>
+            <tr><td class="given">HTTP</td><td class="fill">____</td><td class="fill">__________</td></tr>
+            <tr><td>db-sg</td><td class="given">MySQL/Aurora</td><td class="fill">____</td><td class="fill">sg-__________ (web-sg)</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="why">Outbound: leave the default (all traffic). Security groups are stateful, so replies to allowed traffic go back out automatically.</p>
+    </section>
+  </div>
+
+  <section class="pagebreak">
+    <h2>Lab tasks <small>do them in order, each one needs the one before</small></h2>
+    <ol class="tasks">
+
+      <li>
+        <h3>Sign in and prepare IAM access <span class="svc iam">IAM</span></h3>
+        <ul>
+          <li>Sign in at <span class="mono">http://&lt;rivan-ip&gt;</span>, pick <b>Asia Pacific (Singapore)</b> in the region menu.</li>
+          <li>Account menu → <b>Security credentials</b> → <b>Create access key</b>. Copy the secret into RivanShell only; it is shown once.</li>
+        </ul>
+        <div class="record"><span><b>Account ID</b> ____ ____ ____</span><span><b>Access key ID</b> AKIA________________</span></div>
+      </li>
+
+      <li>
+        <h3>Build the VPC and subnets <span class="svc vpc">VPC</span></h3>
+        <ul>
+          <li><b>VPC → Your VPCs → Create VPC</b> → <i>VPC only</i>, name <span class="mono">studentN-vpc</span>, CIDR <span class="mono">10.N.0.0/16</span>.</li>
+          <li><b>Subnets → Create subnet</b>: <span class="mono">public-a</span>, <span class="mono">private-a</span>, <span class="mono">private-b</span> with the CIDRs and AZs from your address plan.</li>
+        </ul>
+        <div class="record"><span><b>vpc-</b>________________</span><span><b>public-a subnet-</b>__________</span></div>
+      </li>
+
+      <li>
+        <h3>Give the public subnet a door to the internet <span class="svc vpc">VPC</span></h3>
+        <ul>
+          <li><b>Internet gateways → Create</b> <span class="mono">studentN-igw</span> → <b>Actions → Attach to VPC</b>.</li>
+          <li><b>Route tables → Create</b> <span class="mono">public-rt</span> → Routes: add <span class="mono">0.0.0.0/0 → igw-…</span> → Subnet associations: <span class="mono">public-a</span>.</li>
+          <li>Leave <span class="mono">private-a</span> and <span class="mono">private-b</span> on the main route table (local only).</li>
+        </ul>
+        <p class="why">A subnet is public because of its route to an internet gateway, not because of its name.</p>
+        <div class="record"><span><b>igw-</b>____________</span><span><b>rtb-</b>____________</span></div>
+      </li>
+
+      <li>
+        <h3>Create the two security groups <span class="svc ec2">EC2</span></h3>
+        <ul>
+          <li><b>EC2 → Security groups → Create</b> <span class="mono">web-sg</span> in your VPC with the rules from your table.</li>
+          <li>Create <span class="mono">db-sg</span>: MySQL/Aurora 3306, source = <b>the web-sg group</b> (pick it from the list, not an IP).</li>
+        </ul>
+        <div class="record"><span><b>web-sg</b> sg-______________</span><span><b>db-sg</b> sg-______________</span></div>
+      </li>
+
+      <li>
+        <h3>Launch the web server <span class="svc ec2">EC2</span></h3>
+        <ul>
+          <li><b>Key pairs → Import key pair</b> with the public key you made in SecureCRT (<span class="mono">studentN-key</span>).</li>
+          <li><b>Instances → Launch</b>: <span class="mono">studentN-web</span>, Ubuntu Server 24.04, t3.micro, your key pair.</li>
+          <li>Network: <span class="mono">studentN-vpc</span> → <span class="mono">public-a</span> → <b>Auto-assign public IP: Enable</b> → security group <span class="mono">web-sg</span>.</li>
+        </ul>
+        <div class="record"><span><b>i-</b>________________</span><span><b>Private</b> 10.__.1.____</span><span><b>Public</b> ___.___.___.___</span></div>
+      </li>
+
+      <li>
+        <h3>Put the database in the private subnets <span class="svc rds">RDS</span></h3>
+        <ul>
+          <li><b>RDS → Subnet groups → Create</b> <span class="mono">studentN-db-subnets</span> with <span class="mono">private-a</span> + <span class="mono">private-b</span>.</li>
+          <li><b>Databases → Create database</b>: MySQL, Free tier, <span class="mono">studentN-db</span>, user <span class="mono">admin</span>, db.t3.micro.</li>
+          <li>Connectivity: your VPC, your subnet group, <b>Public access: No</b>, security group <span class="mono">db-sg</span>. Wait for <b>Available</b>.</li>
+        </ul>
+        <div class="record"><span><b>Endpoint</b> ________________________________</span><span><b>Port</b> ______</span></div>
+      </li>
+
+      <li>
+        <h3>Create the bucket and the gateway endpoint <span class="svc s3">S3</span><span class="svc vpc">VPC</span></h3>
+        <ul>
+          <li><b>S3 → Create bucket</b> <span class="mono">rivan-&lt;yourname&gt;-N</span> in ap-southeast-1. Keep <b>Block all public access</b> on.</li>
+          <li><b>VPC → Endpoints → Create endpoint</b> → Type <i>Rivan services</i> → Service <span class="mono">com.rivan.ap-southeast-1.s3</span> → your VPC → Endpoint type <b>Gateway</b> → route table <span class="mono">public-rt</span>.</li>
+          <li>Open <span class="mono">public-rt</span> → Routes. A new <span class="mono">pl-…</span> route now points at your <span class="mono">vpce-…</span>.</li>
+        </ul>
+        <p class="why">The prefix list (pl-) holds S3's addresses. Traffic from public-a to S3 now uses the endpoint instead of the internet gateway, and a gateway endpoint has no hourly charge.</p>
+        <div class="record"><span><b>vpce-</b>________________</span><span><b>pl-</b>__________</span></div>
+      </li>
+
+      <li>
+        <h3>Prove it works from RivanShell <span class="svc test">TEST</span></h3>
+        <ul>
+          <li>Open <b>RivanShell</b> (terminal icon in the header). In this lab it plays the part of your EC2 web server.</li>
+        </ul>
+<pre># IAM: give the CLI your access key (region ap-southeast-1, output json)
+aws configure
+
+# S3: is the access key allowed to use your bucket?
+echo "Hello from student N" &gt; hello.txt
+aws s3 cp hello.txt s3://rivan-&lt;yourname&gt;-N/
+aws s3 ls s3://rivan-&lt;yourname&gt;-N/
+
+# RDS: reach the private database
+mysql -h &lt;rds-endpoint&gt; -u admin -p
+  CREATE DATABASE shop; USE shop;
+  CREATE TABLE items (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(40));
+  INSERT INTO items (name) VALUES ('router'),('switch'); SELECT * FROM items;
+  exit
+
+# Back up the database into S3
+mysqldump -h &lt;rds-endpoint&gt; -u admin -p --databases shop &gt; shop-$(date +%F).sql
+aws s3 cp shop-*.sql s3://rivan-&lt;yourname&gt;-N/backups/</pre>
+        <div class="record"><span><b>Rows returned</b> ____</span><span><b>Backup file</b> shop-__________.sql</span></div>
+      </li>
+
+      <li>
+        <h3>Break it on purpose, then fix it <span class="svc test">TEST</span></h3>
+        <ul>
+          <li>Account menu → Security credentials → <b>Deactivate</b> your access key. Run <span class="mono">aws s3 ls</span> again. What error do you get? Re-activate it.</li>
+          <li>Try to add <span class="mono">0.0.0.0/0 → igw-…</span> to a route table <i>before</i> the IGW is attached (use a second test VPC). What does the console say?</li>
+          <li>Try to create a subnet <span class="mono">10.N.1.128/25</span>. Why is it refused?</li>
+        </ul>
+        <div class="record"><span><b>Error 1</b> ______________________</span><span><b>Error 2</b> ______________________</span></div>
+      </li>
+
+    </ol>
+  </section>
+
+  <div class="grid2">
+    <section>
+      <h2>Instructor check</h2>
+      <ul class="checks">
+        <li>VPC with 3 subnets in 2 AZs, IGW attached</li>
+        <li>public-rt has <span class="mono">0.0.0.0/0 → igw</span> and <span class="mono">pl- → vpce</span></li>
+        <li>db-sg source is web-sg, not an IP</li>
+        <li>EC2 running in public-a with a public IP</li>
+        <li>RDS available, Public access: No</li>
+        <li><span class="mono">SELECT * FROM shop.items</span> works</li>
+        <li><span class="mono">backups/shop-….sql</span> is in the bucket</li>
+      </ul>
+      <div class="sign"><span>Checked by ______________</span><span>Time ______</span></div>
+    </section>
+
+    <section>
+      <h2>Think about it</h2>
+      <ol class="q">
+        <li>Why can your PC reach the web server but not the database?<span class="line"></span><span class="line"></span></li>
+        <li>What would break if db-sg allowed <span class="mono">10.N.1.25/32</span> instead of web-sg, and the server got a new IP?<span class="line"></span><span class="line"></span></li>
+        <li>S3 isn't inside your VPC. How does the web server reach it without going to the internet?<span class="line"></span><span class="line"></span></li>
+        <li>Why should a real EC2 server use an IAM role instead of an access key typed into it?<span class="line"></span><span class="line"></span></li>
+      </ol>
+    </section>
+  </div>
+
+  <div class="notes">
+    <strong>Lab notes.</strong>
+    In Rivan Console, <strong>RDS, S3, IAM access keys and RivanShell are real</strong>: the database is a live MySQL server and objects are really stored.
+    EC2 instances, security groups, route tables and endpoints are <strong>simulated</strong>: they are saved and checked like AWS, but don't boot a machine or filter packets.
+    That is why RivanShell stands in for the web server in task 8.
+    In real AWS you'd give the EC2 server an <strong>IAM role</strong> (instance profile) instead of an access key; Rivan doesn't have roles yet, so this lab uses an access key.
+    <br><strong>Cleanup:</strong> terminate EC2 → delete RDS (no final snapshot) and its subnet group → delete the endpoint → detach and delete the IGW → delete the VPC → deactivate and delete the access key.
+  </div>
+
+  <footer>
+    <span>Rivan Security Academy · Real World Labs</span>
+    <span>Day 1 · Build your own cloud region</span>
+  </footer>
+</div>

@@ -57,6 +57,15 @@ export const SERVICES: ServiceInfo[] = [
     keywords: ["storage", "bucket", "object", "files"],
   },
   {
+    slug: "iam",
+    name: "IAM",
+    short: "IAM",
+    description: "Manage access to AWS resources: users, groups, roles and policies",
+    category: "Security, Identity, & Compliance",
+    color: "#dd344c",
+    keywords: ["identity", "access", "user", "role", "policy", "permissions", "group", "sts", "credentials"],
+  },
+  {
     slug: "cloudwatch",
     name: "CloudWatch",
     short: "CloudWatch",

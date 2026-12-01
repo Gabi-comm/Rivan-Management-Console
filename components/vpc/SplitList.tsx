@@ -1,5 +1,6 @@
 "use client";
 
+import { InfoLink } from "@/components/console/InfoLink";
 import Link from "next/link";
 import { useState, type ReactNode } from "react";
 import { ChevronDown, ChevronUp, Settings } from "lucide-react";
@@ -61,7 +62,7 @@ export function SplitList<T extends { id: string; name: string; arn: string }>({
         <div className="flex flex-wrap items-start gap-3">
           <h1 className="text-2xl font-bold">
             {title} <span className="font-normal text-muted">({chosen.length}/{rows.length})</span>
-            <span className="ml-2 text-xs font-bold text-link">Info</span>
+            <InfoLink title={title} />
           </h1>
           <div className="ml-auto flex flex-wrap items-center gap-2">
             <span className="text-right text-xs leading-tight text-muted">

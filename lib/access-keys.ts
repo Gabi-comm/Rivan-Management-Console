@@ -40,6 +40,8 @@ export type ResolvedAccessKey = {
   secretAccessKey: string;
   /** arn:aws:iam::<accountId>:root for root keys. */
   principalArn: string;
+  /** Set for temporary (ASIA…) credentials issued by STS for a role. */
+  session?: { roleId: string; roleName: string; sessionName: string; issuedAt: number; expiresAt: number; sessionPolicy: string | null };
 };
 
 export class AccessKeyError extends Error {

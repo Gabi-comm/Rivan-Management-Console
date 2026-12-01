@@ -1,4 +1,5 @@
 import { Header } from "@/components/console/Header";
+import { HelpPanelProvider } from "@/components/console/HelpPanel";
 import { requireAccount } from "@/lib/session";
 
 export default async function ConsoleLayout({ children }: LayoutProps<"/console">) {
@@ -13,7 +14,9 @@ export default async function ConsoleLayout({ children }: LayoutProps<"/console"
           region: account.region,
         }}
       />
-      <main className="flex-1 pb-10">{children}</main>
+      <HelpPanelProvider>
+        <main className="flex-1 pb-10">{children}</main>
+      </HelpPanelProvider>
     </div>
   );
 }

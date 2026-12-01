@@ -4,6 +4,8 @@ import { randomBytes } from "node:crypto";
 import { Readable } from "node:stream";
 import { db } from "./db";
 import { markAccessKeyUsed } from "./access-keys";
+import { authorizeIam, markPrincipalUsed, principalOf } from "./iam-auth";
+import { handleIamRest, isIamHost, isStsHost } from "./iam-rest";
 import { canonicalUserId } from "./s3-acl";
 import { aclHeaders } from "./s3-rest-codecs";
 import { withRequestContext, canAccess } from "./s3-auth";
@@ -1162,11 +1164,44 @@ function findSubresource(query: Map<string, string>, table: Record<string, Subre
   return null;
 }
 
+/** S3 Control path -> [IAM action, resource ARN] for the identity-policy check. */
+function controlAction(method: string, path: string, region: string, accountId: string): [string, string] {
+  const read = method === "GET" || method === "HEAD";
+  if (path.startsWith("configuration/publicAccessBlock")) return [read ? "s3:GetAccountPublicAccessBlock" : "s3:PutAccountPublicAccessBlock", "*"];
+  if (path === "accesspoint") return ["s3:ListAccessPoints", "*"];
+  const ap = /^accesspoint\/([^/]+)(\/.*)?$/.exec(path);
+  if (ap) {
+    const arn = `arn:aws:s3:${region}:${accountId}:accesspoint/${decodeURIComponent(ap[1])}`;
+    if (ap[2]?.startsWith("/policyStatus")) return ["s3:GetAccessPointPolicyStatus", arn];
+    if (ap[2]?.startsWith("/policy")) return [read ? "s3:GetAccessPointPolicy" : method === "DELETE" ? "s3:DeleteAccessPointPolicy" : "s3:PutAccessPointPolicy", arn];
+    return [read ? "s3:GetAccessPoint" : method === "DELETE" ? "s3:DeleteAccessPoint" : "s3:CreateAccessPoint", arn];
+  }
+  if (path === "jobs") return [read ? "s3:ListJobs" : "s3:CreateJob", "*"];
+  if (path.startsWith("jobs/")) {
+    const arn = `arn:aws:s3:${region}:${accountId}:job/${path.split("/")[1]}`;
+    if (path.includes("/priority")) return ["s3:UpdateJobPriority", arn];
+    if (path.includes("/status")) return ["s3:UpdateJobStatus", arn];
+    return ["s3:DescribeJob", arn];
+  }
+  return [read ? "s3:GetStorageLensConfiguration" : "s3:PutStorageLensConfiguration", "*"];
+}
+
+function listAllBuckets(ctx: RestContext) {
+  ctx.iamGate("s3:ListAllMyBuckets", "*");
+  return listBuckets(ctx);
+}
+
+/** Actions whose resource is an object ARN (bucket/key) rather than the bucket. */
+const OBJECT_ACTION = /Object|MultipartUpload/;
+
 async function bucketRequest(ctx: RestContext, signingRegion: string | null): Promise<RestResult> {
   const name = ctx.requestedBucket;
   const sub = findSubresource(ctx.query, BUCKET_CORE) ?? findSubresource(ctx.query, BUCKET_SUBRESOURCES);
   if (!ctx.bucket) {
-    if (ctx.method === "PUT" && !sub) return createBucketOp(ctx, name, signingRegion);
+    if (ctx.method === "PUT" && !sub) {
+      ctx.iamGate("s3:CreateBucket", `arn:aws:s3:::${name}`);
+      return createBucketOp(ctx, name, signingRegion);
+    }
     throw new S3RestError("NoSuchBucket", "The specified bucket does not exist", 404, { BucketName: name });
   }
   const bucket = ctx.bucket;
@@ -1243,6 +1278,7 @@ function requesterPays(ctx: RestContext) {
 /** Handle one REST request end to end. Never throws. */
 export async function handleS3Rest(req: RestRequest, now = Date.now()): Promise<RestResult> {
   if (isEksHost(req.headers.host ?? "")) return handleEksRest(req, now);
+  if (isIamHost(req.headers.host ?? "") || isStsHost(req.headers.host ?? "")) return handleIamRest(req, now);
   const requestId = randomBytes(8).toString("hex").toUpperCase();
   const started = Date.now();
   const head = req.method === "HEAD";
@@ -1266,9 +1302,19 @@ export async function handleS3Rest(req: RestRequest, now = Date.now()): Promise<
       throw new S3RestError("SlowDown", "Please reduce your request rate.", 503);
     const principal: Account | null = auth.kind === "signed" ? { id: auth.key.accountUuid, accountId: auth.key.accountId } : null;
     if (auth.kind === "signed") markAccessKeyUsed(auth.key.accessKeyId, "s3", auth.region, now);
+    const caller = auth.kind === "signed" ? principalOf(auth.key) : null;
+    if (caller && auth.kind === "signed") markPrincipalUsed(caller, auth.region);
+    /** IAM identity policies of IAM users and role sessions (root keys always pass). */
+    const iamGate = (action: string, resource: string, extra?: PolicyContext) => {
+      if (!caller || caller.type === "root") return;
+      const info = { ip: req.ip, secure: req.protocol === "https", region: auth.kind === "signed" ? auth.region : undefined, userAgent: req.headers["user-agent"], context: { ...policyContextFor(req, query), ...extra } };
+      if (authorizeIam(caller, action, resource, info) !== "allowed") throw new S3RestError("AccessDenied", "Access Denied", 403);
+    };
 
     const path = req.rawPath || "/";
     if (path.startsWith(CONTROL_PREFIX)) {
+      const [action, resource] = controlAction(req.method, path.slice(CONTROL_PREFIX.length), auth.kind === "signed" ? auth.region : "ap-southeast-1", principal?.accountId ?? "");
+      iamGate(action, resource);
       result = await controlRequest({ req, query, principal, requestId, auth });
       return finalize(result, requestId);
     }
@@ -1323,8 +1369,10 @@ export async function handleS3Rest(req: RestRequest, now = Date.now()): Promise<
       key,
       versionId,
       policyContext,
+      iamGate,
       authorize(action: PolicyAction, k = key, v = versionId) {
         if (!bucket) throw new S3RestError("NoSuchBucket", "The specified bucket does not exist", 404);
+        iamGate(action, k && OBJECT_ACTION.test(action) ? `arn:aws:s3:::${bucket.name}/${k}` : `arn:aws:s3:::${bucket.name}`);
         if (!canAccess(rawBucket(bucket.name)!, k ?? null, action, principal, policyContext, point, v))
           throw new S3RestError("AccessDenied", "Access Denied", 403);
         authorized = true;
@@ -1361,7 +1409,7 @@ export async function handleS3Rest(req: RestRequest, now = Date.now()): Promise<
     } else {
       requesterPays(context);
       result = await withRequestContext(policyContext, () =>
-        !requestedBucket ? (req.method === "GET" ? listBuckets(context) : Promise.reject(new S3RestError("MethodNotAllowed", "The specified method is not allowed against this resource.", 405))) : key === null ? bucketRequest(context, auth.kind === "signed" ? auth.region : null) : objectRequest(context),
+        !requestedBucket ? (req.method === "GET" ? listAllBuckets(context) : Promise.reject(new S3RestError("MethodNotAllowed", "The specified method is not allowed against this resource.", 405))) : key === null ? bucketRequest(context, auth.kind === "signed" ? auth.region : null) : objectRequest(context),
       );
     }
   } catch (e) {

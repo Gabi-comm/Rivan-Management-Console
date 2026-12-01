@@ -1,5 +1,6 @@
 "use client";
 
+import { InfoLink } from "@/components/console/InfoLink";
 import { useState, type ReactNode } from "react";
 import { FilterBar } from "./VpcDetails";
 import { RefreshButton, useLastUpdated } from "./VpcList";
@@ -30,7 +31,7 @@ export function ResourceTable({
       <div className="flex flex-wrap items-start gap-3">
         <h2 className="text-xl font-bold">
           {title} <span className="font-normal text-muted">({selected ? 1 : 0}/{visible.length})</span>
-          <span className="ml-2 text-xs font-bold text-link">Info</span>
+          <InfoLink title={title} />
         </h2>
         <div className="ml-auto flex items-center gap-2">
           <span className="text-right text-xs leading-tight text-muted">

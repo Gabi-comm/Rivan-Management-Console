@@ -1,5 +1,6 @@
 "use client";
 
+import { InfoLink } from "@/components/console/InfoLink";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
@@ -69,7 +70,7 @@ export function ExportsManager({
             <h1 className="text-xl font-bold">
               Exports in Amazon S3{" "}
               <span className="font-normal text-muted">({rows.length})</span>
-              <span className="ml-2 text-xs font-bold text-link">Info</span>
+              <InfoLink topic="exports-in-amazon-s3" />
             </h1>
             <p className="mt-0.5 text-sm text-[#414d5c]">
               Export RDS snapshot data and metadata directly to an Amazon S3 bucket in {region}.

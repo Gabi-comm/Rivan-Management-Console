@@ -1,0 +1,15 @@
+{
+  "name": "rivan-ec2-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Rivan EC2: runs each Linux instance as a container with sshd, plus the instance metadata service",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "dockerode": "^4.0.7",
+    "jose": "^6.2.18"
+  }
+}

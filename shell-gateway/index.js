@@ -28,6 +28,9 @@ const S3_ENDPOINT = process.env.SHELL_S3_ENDPOINT || "http://s3.rivan.internal:9
 const EKS_ENDPOINT = process.env.SHELL_EKS_ENDPOINT || "http://eks.rivan.internal:9000";
 const EKS_HOST = process.env.SHELL_EKS_HOST || "eks.rivan.internal";
 const S3_HOST = process.env.SHELL_S3_HOST || "s3.rivan.internal";
+// IAM and STS query APIs share the same nginx :9000 endpoint, selected by Host.
+const IAM_HOST = process.env.SHELL_IAM_HOST || "iam.rivan.internal";
+const STS_HOST = process.env.SHELL_STS_HOST || "sts.rivan.internal";
 
 const secretValue = process.env.SESSION_SECRET;
 if (!secretValue || secretValue.length < 16) {
@@ -93,6 +96,8 @@ async function ensureContainer(accountId, accountName, otherTabsOpen) {
         `AWS_ENDPOINT_URL_S3=${S3_ENDPOINT}`,
         `AWS_ENDPOINT_URL_S3_CONTROL=${S3_ENDPOINT}`,
         `AWS_ENDPOINT_URL_EKS=${EKS_ENDPOINT}`,
+        `AWS_ENDPOINT_URL_IAM=http://${IAM_HOST}:9000`,
+        `AWS_ENDPOINT_URL_STS=http://${STS_HOST}:9000`,
       ],
       Labels: { "rivan.role": "shell", "rivan.account": accountId },
       HostConfig: {
@@ -107,7 +112,7 @@ async function ensureContainer(accountId, accountName, otherTabsOpen) {
         Binds: [`rivanshell-home-${accountId}:/home/rivan`],
         RestartPolicy: { Name: "no" },
         // The S3 endpoint is nginx's published :9000 on the Docker host.
-        ExtraHosts: [`${S3_HOST}:host-gateway`, `${accountId}.${S3_HOST}:host-gateway`, `${EKS_HOST}:host-gateway`],
+        ExtraHosts: [`${S3_HOST}:host-gateway`, `${accountId}.${S3_HOST}:host-gateway`, `${EKS_HOST}:host-gateway`, `${IAM_HOST}:host-gateway`, `${STS_HOST}:host-gateway`],
         // Unprivileged ICMP so `ping` works without NET_RAW.
         Sysctls: { "net.ipv4.ping_group_range": "0 2147483647" },
       },

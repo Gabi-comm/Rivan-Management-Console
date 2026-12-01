@@ -41,9 +41,11 @@ export type LaunchInput = {
   count: number;
   userData: string;
   terminationProtection: boolean;
+  /** IAM instance profile name, or "" for none. */
+  iamInstanceProfile?: string;
 };
 
-export type LaunchErrors = Partial<Record<keyof LaunchInput | "tags" | "newSecurityGroup.name" | "newSecurityGroup.description" | "newSecurityGroup.adminSource" | "newSecurityGroup.rules", string>>;
+export type LaunchErrors = Partial<Record<keyof LaunchInput | "iamInstanceProfile" | "tags" | "newSecurityGroup.name" | "newSecurityGroup.description" | "newSecurityGroup.adminSource" | "newSecurityGroup.rules", string>>;
 
 export const MAX_USER_DATA_BYTES = 16 * 1024;
 

@@ -1,5 +1,6 @@
 "use client";
 
+import { InfoLink } from "@/components/console/InfoLink";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, type ReactNode } from "react";
@@ -144,7 +145,7 @@ function ResourceMapTab({ vpc }: { vpc: VpcView }) {
     <section className="overflow-hidden rounded-2xl border border-line bg-white shadow-sm">
       <div className="flex flex-wrap items-center gap-3 px-5 py-4">
         <h2 className="text-lg font-bold">
-          Resource map <span className="ml-1 text-xs font-bold text-link">Info</span>
+          Resource map <InfoLink topic="resource-map" />
         </h2>
         <div className="ml-auto">
           <Toggle checked={details} onChange={setDetails} label="Show all details" />

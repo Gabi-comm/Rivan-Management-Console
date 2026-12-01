@@ -477,6 +477,25 @@ Downloaded real-cluster kubeconfigs always verify the cluster CA and hostname. I
 using that endpoint; the agent no longer silently disables certificate verification.
 
 
+### IAM and STS APIs
+
+Port 9000 also serves the AWS Query APIs for IAM (`Host: iam.rivan.internal`) and STS
+(`Host: sts.rivan.internal`, or `iam.amazonaws.com` / `sts.<region>.amazonaws.com` if DNS
+routes them to the VM). New RivanShell containers get `AWS_ENDPOINT_URL_IAM` and
+`AWS_ENDPOINT_URL_STS`, so `aws iam list-users`, `aws sts get-caller-identity` and
+`aws sts assume-role` work as on AWS. From another machine:
+
+```bash
+export AWS_ENDPOINT_URL_IAM=http://iam.rivan.internal:9000
+export AWS_ENDPOINT_URL_STS=http://sts.rivan.internal:9000
+```
+
+IAM is enforced for IAM-user keys and role sessions on S3, EKS, IAM and STS calls: a
+request needs an Allow in the caller's identity policies (inside any permissions
+boundary and session policy) and no explicit Deny. Root keys keep full access.
+Simplification: in the same account, a bucket policy that names an IAM user does not
+grant access on its own; give the user an identity policy as well.
+
 ### EKS F5.2: AWS CLI and Kubernetes IAM tokens
 
 The existing nginx port 9000 now serves EKS JSON REST when the signed Host is

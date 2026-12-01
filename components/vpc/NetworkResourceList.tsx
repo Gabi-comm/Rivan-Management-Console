@@ -1,5 +1,6 @@
 "use client";
 
+import { InfoLink } from "@/components/console/InfoLink";
 import { copyText } from "@/lib/clipboard";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useState, type ReactNode } from "react";
@@ -171,7 +172,7 @@ export function NetworkResourceList({
           <div>
             <h2 className="text-xl font-bold">
               {cardTitle} <span className="font-normal text-muted">({selected ? `1/${visible.length}` : visible.length})</span>
-              <span className="ml-2 text-xs font-bold text-link">Info</span>
+              <InfoLink title={cardTitle} />
             </h2>
             {cardText && <p className="mt-0.5 text-sm text-[#414d5c]">{cardText}</p>}
           </div>

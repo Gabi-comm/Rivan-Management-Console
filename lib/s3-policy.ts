@@ -307,7 +307,7 @@ function inCidr(ip: string, cidr: string) {
   return block.check(ip, type);
 }
 
-function conditionMatches(op: string, actual: PolicyContext[string], expected: unknown[]) {
+export function conditionMatches(op: string, actual: PolicyContext[string], expected: unknown[]) {
   if (op === "Null") return expected.some((v) => String(actual === undefined) === String(v));
   const negative = [
     "StringNotEquals",

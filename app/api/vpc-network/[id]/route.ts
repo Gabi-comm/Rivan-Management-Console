@@ -3,6 +3,13 @@ import { AgentError } from "@/lib/rds-agent";
 import { getAccount } from "@/lib/session";
 import { deleteNetworkResource, runNetworkAction } from "@/lib/vpc-network";
 import { VpcInputError, getResource } from "@/lib/vpc-store";
+import { runtimeRefreshRegion } from "@/lib/ec2-runtime";
+
+/** Security group rules and Elastic IPs decide which instance ports are published on the VM. */
+const affectsInstances = (accountUuid: string, id: string) => {
+  const r = getResource(accountUuid, id);
+  return r && ["sg", "eip"].includes(r.type) ? r.region : null;
+};
 
 function errorResponse(err: unknown, what: string) {
   if (err instanceof VpcInputError) {
@@ -37,6 +44,8 @@ export async function PATCH(req: Request, ctx: RouteContext<"/api/vpc-network/[i
       return Response.json({ ok: true, message: `Restoring to new DB instance (${r.id}).` });
     }
     const message = await runNetworkAction(account, id, body.action, values);
+    const region = affectsInstances(account.id, id);
+    if (region) await runtimeRefreshRegion(account, region);
     return Response.json({ ok: true, message: message ?? null });
   } catch (err) {
     return errorResponse(err, "network-action");
@@ -49,8 +58,10 @@ export async function DELETE(_req: Request, ctx: RouteContext<"/api/vpc-network/
   if (!account) return Response.json({ error: "Unauthorized" }, { status: 401 });
   const { id } = await ctx.params;
   try {
+    const region = affectsInstances(account.id, id);
     if (isSnapshot(account.id, id)) await deleteSnapshot(account, id);
     else deleteNetworkResource(account.id, id);
+    if (region) await runtimeRefreshRegion(account, region);
     return Response.json({ ok: true });
   } catch (err) {
     return errorResponse(err, "delete-network-resource");

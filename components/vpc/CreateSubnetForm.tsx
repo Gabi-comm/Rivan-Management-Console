@@ -1,5 +1,6 @@
 "use client";
 
+import { InfoLink } from "@/components/console/InfoLink";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
@@ -77,7 +78,7 @@ export function CreateSubnetForm({ region, vpcs, initialVpc }: { region: string;
   return (
     <div className="mx-auto max-w-[1620px] px-4 pb-10 sm:px-6 xl:px-24">
       <h1 className="pt-3 text-2xl font-bold">
-        Create subnet <span className="ml-1 text-xs font-bold text-link">Info</span>
+        Create subnet <InfoLink topic="create-subnet" />
       </h1>
       <div className="mt-3">
         <ErrorAlert message={formError} />

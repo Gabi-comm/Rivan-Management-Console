@@ -8,6 +8,8 @@ import type { RestRequest } from "./s3-rest";
 import type { RestResult } from "./s3-rest-types";
 import { verifySigV4, readSmallBody, S3RestError } from "./s3-sigv4";
 import { markAccessKeyUsed } from "./access-keys";
+import { authorizeIam, deniedMessage, markPrincipalUsed, principalOf } from "./iam-auth";
+import { ensureServiceLinkedRole } from "./iam-store";
 import { getResource } from "./vpc-store";
 
 export function isEksHost(host: string) {
@@ -49,6 +51,37 @@ function page<T>(items: T[], query: URLSearchParams, field: string) {
   if (!Number.isInteger(max) || max < 1 || max > 100 || !Number.isSafeInteger(offset) || offset < 0 || token && Buffer.from(String(offset)).toString("base64url") !== token) invalid("Invalid pagination parameters.");
   return { [field]: items.slice(offset, offset + max), ...(offset + max < items.length ? { nextToken: Buffer.from(String(offset + max)).toString("base64url") } : {}) };
 }
+/** EKS REST path -> [IAM action, resource ARN] (AWS service authorization reference). */
+export function eksAction(method: string, parts: string[], base: string): [string, string] {
+  const [root, name, sub, arg, extra] = parts;
+  const read = method === "GET";
+  if (root === "access-policies") return ["eks:ListAccessPolicies", "*"];
+  if (root === "addons") return ["eks:DescribeAddonVersions", "*"];
+  if (root === "tags") return [read ? "eks:ListTagsForResource" : method === "POST" ? "eks:TagResource" : "eks:UntagResource", name?.startsWith("arn:") ? name : "*"];
+  if (root !== "clusters" || !name) return [read ? "eks:ListClusters" : "eks:CreateCluster", read ? "*" : `${base}:cluster/*`];
+  const cluster = `${base}:cluster/${name}`;
+  if (!sub) return [read ? "eks:DescribeCluster" : "eks:DeleteCluster", cluster];
+  if (sub === "updates") return [read ? (arg ? "eks:DescribeUpdate" : "eks:ListUpdates") : "eks:UpdateClusterVersion", cluster];
+  if (sub === "update-config") return ["eks:UpdateClusterConfig", cluster];
+  if (sub === "node-groups") {
+    if (!arg) return [read ? "eks:ListNodegroups" : "eks:CreateNodegroup", cluster];
+    const ng = `${base}:nodegroup/${name}/${arg}/*`;
+    if (extra === "update-config") return ["eks:UpdateNodegroupConfig", ng];
+    return [read ? "eks:DescribeNodegroup" : "eks:DeleteNodegroup", ng];
+  }
+  if (sub === "addons") {
+    if (!arg) return [read ? "eks:ListAddons" : "eks:CreateAddon", cluster];
+    return [read ? "eks:DescribeAddon" : "eks:DeleteAddon", `${base}:addon/${name}/${arg}/*`];
+  }
+  if (sub === "access-entries") {
+    if (!arg) return [read ? "eks:ListAccessEntries" : "eks:CreateAccessEntry", cluster];
+    const entry = `${base}:access-entry/${name}/*`;
+    if (extra === "access-policies") return [read ? "eks:ListAssociatedAccessPolicies" : method === "POST" ? "eks:AssociateAccessPolicy" : "eks:DisassociateAccessPolicy", entry];
+    return [read ? "eks:DescribeAccessEntry" : "eks:DeleteAccessEntry", entry];
+  }
+  return ["eks:DescribeCluster", cluster];
+}
+
 export async function handleEksRest(req: RestRequest, now = Date.now()): Promise<RestResult> {
   const requestId = randomUUID();
   const json = (value: unknown, status = 200, extra: Record<string, string> = {}): RestResult => ({ status, headers: { "Content-Type": "application/json", "x-amzn-RequestId": requestId, "Cache-Control": "no-store", ...extra }, body: JSON.stringify(value) });
@@ -67,6 +100,19 @@ export async function handleEksRest(req: RestRequest, now = Date.now()): Promise
     if (!b || typeof b !== "object" || Array.isArray(b)) invalid("Expected a JSON object.");
     const q = new URLSearchParams(req.rawQuery), parts = req.rawPath.split("/").filter(Boolean).map(decodeURIComponent);
     const [root, name, sub, arg, extra, policy] = parts, method = req.method;
+    const caller = principalOf(auth.key);
+    markPrincipalUsed(caller, region);
+    const allow = (action: string, resource: string) => {
+      const decision = authorizeIam(caller, action, resource, { ip: req.ip, secure: req.protocol === "https", region, userAgent: req.headers["user-agent"] });
+      if (decision !== "allowed") throw new S3RestError("AccessDeniedException", deniedMessage(caller, action, resource, decision), 403);
+    };
+    const [action, resource] = eksAction(method, parts, `arn:aws:eks:${region}:${account.accountId}`);
+    allow(action, resource);
+    if (root === "clusters" && !name && method === "POST") {
+      for (const roleArn of [b.roleArn].filter((r): r is string => typeof r === "string" && !!r)) allow("iam:PassRole", roleArn);
+      ensureServiceLinkedRole(account, "eks");
+    }
+    if (sub === "node-groups" && !arg && method === "POST" && typeof b.nodeRole === "string" && b.nodeRole) allow("iam:PassRole", b.nodeRole);
     if (root === "access-policies" && method === "GET" && parts.length === 1) return json(page(EKS_ACCESS_POLICIES, q, "accessPolicies"));
     if (root === "addons" && name === "supported-versions" && "GET" === method && parts.length === 2) return json({ addons: EKS_ADDONS.filter((a) => !q.has("addonName") || q.get("addonName") === a.name).map((a) => ({ addonName: a.name, type: "networking", publisher: "rivan", owner: "rivan", addonVersions: EKS_VERSIONS.filter((v) => !q.has("kubernetesVersion") || q.get("kubernetesVersion") === v.version).map((v) => ({ addonVersion: addonVersion(a.name, v.version), architecture: ["amd64", "arm64"], compatibilities: [{ clusterVersion: v.version, platformVersions: ["*"], defaultVersion: true }], requiresConfiguration: false, requiresIamPermissions: false })) })) });
     if (root === "tags" && name && parts.length === 2) {

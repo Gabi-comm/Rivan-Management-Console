@@ -45,6 +45,8 @@ export type RestContext = {
   authorize(action: PolicyAction, key?: string | null, versionId?: string | null): void;
   /** Throws AccessDenied unless the requester is the bucket owner (bucket configuration APIs). */
   requireOwner(): Account;
+  /** IAM identity-policy check for IAM users and role sessions; throws AccessDenied. */
+  iamGate(action: string, resource: string, extra?: PolicyContext): void;
   /** Requester the store acts as: the signed principal, or the owner after authorize() passed for anonymous. */
   actor(): Account;
   /** Verified request body (payload hash, aws-chunked signatures, Content-MD5). For small XML/JSON documents. */

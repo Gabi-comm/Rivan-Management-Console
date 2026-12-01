@@ -1,5 +1,6 @@
 "use client";
 
+import { InfoLink } from "@/components/console/InfoLink";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, type ReactNode } from "react";
@@ -174,7 +175,7 @@ export function CreateBucketForm({
     <form onSubmit={submit} className="max-w-4xl space-y-5 px-4 pb-10 pt-3 sm:px-6" noValidate>
       <div>
         <h1 className="text-2xl font-bold">
-          Create bucket <span className="ml-1 text-xs font-bold text-link">Info</span>
+          Create bucket <InfoLink topic="create-bucket" />
         </h1>
         <p className="mt-1 text-sm text-[#414d5c]">
           Buckets are containers for data stored in Amazon S3.

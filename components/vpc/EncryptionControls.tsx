@@ -1,5 +1,6 @@
 "use client";
 
+import { InfoLink } from "@/components/console/InfoLink";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
@@ -49,7 +50,7 @@ export function EncryptionControls({
         <div className="flex flex-wrap items-start gap-3">
           <h2 className="text-lg font-bold">
             VPC encryption controls <span className="font-normal text-muted">({rows.length})</span>
-            <span className="ml-2 text-xs font-bold text-link">Info</span>
+            <InfoLink topic="vpc-encryption-controls" />
           </h2>
           <div className="ml-auto flex items-center gap-2">
             <span className="text-right text-xs leading-tight text-muted">Last updated<br />{updated.label}</span>

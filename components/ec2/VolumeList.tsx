@@ -1,5 +1,6 @@
 "use client";
 
+import { InfoLink } from "@/components/console/InfoLink";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
@@ -37,7 +38,7 @@ export function VolumeList({ volumes }: { volumes: VolumeView[] }) {
             <span className="font-normal text-muted">
               ({selected ? 1 : 0}/{visible.length})
             </span>
-            <span className="ml-2 text-xs font-bold text-link">Info</span>
+            <InfoLink topic="volumes" />
           </h1>
           <div className="ml-auto flex flex-wrap items-center gap-2">
             <span className="text-right text-xs leading-tight text-muted">
