@@ -11,7 +11,17 @@ type Status = "connecting" | "connected" | "closed" | "error";
  * The browser gets a 60-second ticket from /api/console/shell-token, then opens a
  * WebSocket to the shell-gateway service (through Nginx at /shell/).
  */
-export function RivanShellDrawer({ region, onClose }: { region: string; onClose: () => void }) {
+export function RivanShellDrawer({
+  region,
+  onClose,
+  instance,
+}: {
+  region: string;
+  onClose: () => void;
+  /** EC2 Instance Connect: a shell on this instance instead of RivanShell. */
+  instance?: { id: string; user: string };
+}) {
+  const instanceId = instance?.id;
   const hostRef = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<Status>("connecting");
   const [message, setMessage] = useState("");
@@ -40,13 +50,23 @@ export function RivanShellDrawer({ region, onClose }: { region: string; onClose:
       term.loadAddon(fit);
       term.open(hostRef.current);
       fit.fit();
-      term.writeln(`\x1b[36mRivanShell\x1b[0m · region \x1b[33m${region}\x1b[0m`);
-      term.writeln("Connecting to your Ubuntu environment…");
+      if (instanceId) {
+        term.writeln(`\x1b[36mEC2 Instance Connect\x1b[0m · \x1b[33m${instanceId}\x1b[0m`);
+        term.writeln("Connecting to the instance…");
+      } else {
+        term.writeln(`\x1b[36mRivanShell\x1b[0m · region \x1b[33m${region}\x1b[0m`);
+        term.writeln("Connecting to your Ubuntu environment…");
+      }
 
-      const res = await fetch("/api/console/shell-token", { method: "POST" });
+      const res = await fetch("/api/console/shell-token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(instanceId ? { instanceId } : {}),
+      });
       if (!res.ok) {
+        const { error } = (await res.json().catch(() => ({}))) as { error?: string };
         setStatus("error");
-        setMessage("Your session expired. Sign in again.");
+        setMessage(error ?? "Your session expired. Sign in again.");
         return;
       }
       const { token, url } = (await res.json()) as { token: string; url: string | null };
@@ -112,7 +132,7 @@ export function RivanShellDrawer({ region, onClose }: { region: string; onClose:
       disposed = true;
       cleanup();
     };
-  }, [region, session]);
+  }, [region, session, instanceId]);
 
   return (
     <div
@@ -120,12 +140,12 @@ export function RivanShellDrawer({ region, onClose }: { region: string; onClose:
         tall ? "h-[75vh]" : "h-[340px]"
       }`}
       role="region"
-      aria-label="RivanShell"
+      aria-label={instance ? `EC2 Instance Connect ${instance.id}` : "RivanShell"}
     >
       <div className="flex h-10 shrink-0 items-center gap-3 border-b border-white/10 px-3 text-sm text-white">
         <TerminalSquare size={16} className="text-sky" />
-        <span className="font-semibold">RivanShell</span>
-        <span className="font-mono text-xs text-white/50">{region}</span>
+        <span className="font-semibold">{instance ? "EC2 Instance Connect" : "RivanShell"}</span>
+        <span className="font-mono text-xs text-white/50">{instance ? `${instance.user}@${instance.id}` : region}</span>
         <span
           className={`ml-1 inline-flex items-center gap-1.5 text-xs ${
             status === "connected" ? "text-emerald-400" : status === "connecting" ? "text-amber-300" : "text-red-300"
@@ -151,7 +171,7 @@ export function RivanShellDrawer({ region, onClose }: { region: string; onClose:
           <button onClick={() => setTall((t) => !t)} aria-label={tall ? "Shrink" : "Expand"} className="rounded p-1.5 hover:bg-white/10">
             {tall ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
           </button>
-          <button onClick={onClose} aria-label="Close RivanShell" className="rounded p-1.5 hover:bg-white/10">
+          <button onClick={onClose} aria-label={instance ? "Close EC2 Instance Connect" : "Close RivanShell"}className="rounded p-1.5 hover:bg-white/10">
             <X size={16} />
           </button>
         </div>
