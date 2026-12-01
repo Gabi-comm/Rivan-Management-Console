@@ -56,7 +56,7 @@ export function HelpMenu() {
             </Link>
           </div>
           <p className="border-t border-line px-4 py-2 text-xs text-muted">
-            EC2 instances are simulated. RDS databases and S3 files are real on the Rivan server.
+            On the Rivan server, Linux EC2 instances, RDS databases, EKS clusters and S3 files are real. Windows instances are simulated.
           </p>
         </div>
       )}
