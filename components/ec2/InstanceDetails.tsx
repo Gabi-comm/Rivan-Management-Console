@@ -112,6 +112,9 @@ function DetailsTab({ instance }: { instance: InstanceView }) {
                 dash
               )}
             </KeyValue>
+            <KeyValue label="IAM Role">
+              <IamRoleLink instance={instance} />
+            </KeyValue>
           </div>
 
           <div className="space-y-4 xl:border-l xl:border-line xl:pl-5">
@@ -166,6 +169,15 @@ function DetailsTab({ instance }: { instance: InstanceView }) {
   );
 }
 
+function IamRoleLink({ instance }: { instance: InstanceView }) {
+  if (!instance.iamRole) return <>{dash}</>;
+  return (
+    <Link href={`/console/iam/roles/${encodeURIComponent(instance.iamRole)}`} className={linkCls}>
+      {instance.iamRole}
+    </Link>
+  );
+}
+
 function SecurityTab({ instance }: { instance: InstanceView }) {
   return (
     <Panel title="Security details">
@@ -184,6 +196,12 @@ function SecurityTab({ instance }: { instance: InstanceView }) {
         </KeyValue>
         <KeyValue label="Termination protection">
           {instance.terminationProtection ? "Enabled" : "Disabled"}
+        </KeyValue>
+        <KeyValue label="IAM Role">
+          <IamRoleLink instance={instance} />
+        </KeyValue>
+        <KeyValue label="IAM instance profile">
+          {instance.iamInstanceProfile ? <span className="font-mono text-xs">{instance.iamInstanceProfile}</span> : dash}
         </KeyValue>
       </div>
 

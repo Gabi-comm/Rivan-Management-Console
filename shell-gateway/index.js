@@ -127,9 +127,68 @@ async function ensureContainer(accountId, accountName, otherTabsOpen) {
   return container;
 }
 
+/**
+ * EC2 Instance Connect: a login shell as the AMI's user inside rivanec2-<id>. The web app
+ * checked the instance is this account's; the container label is checked again here.
+ */
+async function attachInstance(ws, accountId, instanceId, user) {
+  if (!/^i-[0-9a-f]{17}$/.test(instanceId) || !/^[a-z_][a-z0-9_-]{0,31}$/.test(user)) throw new Error("bad instance");
+  const container = docker.getContainer(`rivanec2-${instanceId}`);
+  const info = await inspectOrNull(container);
+  if (!info || info.Config.Labels?.["rivan.account"] !== accountId) {
+    ws.close(4004, "The instance container wasn't found. It may still be starting.");
+    return;
+  }
+  if (!info.State.Running) {
+    ws.close(4004, "The instance isn't running.");
+    return;
+  }
+  const exec = await container.exec({
+    Cmd: ["/bin/bash", "-l"],
+    AttachStdin: true,
+    AttachStdout: true,
+    AttachStderr: true,
+    Tty: true,
+    User: user,
+    WorkingDir: user === "root" ? "/root" : `/home/${user}`,
+    Env: ["TERM=xterm-256color", `USER=${user}`, `HOME=/home/${user}`],
+  });
+  const stream = await exec.start({ hijack: true, stdin: true, Tty: true });
+  stream.on("data", (chunk) => {
+    if (ws.readyState === ws.OPEN) ws.send(chunk);
+  });
+  stream.on("end", () => ws.close(1000, "Session ended."));
+  ws.on("message", (raw) => {
+    let msg;
+    try {
+      msg = JSON.parse(raw.toString());
+    } catch {
+      return;
+    }
+    if (msg.type === "input" && typeof msg.data === "string") stream.write(msg.data);
+    else if (msg.type === "resize") {
+      const w = Math.max(10, Math.min(500, Number(msg.cols) || 80));
+      const h = Math.max(5, Math.min(200, Number(msg.rows) || 24));
+      exec.resize({ w, h }).catch(() => {});
+    }
+  });
+  ws.on("close", () => stream.end());
+  log("instance connect opened", accountId, instanceId);
+}
+
+/** Join the account's EC2 network (if it has instances) so instances resolve by private DNS. */
+async function joinEc2Network(accountId, container) {
+  const net = docker.getNetwork(`rivan-ec2-${accountId}`);
+  const info = await inspectOrNull(net);
+  if (!info) return;
+  if (Object.keys(info.Containers ?? {}).some((id) => id === container.id)) return;
+  await net.connect({ Container: container.id }).catch(() => {});
+}
+
 async function attach(ws, claims) {
   const accountId = String(claims.accountId || "");
   if (!/^\d{12}$/.test(accountId)) throw new Error("bad account id");
+  if (claims.ec2Instance) return attachInstance(ws, accountId, String(claims.ec2Instance), String(claims.ec2User || ""));
 
   const entry = activity.get(accountId) ?? { sockets: new Set(), lastActive: Date.now() };
   if (entry.sockets.size >= MAX_SESSIONS_PER_ACCOUNT) {
@@ -141,6 +200,7 @@ async function attach(ws, claims) {
 
   const region = /^[a-z]{2}(-[a-z]+)+-\d$/.test(String(claims.region || "")) ? claims.region : "ap-southeast-1";
   const container = await ensureContainer(accountId, String(claims.accountName || "rivan"), entry.sockets.size > 1);
+  await joinEc2Network(accountId, container);
   const exec = await container.exec({
     Cmd: ["/bin/bash", "-l"],
     AttachStdin: true,
