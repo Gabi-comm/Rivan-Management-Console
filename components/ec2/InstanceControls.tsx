@@ -1,18 +1,26 @@
 "use client";
 
+import dynamic from "next/dynamic";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
-import { AlertTriangle, Info, Terminal } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
+import { AlertTriangle, Info, Terminal, TerminalSquare } from "lucide-react";
 import { INSTANCE_TYPES, computeRate, findAmi } from "@/lib/ec2-catalog";
 import { validateTags } from "@/lib/ec2-plan";
 import type { Ec2LaunchOptions, InstanceStateAction, InstanceView } from "@/lib/ec2-types";
+import type { RuntimeView } from "@/lib/ec2-runtime";
 import { CopyButton, ErrorAlert, KeyValue, Modal, Toggle, send } from "@/components/vpc/ui";
 import { btn, btnPrimary, field, fieldError } from "@/components/vpc/styles";
 import { DropdownMenu } from "./DropdownMenu";
 import { InstanceStateBadge } from "./InstanceStateBadge";
 import { dash, formatHourly } from "./format";
 
-type SecurityGroupOption = Ec2LaunchOptions["securityGroups"][number];
+const RivanShellDrawer = dynamic(
+  () => import("@/components/console/RivanShell").then((m) => m.RivanShellDrawer),
+  { ssr: false },
+);
+
+type SecurityGroupOption =Ec2LaunchOptions["securityGroups"][number];
 
 type DialogState =
   | { kind: "connect"; instance: InstanceView }
@@ -21,6 +29,7 @@ type DialogState =
   | { kind: "type"; instance: InstanceView }
   | { kind: "sg"; instance: InstanceView }
   | { kind: "termination"; instance: InstanceView }
+  | { kind: "iam-role"; instance: InstanceView }
   | null;
 
 export function InstanceControls({
@@ -35,6 +44,7 @@ export function InstanceControls({
   onActionDone?: () => void;
 }) {
   const [dialog, setDialog] = useState<DialogState>(null);
+  const [shell, setShell] = useState<{ id: string; user: string } | null>(null);
   const single = selected.length === 1 ? selected[0] : null;
   const hasSelection = selected.length > 0;
 
@@ -125,11 +135,25 @@ export function InstanceControls({
             disabled: !canTerminationProtection,
             onSelect: () => single && setDialog({ kind: "termination", instance: single }),
           },
+          {
+            id: "iam-role",
+            label: "Modify IAM role",
+            disabled: !canChangeSg,
+            dividerBefore: true,
+            onSelect: () => single && setDialog({ kind: "iam-role", instance: single }),
+          },
         ]}
       />
 
       {dialog?.kind === "connect" && (
-        <ConnectModal instance={dialog.instance} onClose={() => setDialog(null)} />
+        <ConnectModal
+          instance={dialog.instance}
+          onClose={() => setDialog(null)}
+          onInstanceConnect={(target) => {
+            setDialog(null);
+            setShell(target);
+          }}
+        />
       )}
       {dialog?.kind === "state" && (
         <StateActionModal
@@ -155,18 +179,114 @@ export function InstanceControls({
       {dialog?.kind === "termination" && (
         <TerminationProtectionModal instance={dialog.instance} onClose={() => setDialog(null)} />
       )}
+      {dialog?.kind === "iam-role" && (
+        <ModifyIamRoleModal instance={dialog.instance} onClose={() => setDialog(null)} />
+      )}
+      {shell && (
+        <RivanShellDrawer region={region} instance={shell} onClose={() => setShell(null)} />
+      )}
     </>
   );
 }
 
 /* ---------------- Connect modal ---------------- */
 
-function ConnectModal({ instance, onClose }: { instance: InstanceView; onClose: () => void }) {
+type ConnectTab = "instance-connect" | "ssh" | "rdp";
+
+function CommandLine({ value }: { value: string }) {
+  return (
+    <div className="mt-1.5 flex items-center justify-between gap-2 rounded-lg bg-[#0f141a] px-3 py-2 font-mono text-xs text-[#f3f4f6]">
+      <code className="min-w-0 overflow-x-auto whitespace-pre">{value}</code>
+      <span className="shrink-0 rounded bg-white px-2 py-0.5 text-[#0f141a]">
+        <CopyButton value={value} label="Copy" />
+      </span>
+    </div>
+  );
+}
+
+function Notice({ tone, title, children }: { tone: "info" | "warn"; title: string; children: ReactNode }) {
+  const warn = tone === "warn";
+  return (
+    <div
+      className={`mt-4 flex items-start gap-2.5 rounded-xl border p-4 text-sm ${
+        warn ? "border-[#d4a017] bg-[#fffce9] text-[#7a5b00]" : "border-link/40 bg-[#f0f7ff] text-[#0f141a]"
+      }`}
+    >
+      {warn ? (
+        <AlertTriangle size={18} className="mt-0.5 shrink-0" aria-hidden />
+      ) : (
+        <Info size={18} className="mt-0.5 shrink-0 text-link" aria-hidden />
+      )}
+      <div className="min-w-0 space-y-1.5">
+        <p className="font-bold">{title}</p>
+        <div className={warn ? "" : "text-[#414d5c]"}>{children}</div>
+      </div>
+    </div>
+  );
+}
+
+const RUNTIME_STATE_LABEL: Record<string, string> = {
+  creating: "Booting",
+  modifying: "Applying changes",
+  running: "Running",
+  stopped: "Stopped",
+  failed: "Failed",
+  deleted: "Not found",
+  unreachable: "EC2 agent unreachable",
+};
+
+function ConnectModal({
+  instance,
+  onClose,
+  onInstanceConnect,
+}: {
+  instance: InstanceView;
+  onClose: () => void;
+  onInstanceConnect: (target: { id: string; user: string }) => void;
+}) {
   const isWindows = instance.platform === "Windows";
+  const [tab, setTab] = useState<ConnectTab>(isWindows ? "rdp" : "instance-connect");
+  const [runtime, setRuntime] = useState<RuntimeView | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    fetch(`/api/ec2/instances/${instance.id}`, { cache: "no-store" })
+      .then(async (res) => {
+        const body = (await res.json().catch(() => ({}))) as { runtime?: RuntimeView; error?: string };
+        if (!live) return;
+        if (!res.ok || !body.runtime) setLoadError(body.error ?? "Couldn't check the instance.");
+        else setRuntime(body.runtime);
+      })
+      .catch(() => {
+        if (live) setLoadError("Couldn't check the instance.");
+      });
+    return () => {
+      live = false;
+    };
+  }, [instance.id]);
+
+  const container = runtime?.mode === "container" ? runtime : null;
+  const simulated = runtime?.mode === "simulated";
   const keyFile = instance.keyName ? `${instance.keyName}.pem` : "";
-  const sshHost = instance.publicDns ?? instance.publicIp ?? "";
   const chmodCmd = `chmod 400 "${keyFile}"`;
-  const sshCmd = `ssh -i "${keyFile}" ${instance.defaultUser}@${sshHost}`;
+  const sshHost = container ? (container.sshHost ?? "<rivan-vm-ip>") : (instance.publicDns ?? instance.publicIp ?? "");
+  const sshCmd = container
+    ? `ssh -i "${keyFile}" ${instance.defaultUser}@${sshHost} -p ${container.sshPort ?? 22}`
+    : `ssh -i "${keyFile}" ${instance.defaultUser}@${sshHost}`;
+  const privateCmd = `ssh -i "${keyFile}" ${instance.defaultUser}@${instance.privateDns}`;
+  const tabs: { id: ConnectTab; label: string }[] = isWindows
+    ? [{ id: "rdp", label: "RDP client" }]
+    : [
+        { id: "instance-connect", label: "EC2 Instance Connect" },
+        { id: "ssh", label: "SSH client" },
+      ];
+  const stateColor =
+    container?.state === "running"
+      ? "text-[#037f0c]"
+      : container?.state === "failed" || container?.state === "unreachable"
+        ? "text-[#db0000]"
+        : "text-[#7a5b00]";
 
   return (
     <Modal
@@ -174,16 +294,38 @@ function ConnectModal({ instance, onClose }: { instance: InstanceView; onClose: 
       onClose={onClose}
       wide
       footer={
-        <button type="button" className={btnPrimary} onClick={onClose}>
-          Close
-        </button>
+        <>
+          <button type="button" className={btn} onClick={onClose}>
+            Cancel
+          </button>
+          {tab === "instance-connect" && (
+            <button
+              type="button"
+              className={btnPrimary}
+              disabled={!container || container.state !== "running"}
+              onClick={() => onInstanceConnect({ id: instance.id, user: instance.defaultUser })}
+            >
+              <TerminalSquare size={15} aria-hidden /> Connect
+            </button>
+          )}
+        </>
       }
     >
-      <div className="mb-4 flex items-start gap-2.5 rounded-xl border border-line bg-[#f9f9fa] px-3.5 py-2.5 text-xs text-[#414d5c]">
-        <Info size={16} className="mt-0.5 shrink-0 text-link" aria-hidden />
-        <span>
-          <b className="text-[#0f141a]">Lab simulation:</b> EC2 instances in this lab are simulated—no virtual machine is started, public DNS names do not resolve, and SSH/RDP clients will not connect. The details and commands below show the real-world workflow.
-        </span>
+      <div role="tablist" aria-label="Connection method" className="mb-4 flex gap-1 border-b border-line">
+        {tabs.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            role="tab"
+            aria-selected={tab === t.id}
+            onClick={() => setTab(t.id)}
+            className={`-mb-px border-b-2 px-3 py-2 text-sm font-bold ${
+              tab === t.id ? "border-link text-link" : "border-transparent text-[#414d5c] hover:text-[#0f141a]"
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
       </div>
 
       <div className="grid gap-4 rounded-xl border border-line bg-[#f9f9fa] p-3 sm:grid-cols-3">
@@ -192,83 +334,274 @@ function ConnectModal({ instance, onClose }: { instance: InstanceView; onClose: 
         <KeyValue label="User name">{instance.defaultUser}</KeyValue>
       </div>
 
-      {!instance.publicIp ? (
-        <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-link/40 bg-[#f0f7ff] p-4 text-sm text-[#0f141a]">
-          <Info size={18} className="mt-0.5 shrink-0 text-link" aria-hidden />
-          <div className="space-y-1.5">
-            <p className="font-bold">No public IPv4 address assigned</p>
-            <p className="text-[#414d5c]">
-              This instance does not have a public IPv4 address, so it is reachable only from inside the VPC (for example, through a bastion host or VPN connected to <b>{instance.vpcId}</b>).
-            </p>
-            <p className="text-xs text-[#414d5c]">
-              Private IPv4: <code className="font-mono">{instance.privateIp}</code> · Private DNS:{" "}
-              <code className="font-mono break-all">{instance.privateDns}</code>
-            </p>
-          </div>
-        </div>
-      ) : isWindows ? (
-        <div className="mt-4 space-y-3 text-sm">
-          <p className="text-[#414d5c]">
-            Connect to a Windows instance using a Remote Desktop Protocol (RDP) client with inbound TCP port 3389 allowed in your security group.
-          </p>
-          <div className="space-y-2 rounded-xl border border-line p-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <KeyValue label="Public IP / RDP target">
-                <code className="font-mono">{instance.publicIp}</code>
-              </KeyValue>
-              <CopyButton value={instance.publicIp} label="Copy IP" />
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2">
-              <KeyValue label="User name">
-                <code className="font-mono">{instance.defaultUser}</code>
-              </KeyValue>
-              <CopyButton value={instance.defaultUser} label="Copy user" />
-            </div>
-          </div>
-        </div>
-      ) : !instance.keyName ? (
-        <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-[#d4a017] bg-[#fffce9] p-4 text-sm text-[#7a5b00]">
-          <AlertTriangle size={18} className="mt-0.5 shrink-0" aria-hidden />
-          <div>
-            <p className="font-bold">No key pair associated with this instance</p>
-            <p className="mt-1">
-              This instance was launched without a key pair, so key-based SSH login is not configured. Launch a new instance with a key pair to connect over SSH.
-            </p>
-          </div>
-        </div>
-      ) : (
-        <div className="mt-4 space-y-3 text-sm">
-          <p className="text-[#414d5c]">
-            Open an SSH client and make sure your security group allows inbound TCP port 22.
-          </p>
-          <ol className="list-decimal space-y-3 pl-5">
-            <li>
-              Locate your private key file <code className="rounded bg-[#f3f3f7] px-1.5 py-0.5 font-mono text-xs">{keyFile}</code>.
-            </li>
-            <li>
-              Run this command so your key is not publicly viewable:
-              <div className="mt-1.5 flex items-center justify-between gap-2 rounded-lg bg-[#0f141a] px-3 py-2 font-mono text-xs text-[#f3f4f6]">
-                <code className="min-w-0 overflow-x-auto">{chmodCmd}</code>
-                <span className="shrink-0 rounded bg-white px-2 py-0.5 text-[#0f141a]">
-                  <CopyButton value={chmodCmd} label="Copy" />
-                </span>
-              </div>
-            </li>
-            <li>
-              Connect to your instance using its Public DNS:
-              <div className="mt-1.5 flex items-center justify-between gap-2 rounded-lg bg-[#0f141a] px-3 py-2 font-mono text-xs text-[#f3f4f6]">
-                <code className="min-w-0 overflow-x-auto">{sshCmd}</code>
-                <span className="shrink-0 rounded bg-white px-2 py-0.5 text-[#0f141a]">
-                  <CopyButton value={sshCmd} label="Copy" />
-                </span>
-              </div>
-            </li>
-          </ol>
+      {loadError && (
+        <div className="mt-4">
+          <ErrorAlert message={loadError} />
         </div>
       )}
+      {!runtime && !loadError && <p className="mt-4 text-sm text-muted">Checking the instance&hellip;</p>}
+
+      {simulated && (
+        <Notice tone="info" title="Lab simulation">
+          {isWindows
+            ? "Windows instances are simulated in this lab: no machine is started and RDP clients will not connect. The details below show the real-world workflow."
+            : "No EC2 agent is configured on this Rivan Console (EC2_AGENT_URL is not set), so this instance is simulated and SSH clients will not connect. See INSTALL.md to run instances as containers."}
+        </Notice>
+      )}
+
+      {container && (
+        <div className="mt-4 flex flex-wrap items-center gap-x-6 gap-y-1 text-sm">
+          <span>
+            <b className="text-[#414d5c]">Instance runtime:</b>{" "}
+            <span className={stateColor}>{RUNTIME_STATE_LABEL[container.state] ?? container.state}</span>
+          </span>
+          {container.ports.length > 0 && (
+            <span className="text-[#414d5c]">
+              <b>Published ports:</b>{" "}
+              <span className="font-mono text-xs">
+                {container.ports.map((p) => `${p.port} → ${p.hostPort}`).join(", ")}
+              </span>
+            </span>
+          )}
+          {container.message && container.state !== "running" && (
+            <p className="w-full text-xs text-[#db0000]">{container.message}</p>
+          )}
+        </div>
+      )}
+
+      {tab === "instance-connect" && container && (
+        <div className="mt-4 space-y-2 text-sm text-[#414d5c]">
+          <p>
+            EC2 Instance Connect opens a browser terminal on the instance as{" "}
+            <b className="font-mono text-[#0f141a]">{instance.defaultUser}</b> (with sudo). No key pair or open port is
+            needed.
+          </p>
+          {instance.iamRole ? (
+            <p>
+              The instance role <b className="text-[#0f141a]">{instance.iamRole}</b> is served by the instance metadata
+              service, so <code className="font-mono text-xs">aws sts get-caller-identity</code> on the instance uses it.
+            </p>
+          ) : (
+            <p>No IAM role is attached. Use Actions &rarr; Modify IAM role to give the instance AWS credentials.</p>
+          )}
+          {container.state !== "running" && (
+            <p className="text-[#7a5b00]">Connect is available once the instance runtime is running.</p>
+          )}
+        </div>
+      )}
+
+      {tab === "ssh" &&
+        runtime &&
+        (!instance.keyName ? (
+          <Notice tone="warn" title="No key pair associated with this instance">
+            This instance was launched without a key pair, so key-based SSH login is not configured. Use EC2 Instance
+            Connect, or launch a new instance with a key pair.
+          </Notice>
+        ) : (
+          <div className="mt-4 space-y-3 text-sm">
+            {container && !instance.publicIp && (
+              <Notice tone="info" title="No public IPv4 address assigned">
+                <p>
+                  No port is published on the Rivan VM, so the instance is reachable only from inside the VPC. Connect
+                  from RivanShell (or another instance) with its private DNS name:
+                </p>
+                <CommandLine value={privateCmd} />
+              </Notice>
+            )}
+            {container && instance.publicIp && !container.sshPort && (
+              <Notice tone="warn" title="Port 22 isn't open">
+                Add an inbound rule for SSH (TCP 22) to one of the instance&apos;s security groups. The port is
+                published a few seconds later.
+              </Notice>
+            )}
+            {(!container || (instance.publicIp && container.sshPort)) && (
+              <>
+                <p className="text-[#414d5c]">
+                  {container
+                    ? "Open an SSH client (ssh, SecureCRT, PuTTY). The instance's port 22 is published on the Rivan VM at the port below."
+                    : "Open an SSH client and make sure your security group allows inbound TCP port 22."}
+                </p>
+                {container && (
+                  <div className="grid gap-4 rounded-xl border border-line p-3 sm:grid-cols-3">
+                    <KeyValue label="Hostname">
+                      <code className="font-mono text-xs">{sshHost}</code>
+                    </KeyValue>
+                    <KeyValue label="Port">
+                      <code className="font-mono text-xs">{container.sshPort}</code>
+                    </KeyValue>
+                    <KeyValue label="Authentication">Public key ({keyFile})</KeyValue>
+                  </div>
+                )}
+                <ol className="list-decimal space-y-3 pl-5">
+                  <li>
+                    Locate your private key file{" "}
+                    <code className="rounded bg-[#f3f3f7] px-1.5 py-0.5 font-mono text-xs">{keyFile}</code>.
+                  </li>
+                  <li>
+                    Run this command so your key is not publicly viewable:
+                    <CommandLine value={chmodCmd} />
+                  </li>
+                  <li>
+                    {container ? "Connect to your instance:" : "Connect to your instance using its Public DNS:"}
+                    <CommandLine value={sshCmd} />
+                  </li>
+                </ol>
+                {container && !container.sshHost && (
+                  <p className="text-xs text-muted">
+                    Replace <code className="font-mono">&lt;rivan-vm-ip&gt;</code> with the Rivan VM&apos;s address
+                    (set EC2_PUBLIC_HOST to show it here).
+                  </p>
+                )}
+                {container && (
+                  <p className="text-xs text-muted">
+                    From RivanShell you can also use the private DNS name:{" "}
+                    <code className="break-all font-mono">{privateCmd}</code>
+                  </p>
+                )}
+              </>
+            )}
+          </div>
+        ))}
+
+      {tab === "rdp" &&
+        (!instance.publicIp ? (
+          <Notice tone="info" title="No public IPv4 address assigned">
+            This instance does not have a public IPv4 address, so it is reachable only from inside VPC{" "}
+            <b>{instance.vpcId}</b>.
+          </Notice>
+        ) : (
+          <div className="mt-4 space-y-3 text-sm">
+            <p className="text-[#414d5c]">
+              Connect to a Windows instance using a Remote Desktop Protocol (RDP) client with inbound TCP port 3389
+              allowed in your security group.
+            </p>
+            <div className="space-y-2 rounded-xl border border-line p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <KeyValue label="Public IP / RDP target">
+                  <code className="font-mono">{instance.publicIp}</code>
+                </KeyValue>
+                <CopyButton value={instance.publicIp} label="Copy IP" />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2">
+                <KeyValue label="User name">
+                  <code className="font-mono">{instance.defaultUser}</code>
+                </KeyValue>
+                <CopyButton value={instance.defaultUser} label="Copy user" />
+              </div>
+            </div>
+          </div>
+        ))}
     </Modal>
   );
 }
+
+/* ---------------- Modify IAM role modal ---------------- */
+
+type ProfileOption = { name: string; arn: string; roles: string[] };
+
+function ModifyIamRoleModal({ instance, onClose }: { instance: InstanceView; onClose: () => void }) {
+  const router = useRouter();
+  const [profiles, setProfiles] = useState<ProfileOption[] | null>(null);
+  const [choice, setChoice] = useState(instance.iamInstanceProfile ?? "");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    fetch("/api/iam/instance-profiles", { cache: "no-store" })
+      .then(async (res) => {
+        const body = (await res.json().catch(() => ({}))) as { profiles?: ProfileOption[]; error?: string };
+        if (!live) return;
+        if (!res.ok) setError(body.error ?? "Couldn't load instance profiles.");
+        setProfiles(body.profiles ?? []);
+      })
+      .catch(() => {
+        if (!live) return;
+        setError("Couldn't load instance profiles.");
+        setProfiles([]);
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  async function save() {
+    setBusy(true);
+    setError(null);
+    const res = await send(`/api/ec2/instances/${instance.id}`, "PATCH", {
+      op: "iam-role",
+      instanceProfile: choice || null,
+    });
+    setBusy(false);
+    if (!res.ok) {
+      setError(res.error ?? "Couldn't update the IAM role.");
+      return;
+    }
+    router.refresh();
+    onClose();
+  }
+
+  const selected = profiles?.find((p) => p.name === choice);
+
+  return (
+    <Modal
+      title="Modify IAM role"
+      onClose={onClose}
+      footer={
+        <>
+          <button type="button" className={btn} onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className={btnPrimary}
+            disabled={busy || profiles === null || choice === (instance.iamInstanceProfile ?? "")}
+            onClick={save}
+          >
+            {busy ? "Updating…" : "Update IAM role"}
+          </button>
+        </>
+      }
+    >
+      <ErrorAlert message={error} />
+      <p className="text-sm text-[#414d5c]">
+        Attach an IAM role to <b className="font-mono">{instance.id}</b>. Applications on the instance get the
+        role&apos;s temporary credentials from the instance metadata service. The role must trust{" "}
+        <code className="font-mono text-xs">ec2.amazonaws.com</code>.
+      </p>
+      <label className="mt-4 block text-sm">
+        <span className="font-bold">IAM role</span>
+        <select
+          className={`${field} mt-1`}
+          value={choice}
+          disabled={profiles === null}
+          onChange={(e) => setChoice(e.target.value)}
+        >
+          <option value="">{profiles === null ? "Loading…" : "No IAM role"}</option>
+          {profiles?.map((p) => (
+            <option key={p.name} value={p.name}>
+              {p.name}
+              {p.roles[0] && p.roles[0] !== p.name ? ` (role ${p.roles[0]})` : ""}
+              {p.roles.length === 0 ? " (no role)" : ""}
+            </option>
+          ))}
+        </select>
+      </label>
+      {selected && selected.roles.length === 0 && (
+        <p className="mt-2 text-xs text-[#7a5b00]">
+          This instance profile has no role, so the instance gets no credentials.
+        </p>
+      )}
+      <p className="mt-3 text-xs text-muted">
+        Instance profiles are created with EC2 roles.{" "}
+        <Link href="/console/iam/roles/create" className="text-link hover:underline">
+          Create a new IAM role
+        </Link>
+      </p>
+    </Modal>
+  );
+}
+
 
 /* ---------------- State action confirmation modal ---------------- */
 

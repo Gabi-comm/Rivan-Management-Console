@@ -213,8 +213,14 @@ docker compose up -d --build
 docker compose ps
 ```
 
-The first build takes a few minutes. When it finishes, these should show as running: `nginx`, `web`, `shell-gateway`, `rds-agent`, `eks-agent` and `mailpit`.
-`shell-image` exits right away. That is expected: it only builds the `rivan/shell:ubuntu` image.
+The first build takes a few minutes. When it finishes, these should show as running: `nginx`, `web`, `shell-gateway`, `rds-agent`, `eks-agent`, `ec2-agent` and `mailpit`.
+`shell-image` and the five `ec2-image-*` services exit right away. That is expected: they only build the `rivan/shell:ubuntu` image and the EC2 AMI images (`rivan/ec2:rivan-linux`, `ubuntu-24.04`, `ubuntu-22.04`, `debian-12`, `rhel-9`).
+The EC2 images install the AWS CLI, so their first build needs internet access and takes the longest. To rebuild only them:
+
+```bash
+docker compose build ec2-image-rivan-linux ec2-image-ubuntu-24 ec2-image-ubuntu-22 ec2-image-debian-12 ec2-image-rhel-9
+docker images rivan/ec2
+```
 
 Recommended: download the database images now. Otherwise the first database of each engine waits for the download and may time out.
 
@@ -231,6 +237,7 @@ sudo ufw allow 8025/tcp          # Mailpit inbox
 sudo ufw allow 9000/tcp          # S3 REST (AWS CLI / SDKs)
 sudo ufw allow 20000:20999/tcp   # public RDS databases
 sudo ufw allow 21000:21099/tcp   # public EKS API endpoints
+sudo ufw allow 22000:23999/tcp   # public EC2 instances (SSH, HTTP and other SG ports)
 sudo ufw enable
 ```
 
@@ -313,6 +320,16 @@ All settings live in `.env`. Copy them from [.env.example](.env.example).
 | `RDS_AGENT_URL` | *(empty)* | RDS agent address. Empty means RDS is simulated. Docker sets `http://rds-agent:4100`. |
 | `RDS_PUBLIC_HOST` | *(empty)* | Host shown for public databases. Empty means the host in the browser's address bar. |
 
+**EC2**
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `EC2_AGENT_URL` | *(empty)* | EC2 agent address. Empty means EC2 is simulated. Docker sets `http://ec2-agent:4300`. |
+| `EC2_PUBLIC_HOST` | *(empty)* | VM address shown in the SSH command on the Connect page (for example `192.168.1.50`). Empty falls back to `RDS_PUBLIC_HOST`, then a `<rivan-vm-ip>` placeholder. |
+| `EC2_MAX_CPUS` | `1` | Hard CPU cap per instance container (smaller instance types get less). |
+| `EC2_MAX_MB` | `1024` | Memory cap per instance container (smaller instance types get less). |
+| `EC2_MAX_INSTANCES_TOTAL` | `30` | Instance containers across the whole lab server. |
+
 **EKS**
 
 | Variable | Default | Purpose |
@@ -327,7 +344,7 @@ All settings live in `.env`. Copy them from [.env.example](.env.example).
 | `EKS_PUBLIC_HOST` | *(empty)* | Host shown for public cluster endpoints. Empty means the host in the browser's address bar. |
 | `EKS_ALLOW_PRIVILEGED` | `0` | `1` runs EKS containers `--privileged` when Sysbox is missing. Trusted single-user labs only. |
 
-Docker-only settings for the shell gateway (`SHELL_IMAGE`, `SHELL_NETWORK`, `SHELL_IDLE_MINUTES`) the RDS agent (`DB_NETWORK`, `PUBLIC_PORTS`) and the EKS agent (`EKS_NETWORK`, `EKS_PUBLIC_PORTS`) live in `docker-compose.yml`.
+Docker-only settings for the shell gateway (`SHELL_IMAGE`, `SHELL_NETWORK`, `SHELL_IDLE_MINUTES`) the RDS agent (`DB_NETWORK`, `PUBLIC_PORTS`) the EKS agent (`EKS_NETWORK`, `EKS_PUBLIC_PORTS`) and the EC2 agent (`EC2_PUBLIC_PORTS`, `EC2_WEB_URL`) live in `docker-compose.yml`.
 
 ---
 
@@ -418,6 +435,10 @@ docker ps -aq --filter name=rivandb- | xargs -r docker rm -f            # remove
 | `aws s3control` can't resolve the host | Add the `<account-id>.rivan.console` line to the hosts file (step B8). |
 | S3 upload rejected as too large | Single uploads are limited to `S3_MAX_PART_MB` (100 MiB). Use multipart (the AWS CLI does this automatically), or raise `S3_ACCOUNT_QUOTA_MB` if the account is full. |
 | Other PCs can't open the console | Check the VM uses a **Bridged** adapter, the static IP is correct (`ip -br addr`), and `sudo ufw status` allows the ports in step B6. |
+| EC2 Connect page says "EC2 agent unreachable" | Run `docker compose ps ec2-agent` and `docker compose logs ec2-agent`. |
+| EC2 instance runtime shows "Failed" with "No such image" | The AMI image wasn't built. Run the `docker compose build ec2-image-...` command from step B5, then stop and start the instance. |
+| SSH to an EC2 instance times out | Check the instance has a public IP, a security group rule for TCP 22, and that `ufw` allows 22000:23999. Use the port shown on the Connect page, not 22. |
+| SSH says `Permission denied (publickey)` | Use the key pair the instance was launched with, the user name on the Connect page (`ubuntu`, `admin` or `ec2-user`), and `chmod 400` the key. |
 | Signed out after every restart | `SESSION_SECRET` is missing or changes. Set a fixed value in `.env`. |
 
 Logs on the server:
@@ -425,6 +446,7 @@ Logs on the server:
 ```bash
 docker compose logs -f web            # app and S3 REST
 docker compose logs -f rds-agent      # RDS
+docker compose logs -f ec2-agent      # EC2 instances and metadata service
 docker compose logs -f shell-gateway  # RivanShell
 docker compose logs -f nginx          # web server
 ```
@@ -437,6 +459,7 @@ docker compose logs -f nginx          # web server
 - Anyone who can reach port **8025** can read verification emails in Mailpit. Restrict it or set a Mailpit UI password (`MP_UI_AUTH_FILE`) outside a lab.
 - The shell gateway and the RDS agent both mount the Docker socket, which is root-level access on the VM. Neither has a published port, and both accept only short-lived tokens signed with `SESSION_SECRET`. Keep `.env` private.
 - Public RDS databases are reachable from the whole LAN on ports 20000-20999. Use strong database passwords.
+- The EC2 agent also mounts the Docker socket. Public EC2 instances are reachable from the whole LAN on ports 22000-23999 (key-based SSH only, no passwords). Security group source CIDRs are not enforced on those ports, so treat every published port as open to the LAN.
 - Keep a copy of the encryption key (`S3_MASTER_KEY`, or `SESSION_SECRET`) with your backups. It protects S3 objects and access-key secrets.
 
 
@@ -476,6 +499,48 @@ Downloaded real-cluster kubeconfigs always verify the cluster CA and hostname. I
 `EKS_PUBLIC_HOST` changes, recreate the cluster with the new host in its TLS SANs before
 using that endpoint; the agent no longer silently disables certificate verification.
 
+
+### EC2 instances (containers)
+
+With `EC2_AGENT_URL` set (Docker Compose sets it), each Linux instance is a real container
+named `rivanec2-<instance-id>`, built from its AMI image. Windows AMIs stay simulated, and so
+does everything when `EC2_AGENT_URL` is empty (the Connect page says so).
+
+- **First boot:** the launch key pair's public key goes into `~/.ssh/authorized_keys` of the
+  AMI user (`ec2-user` for Rivan Linux and RHEL 9, `ubuntu` for Ubuntu, `admin` for Debian),
+  who has passwordless sudo. User data runs once, as root, and logs to
+  `/var/log/cloud-init-output.log`.
+- **SSH from SecureCRT, PuTTY or `ssh`:** public instances (public IP or Elastic IP) get a VM
+  port in 22000-23999 for each inbound TCP port their security groups allow (up to 10 per
+  instance; "All traffic" publishes 22, 80, 443 and 8080). The Connect page shows the exact
+  host, port and command, for example `ssh -i "lab-key.pem" ubuntu@192.168.1.50 -p 22014`.
+  Changing security group rules or the Elastic IP republishes the ports within a few seconds
+  (the instance restarts, keeping its disk).
+- **EC2 Instance Connect:** Connect > EC2 Instance Connect opens a browser terminal on the
+  instance as the AMI user. No key or open port needed.
+- **Private networking:** all instances of an account share one Docker network
+  (`rivan-ec2-<account-id>`). From RivanShell or another instance, reach an instance by its
+  private DNS name (`ip-10-0-1-25.ap-southeast-1.compute.internal`) or its instance ID.
+- **Instance metadata and roles:** `curl http://169.254.169.254/latest/meta-data/` works
+  (IMDSv1 and IMDSv2), and `ec2-metadata` is installed. Attach a role with Actions > Modify IAM
+  role (or the IAM instance profile field in the launch wizard). The role must trust
+  `ec2.amazonaws.com`. The AWS CLI on the instance then uses the role's temporary credentials,
+  so `aws sts get-caller-identity` and `aws s3 ls` work, limited by the role's policies.
+- **Lifecycle:** stop, start and reboot stop, start and restart the container. Terminate removes
+  it; if the root volume is set not to delete on termination, its disk is kept as the
+  `rivan/ec2-volume:<volume-id>` image until you delete the volume.
+
+Known limitations:
+
+- Security group source CIDRs and outbound rules are not enforced; only the inbound TCP port
+  list decides which ports are published. UDP and ICMP rules are ignored on the VM ports.
+- The private IPv4 address the console shows is not the container's real address. Use the
+  private DNS name.
+- There is no systemd. Use `sudo service nginx start`; add service names to
+  `/etc/rivan/autostart` to start them on every boot.
+- CPU and memory follow the instance type, capped by `EC2_MAX_CPUS` and `EC2_MAX_MB`. EBS size
+  is not enforced inside the container, and CloudWatch metrics stay simulated.
+- Instances share the VM's kernel, so kernel modules, swap and `sysctl` changes aren't available.
 
 ### IAM and STS APIs
 

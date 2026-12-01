@@ -34,12 +34,16 @@ services:
       EKS_NODE_MAX_MB: ${EKS_NODE_MAX_MB:-1024}
       EKS_NODE_MAX_CPUS: ${EKS_NODE_MAX_CPUS:-2}
       EKS_PUBLIC_HOST: ${EKS_PUBLIC_HOST:-}
+      # EC2: Linux instances run as containers through ec2-agent. Remove EC2_AGENT_URL to keep EC2 simulated.
+      EC2_AGENT_URL: ${EC2_AGENT_URL:-http://ec2-agent:4300}
+      EC2_PUBLIC_HOST: ${EC2_PUBLIC_HOST:-}
     volumes:
       - rivan-data:/data
     depends_on:
       - mailpit
       - rds-agent
       - eks-agent
+      - ec2-agent
     restart: unless-stopped
 
   # RDS: runs each DB instance as a MySQL/MariaDB/PostgreSQL container. Internal only.
@@ -76,6 +80,81 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - eks-agent-data:/data
     restart: unless-stopped
+
+  # EC2: runs each Linux instance as a container (sshd, user data, AWS CLI) on one network per
+  # account (rivan-ec2-<account>). Public instances get a VM port in 22000-23999 for each inbound
+  # TCP port their security groups allow. Also serves the instance metadata service (IMDS) and
+  # gets role credentials from web:3000. Internal only. Build the images first (ec2-image-*).
+  ec2-agent:
+    build: ./ec2-agent
+    environment:
+      SESSION_SECRET: ${SESSION_SECRET}
+      EC2_WEB_URL: http://web:3000
+      EC2_PUBLIC_PORTS: "22000-23999"
+      EC2_MAX_CPUS: ${EC2_MAX_CPUS:-1}
+      EC2_MAX_MB: ${EC2_MAX_MB:-1024}
+      EC2_MAX_INSTANCES_TOTAL: ${EC2_MAX_INSTANCES_TOTAL:-30}
+    volumes:
+      # Root-equivalent on the VM, like the RDS agent. Only the web service can reach it.
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ec2-agent-data:/data
+    depends_on:
+      - ec2-image-rivan-linux
+      - ec2-image-ubuntu-24
+      - ec2-image-ubuntu-22
+      - ec2-image-debian-12
+      - ec2-image-rhel-9
+    restart: unless-stopped
+
+  # Build-only: the AMI images EC2 instances boot from (rivan/ec2:<ami>).
+  ec2-image-rivan-linux:
+    build:
+      context: ./ec2-agent/images
+      dockerfile: debian.Dockerfile
+      args:
+        BASE: ubuntu:24.04
+        MOTD: "Rivan Linux 2026 (Ubuntu 24.04 userland)"
+    image: rivan/ec2:rivan-linux
+    command: ["true"]
+    restart: "no"
+
+  ec2-image-ubuntu-24:
+    build:
+      context: ./ec2-agent/images
+      dockerfile: debian.Dockerfile
+      args:
+        BASE: ubuntu:24.04
+    image: rivan/ec2:ubuntu-24.04
+    command: ["true"]
+    restart: "no"
+
+  ec2-image-ubuntu-22:
+    build:
+      context: ./ec2-agent/images
+      dockerfile: debian.Dockerfile
+      args:
+        BASE: ubuntu:22.04
+    image: rivan/ec2:ubuntu-22.04
+    command: ["true"]
+    restart: "no"
+
+  ec2-image-debian-12:
+    build:
+      context: ./ec2-agent/images
+      dockerfile: debian.Dockerfile
+      args:
+        BASE: debian:12
+    image: rivan/ec2:debian-12
+    command: ["true"]
+    restart: "no"
+
+  ec2-image-rhel-9:
+    build:
+      context: ./ec2-agent/images
+      dockerfile: rhel.Dockerfile
+    image: rivan/ec2:rhel-9
+    command: ["true"]
+    restart: "no"
 
   shell-gateway:
     build: ./shell-gateway
@@ -115,3 +194,4 @@ volumes:
   rivan-data:
   rds-agent-data:
   eks-agent-data:
+  ec2-agent-data:
