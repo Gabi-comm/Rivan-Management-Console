@@ -3,15 +3,32 @@
 // Rivan Console ──HTTP + 60-second JWT──> this service ──Docker API──> rivanec2-<id> containers
 //
 // Every Linux EC2 instance is a container with sshd, running the AMI's image (see images/).
-// Instances of one account share the Docker network rivan-ec2-<account>, where they and the
-// account's RivanShell resolve each other by private DNS name (ip-10-0-1-25.<region>.compute.internal)
-// and instance ID. Instances with a public IPv4 address also get a VM port in 22000-23999 for
-// each inbound TCP port their security groups allow.
+// Instances of one VPC share the Docker network rivan-ec2-<vpc-id> (a /24 from EC2_NETWORK_POOL).
+// Each instance also holds its VPC private IP (10.0.1.25) on eth0, so instances talk over their
+// real VPC addresses, and the agent keeps VPC rules in force inside every instance with iptables:
+// the subnet's route table (which destinations leave the VPC, through an IGW or a NAT gateway),
+// its network ACL (stateless, numbered rules) and the instance's security groups (stateful).
+// The account's RivanShell joins the VPC networks and reaches instances by private DNS name.
+// Instances with a public IPv4 address also get a VM port in 22000-23999 for each inbound TCP
+// port their security groups allow; the rules above still decide who gets through.
 //
-// The agent also serves the instance metadata service (IMDS) on :4301 of every account network.
+// The agent also runs the rest of the VPC data plane:
+//  • RDS databases (rivandb-<id>, run by rds-agent) join their VPC network with a private IP
+//    from their subnet, and get the same rules (security groups, NACL) in their network
+//    namespace, applied from a short-lived helper container.
+//  • Each active peering connection and each transit gateway with VPC attachments is a small
+//    router container (rivanrtr-<id>) on the VPC networks it joins. It forwards only what the
+//    peering or the transit gateway route tables allow; the instances' route tables decide
+//    which traffic is sent to it.
+//  • Network Firewall rules are applied inside each instance, on the routes that go through a
+//    firewall endpoint.
+//
+// The agent also serves the instance metadata service (IMDS) on :4301 of every VPC network.
 // Containers reach it at http://169.254.169.254 (NAT set up at boot). Callers are identified by
 // their source address, which instances can't spoof: NET_ADMIN and NET_RAW are dropped from
-// their capability bounding set after boot. Role credentials come from the web app.
+// their capability bounding set after boot (so neither can they change the VPC rules). Rules are
+// applied with `docker exec` as root, which keeps the container's NET_ADMIN. Role credentials
+// come from the web app.
 //
 // Security notes:
 //  • This service mounts /var/run/docker.sock (root-equivalent on the VM). Nginx never routes
@@ -31,6 +48,8 @@ const PORT = Number(process.env.PORT || 4300);
 const IMDS_PORT = Number(process.env.IMDS_PORT || 4301);
 const DATA_DIR = process.env.DATA_DIR || "/data";
 const NETWORK_PREFIX = "rivan-ec2-";
+/** Docker subnets for VPC networks: one /24 each, out of the way of VPC and LAN ranges. */
+const NETWORK_POOL = process.env.EC2_NETWORK_POOL || "100.64.0.0/16";
 const [PORT_MIN, PORT_MAX] = (process.env.EC2_PUBLIC_PORTS || "22000-23999").split("-").map(Number);
 const MAX_CPUS = Number(process.env.EC2_MAX_CPUS || 1);
 const MAX_MB = Number(process.env.EC2_MAX_MB || 1024);
@@ -73,6 +92,86 @@ const META_TEXT = /^[\x20-\x7e]{0,512}$/;
 
 export class BadRequest extends Error {}
 
+const VPC = /^vpc-[0-9a-f]{8,17}$/;
+const RESOURCE_ID = /^[a-z]{2,5}-[0-9a-f]{8,17}$/;
+
+function ipNum(ip) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(ip));
+  if (!m || m.slice(1).some((o) => Number(o) > 255)) return null;
+  return m.slice(1).reduce((n, o) => n * 256 + Number(o), 0);
+}
+const isIp = (v) => typeof v === "string" && ipNum(v) !== null;
+function isCidr(v) {
+  if (typeof v !== "string") return false;
+  const [ip, len, extra] = v.split("/");
+  return extra === undefined && isIp(ip) && /^\d{1,2}$/.test(len ?? "") && Number(len) <= 32;
+}
+const PROTOS = ["all", "tcp", "udp", "icmp"];
+const DOMAIN = /^[a-z0-9.-]{1,253}$/;
+const ROUTER = /^(pcx|tgw)-[0-9a-f]{8,17}$/;
+const DB = /^db-[0-9a-f]{17}$/;
+const isRange = (r) => r === null || (Array.isArray(r) && r.length === 2 && r.every((n) => Number.isInteger(n) && n >= 0 && n <= 65535) && r[0] <= r[1]);
+const isAddr = (a) => a === null || (typeof a === "string" && isCidr(a.replace(/^!/, "")));
+function checkFirewalls(list) {
+  if (list === undefined) return;
+  if (!Array.isArray(list) || list.length > 4) throw new BadRequest("bad firewalls");
+  for (const f of list) {
+    if (!f || !RESOURCE_ID.test(f.id ?? "") || !Array.isArray(f.cidrs) || !f.cidrs.length || f.cidrs.length > 20 || !f.cidrs.every(isCidr)) throw new BadRequest("bad firewall");
+    if (!["pass", "drop", "forward"].includes(f.statelessDefault) || !["pass", "drop"].includes(f.statefulDefault)) throw new BadRequest("bad firewall");
+    for (const [rules, actions] of [[f.stateless, ["pass", "drop", "forward"]], [f.stateful, ["pass", "drop", "reject"]]]) {
+      if (!Array.isArray(rules) || rules.length > 300) throw new BadRequest("bad firewall rules");
+      for (const r of rules)
+        if (!r || !PROTOS.includes(r.proto) || !isAddr(r.src) || !isAddr(r.dst) || !isRange(r.srcPorts) || !isRange(r.dstPorts) || !actions.includes(r.action)) throw new BadRequest("bad firewall rules");
+    }
+    const d = f.domains;
+    if (!d || !Array.isArray(d.deny) || d.deny.length > 100 || !d.deny.every((x) => DOMAIN.test(x))) throw new BadRequest("bad firewall domains");
+    if (d.allow !== null && (!Array.isArray(d.allow) || d.allow.length > 100 || !d.allow.every((x) => DOMAIN.test(x)))) throw new BadRequest("bad firewall domains");
+  }
+}
+function checkRules(list, max, what) {
+  if (!Array.isArray(list) || list.length > max) throw new BadRequest(`bad ${what}`);
+  for (const r of list) {
+    if (!r || !PROTOS.includes(r.proto) || !isCidr(r.cidr) || typeof r.allow !== "boolean") throw new BadRequest(`bad ${what}`);
+    if (![r.from, r.to].every((n) => Number.isInteger(n) && n >= 0 && n <= 65535) || r.from > r.to) throw new BadRequest(`bad ${what}`);
+  }
+}
+
+/** The VPC rules for one instance (built by the console from route tables, NACLs and SGs). */
+export function checkNetwork(n) {
+  if (!n || typeof n !== "object") throw new BadRequest("bad network");
+  if (!VPC.test(n.vpcId ?? "")) throw new BadRequest("bad vpc id");
+  if (!Array.isArray(n.vpcCidrs) || !n.vpcCidrs.length || n.vpcCidrs.length > 5 || !n.vpcCidrs.every(isCidr)) throw new BadRequest("bad vpc cidrs");
+  if (!isCidr(n.subnetCidr) || !isIp(n.privateIp)) throw new BadRequest("bad subnet");
+  if (!Array.isArray(n.routes) || n.routes.length > 50) throw new BadRequest("bad routes");
+  for (const r of n.routes)
+    if (!r || !isCidr(r.cidr) || typeof r.out !== "boolean" || typeof r.in !== "boolean" || !(r.via === "" || RESOURCE_ID.test(r.via ?? ""))) throw new BadRequest("bad routes");
+  if (typeof n.awsApi !== "boolean") throw new BadRequest("bad network");
+  checkRules(n.naclIn, 100, "network acl");
+  checkRules(n.naclOut, 100, "network acl");
+  checkRules(n.sgIn, 300, "security group rules");
+  checkRules(n.sgOut, 300, "security group rules");
+  checkFirewalls(n.firewalls);
+  if (!Array.isArray(n.peers) || n.peers.length > 250) throw new BadRequest("bad peers");
+  for (const p of n.peers)
+    if (!p || !isIp(p.ip) || !Array.isArray(p.names) || p.names.length > 3 || !p.names.every((x) => typeof x === "string" && /^[a-z0-9][a-z0-9.-]{0,252}$/.test(x))) throw new BadRequest("bad peers");
+}
+
+/** A peering connection or transit gateway router: the VPCs it joins and what it forwards. */
+export function checkRouter(r) {
+  if (!r || typeof r !== "object" || !ROUTER.test(r.id ?? "") || !ACCOUNT.test(r.accountId ?? "")) throw new BadRequest("bad router");
+  if (!Array.isArray(r.legs) || r.legs.length < 2 || r.legs.length > 20) throw new BadRequest("bad router legs");
+  for (const l of r.legs) if (!l || !VPC.test(l.vpcId ?? "") || !Array.isArray(l.cidrs) || !l.cidrs.length || l.cidrs.length > 5 || !l.cidrs.every(isCidr)) throw new BadRequest("bad router legs");
+  if (new Set(r.legs.map((l) => l.vpcId)).size !== r.legs.length) throw new BadRequest("bad router legs");
+  if (!Array.isArray(r.forward) || r.forward.length > 400) throw new BadRequest("bad router rules");
+  for (const f of r.forward) if (!f || !isCidr(f.src) || !isCidr(f.dst) || typeof f.allow !== "boolean") throw new BadRequest("bad router rules");
+}
+
+/** An RDS database on its VPC network: its rules and the names instances know it by. */
+export function checkAttachment(a) {
+  if (!a || typeof a !== "object" || !DB.test(a.id ?? "") || !ACCOUNT.test(a.accountId ?? "")) throw new BadRequest("bad attachment");
+  checkNetwork(a.network);
+}
+
 /** Throws BadRequest unless the spec is something this agent will run. Exported for tests. */
 export function checkSpec(s) {
   if (!s || typeof s !== "object") throw new BadRequest("bad spec");
@@ -87,6 +186,7 @@ export function checkSpec(s) {
   if (!Array.isArray(s.ports) || s.ports.length > 10 || s.ports.some((p) => !Number.isInteger(p) || p < 1 || p > 65535)) throw new BadRequest("bad ports");
   if (typeof s.public !== "boolean") throw new BadRequest("bad public flag");
   if (!["running", "stopped"].includes(s.desiredState ?? "running")) throw new BadRequest("bad desired state");
+  checkNetwork(s.network);
   const m = s.metadata;
   if (!m || typeof m !== "object") throw new BadRequest("bad metadata");
   for (const [k, v] of Object.entries(m)) {
@@ -110,7 +210,7 @@ export function limits(spec) {
 const containerName = (id) => `rivanec2-${id}`;
 const rootImage = (id) => `rivan/ec2-root:${id}`;
 const volumeImage = (vol) => `rivan/ec2-volume:${vol}`;
-const networkName = (accountId) => `${NETWORK_PREFIX}${accountId}`;
+const networkName = (vpcId) => `${NETWORK_PREFIX}${vpcId}`;
 const specFile = (id) => path.join(DATA_DIR, "instances", `${id}.json`);
 
 /** id -> { phase: "creating" | "modifying" | "failed", message? } while work is in flight */
@@ -148,22 +248,555 @@ async function imageExists(name) {
   return !!(await docker.getImage(name).inspect().catch(() => null));
 }
 
-/** The account network, with this agent attached as "instance-data" (IMDS). */
-async function ensureNetwork(accountId) {
-  const name = networkName(accountId);
-  const nets = await docker.listNetworks({ filters: { name: [name] } });
-  if (!nets.some((n) => n.Name === name))
-    await docker.createNetwork({ Name: name, Driver: "bridge", Labels: { "rivan.role": "ec2", "rivan.account": accountId } });
-  const net = docker.getNetwork(name);
-  const info = await net.inspect();
-  // A container's default hostname is its short ID; the network lists members by full ID.
-  const self = os.hostname();
-  const attached = Object.keys(info.Containers ?? {}).some((cid) => cid.startsWith(self));
-  if (!attached) await net.connect({ Container: self, EndpointConfig: { Aliases: ["instance-data"] } }).catch((err) => { if (!/already exists/.test(err.message)) throw err; });
-  // The account's RivanShell joins too, so `ssh ubuntu@ip-10-0-1-25.…compute.internal` works.
-  const shell = docker.getContainer(`rivanshell-${accountId}`);
-  if (await inspectOrNull(shell)) await net.connect({ Container: shell.id }).catch(() => {});
-  return name;
+/** The /24 Docker subnets of the pool, in order. Exported for tests. */
+export function poolSubnets(pool = NETWORK_POOL) {
+  const [ip, len] = pool.split("/");
+  const base = ipNum(ip);
+  const prefix = Number(len);
+  if (base === null || !(prefix >= 8 && prefix <= 24)) throw new Error(`EC2_NETWORK_POOL must be an IPv4 CIDR from /8 to /24 (got ${pool})`);
+  const count = 2 ** (24 - prefix);
+  const start = base - (base % 2 ** (32 - prefix));
+  return Array.from({ length: Math.min(count, 4096) }, (_, i) => {
+    const n = start + i * 256;
+    return `${[24, 16, 8].map((sh) => Math.floor(n / 2 ** sh) % 256).join(".")}.0/24`;
+  });
+}
+
+let networkLock = Promise.resolve();
+const networkCache = new Map(); // vpcId -> { env, at }
+
+/**
+ * The VPC's network (created on first use, with a /24 from the pool), with this agent attached
+ * as "instance-data" (IMDS) and the account's RivanShell attached. Returns what the rules need.
+ */
+function ensureNetwork(accountId, vpcId) {
+  const hit = networkCache.get(vpcId);
+  if (hit && Date.now() - hit.at < 60_000) return Promise.resolve(hit.env);
+  const run = networkLock.then(async () => {
+    const name = networkName(vpcId);
+    let info = await inspectOrNull(docker.getNetwork(name));
+    if (!info) {
+      const taken = new Set();
+      for (const n of await docker.listNetworks()) for (const c of n.IPAM?.Config ?? []) if (c.Subnet) taken.add(c.Subnet);
+      const subnet = poolSubnets().find((x) => !taken.has(x));
+      if (!subnet) throw new Error(`no free /24 left in EC2_NETWORK_POOL (${NETWORK_POOL})`);
+      const gateway = subnet.replace(/0\/24$/, "1");
+      await docker.createNetwork({
+        Name: name, Driver: "bridge", IPAM: { Config: [{ Subnet: subnet, Gateway: gateway }] },
+        Labels: { "rivan.role": "ec2", "rivan.account": accountId, "rivan.vpc": vpcId },
+      }).catch((err) => { if (err.statusCode !== 409) throw err; });
+      info = await docker.getNetwork(name).inspect();
+    }
+    const net = docker.getNetwork(name);
+    // A container's default hostname is its short ID; the network lists members by full ID.
+    const self = os.hostname();
+    if (!Object.keys(info.Containers ?? {}).some((cid) => cid.startsWith(self))) {
+      await net.connect({ Container: self, EndpointConfig: { Aliases: ["instance-data"] } }).catch((err) => { if (!/already exists/.test(err.message)) throw err; });
+      info = await net.inspect();
+    }
+    // The account's RivanShell joins too, so `ssh ubuntu@ip-10-0-1-25.…compute.internal` works.
+    const shell = await inspectOrNull(docker.getContainer(`rivanshell-${accountId}`));
+    if (shell && !info.Containers?.[shell.Id]) await net.connect({ Container: shell.Id }).catch(() => {});
+    const me = Object.entries(info.Containers ?? {}).find(([cid]) => cid.startsWith(self))?.[1];
+    const cfg = info.IPAM?.Config?.[0] ?? {};
+    const env = { name, subnet: cfg.Subnet, gateway: cfg.Gateway, imdsIp: String(me?.IPv4Address ?? "").split("/")[0] };
+    if (!isCidr(env.subnet) || !isIp(env.gateway) || !isIp(env.imdsIp)) throw new Error(`network ${name} has no usable IPv4 configuration`);
+    networkCache.set(vpcId, { env, at: Date.now() });
+    return env;
+  });
+  networkLock = run.catch(() => {});
+  return run;
+}
+
+/** Containers that keep a VPC network alive: instances, databases on it, routers. */
+const NETWORK_MEMBERS = ["ec2", "rds", "router"];
+
+/** Remove a VPC network once nothing uses it (the agent and RivanShell are detached first). */
+async function pruneNetwork(vpcId) {
+  const net = docker.getNetwork(networkName(vpcId));
+  const info = await inspectOrNull(net);
+  if (!info) return;
+  const members = await docker.listContainers({ all: true, filters: { network: [info.Name] } });
+  if (members.some((c) => NETWORK_MEMBERS.includes(c.Labels?.["rivan.role"]))) return;
+  for (const cid of Object.keys(info.Containers ?? {})) await net.disconnect({ Container: cid, Force: true }).catch(() => {});
+  await net.remove().catch(() => {});
+  networkCache.delete(vpcId);
+}
+
+/** routerId -> IP on this VPC's network, for routes through peering connections and transit gateways. */
+let routerList = { at: 0, list: [] };
+async function routerIps(vpcId) {
+  if (Date.now() - routerList.at > 5000) {
+    routerList = { at: Date.now(), list: await docker.listContainers({ filters: { label: ["rivan.role=router"] } }).catch(() => []) };
+  }
+  const out = {};
+  for (const c of routerList.list) {
+    const ip = c.NetworkSettings?.Networks?.[networkName(vpcId)]?.IPAddress;
+    const id = c.Labels?.["rivan.router"];
+    if (ip && ROUTER.test(id ?? "")) out[id] = ip;
+  }
+  return out;
+}
+
+const chain = (name) => `:${name} - [0:0]`;
+const portMatch = (r) => ((r.proto === "tcp" || r.proto === "udp") && !(r.from === 0 && r.to === 65535) ? ` --dport ${r.from === r.to ? r.from : `${r.from}:${r.to}`}` : "");
+/** iptables match for a rule; `dir` is "s" (inbound: the peer is the source) or "d" (outbound). */
+const ruleMatch = (r, dir) => `${r.cidr === "0.0.0.0/0" ? "" : ` -${dir} ${r.cidr}`}${r.proto === "all" ? "" : ` -p ${r.proto}`}${portMatch(r)}`;
+const addrMatch = (flag, a) => (a === null || a === "0.0.0.0/0" ? "" : a.startsWith("!") ? ` ! ${flag} ${a.slice(1)}` : ` ${flag} ${a}`);
+const range = (r) => (r[0] === r[1] ? `${r[0]}` : `${r[0]}:${r[1]}`);
+/** iptables match for a Network Firewall rule. */
+const fwMatch = (r) =>
+  `${addrMatch("-s", r.src)}${addrMatch("-d", r.dst)}${r.proto === "all" ? "" : ` -p ${r.proto}`}` +
+  `${r.srcPorts && (r.proto === "tcp" || r.proto === "udp") ? ` --sport ${range(r.srcPorts)}` : ""}` +
+  `${r.dstPorts && (r.proto === "tcp" || r.proto === "udp") ? ` --dport ${range(r.dstPorts)}` : ""}`;
+const prefixOf = (cidr) => Number(cidr.split("/")[1]);
+const isRouted = (via) => ROUTER.test(via ?? "");
+
+/**
+ * Routes as they take effect here: a route through a peering connection or transit gateway
+ * only works once its router is on this VPC's network.
+ */
+function effectiveRoutes(n, routers) {
+  return n.routes.map((r) => (isRouted(r.via) && !routers[r.via] ? { ...r, out: false, in: false } : r));
+}
+
+/**
+ * The iptables rules (filter table) for an instance or a database. `env` is the Docker network:
+ * { subnet, gateway, imdsIp }. `db`: rules for a database's VPC interface only (its other
+ * network, the lab network, stays open to RivanShell and the published port).
+ *
+ * INPUT:  loopback, metadata replies → network ACL (stateless; same-subnet traffic skips it)
+ *         → Network Firewall (on routes through a firewall endpoint) → route table (new
+ *         connections from outside the VPC need a route back) → security groups (stateful).
+ * OUTPUT: loopback, metadata → network ACL → route table (local, IGW/NAT/peering/transit
+ *         gateway/firewall routes, AWS API endpoints) → Network Firewall → security groups.
+ *         Everything else is dropped, as on AWS (timeouts).
+ */
+function filterRules(n, env, { db = false, routers = {} } = {}) {
+  const L = [];
+  const add = (x) => L.push(x);
+  const routes = effectiveRoutes(n, routers);
+  const fws = n.firewalls ?? [];
+  add("*filter");
+  add(":INPUT ACCEPT [0:0]");
+  add(":FORWARD DROP [0:0]");
+  add(":OUTPUT ACCEPT [0:0]");
+  for (const c of ["RIVAN-NACL-IN", "RIVAN-NACL-OUT", "RIVAN-INGRESS", "RIVAN-RT-IN", "RIVAN-ROUTE", "RIVAN-RT-OUT", "RIVAN-SG-IN", "RIVAN-SG-OUT", "RIVAN-FW-IN", "RIVAN-FW-OUT", "RIVAN-FW-INX", "RIVAN-FW-OUTX"]) add(chain(c));
+  fws.forEach((_, i) => [`RIVAN-FW${i + 1}`, `RIVAN-FW${i + 1}-S`, `RIVAN-FW${i + 1}-D`].forEach((c) => add(chain(c))));
+
+  add("-A INPUT -i lo -j ACCEPT");
+  if (db) {
+    // The database's lab-network side (RivanShell, the VM port) and RivanShell on the VPC network.
+    add("-A INPUT ! -i ${DEV} -j ACCEPT");
+    add(`-A INPUT -s ${env.subnet} -j ACCEPT`);
+  } else {
+    add(`-A INPUT -s ${env.imdsIp}/32 -p tcp --sport ${IMDS_PORT} -j ACCEPT`);
+  }
+  add("-A INPUT -j RIVAN-NACL-IN");
+  add("-A INPUT -j RIVAN-FW-IN");
+  add("-A INPUT -j RIVAN-INGRESS");
+  add("-A INPUT -j RIVAN-SG-IN");
+  add("-A OUTPUT -o lo -j ACCEPT");
+  if (db) {
+    add("-A OUTPUT ! -o ${DEV} -j ACCEPT");
+    add(`-A OUTPUT -d ${env.subnet} -j ACCEPT`);
+  } else {
+    add(`-A OUTPUT -d ${env.imdsIp}/32 -p tcp --dport ${IMDS_PORT} -j ACCEPT`);
+    add(`-A OUTPUT -d ${env.imdsIp}/32 -j DROP`);
+  }
+  add("-A OUTPUT -j RIVAN-NACL-OUT");
+  add("-A OUTPUT -j RIVAN-ROUTE");
+  add("-A OUTPUT -j RIVAN-FW-OUT");
+  add("-A OUTPUT -j RIVAN-SG-OUT");
+
+  // Network ACL: evaluated only when traffic crosses the subnet boundary; no connection tracking.
+  add(`-A RIVAN-NACL-IN -s ${n.subnetCidr} -j RETURN`);
+  for (const r of n.naclIn) add(`-A RIVAN-NACL-IN${ruleMatch(r, "s")} -j ${r.allow ? "RETURN" : "DROP"}`);
+  add("-A RIVAN-NACL-IN -j DROP");
+  add(`-A RIVAN-NACL-OUT -d ${n.subnetCidr} -j RETURN`);
+  for (const r of n.naclOut) add(`-A RIVAN-NACL-OUT${ruleMatch(r, "d")} -j ${r.allow ? "RETURN" : "DROP"}`);
+  add("-A RIVAN-NACL-OUT -j DROP");
+
+  // Route table, inbound: the VPC (local route) and the Docker network (RivanShell) always;
+  // new connections from anywhere else need a route back (IGW, peering, transit gateway).
+  // The Docker gateway is the VM itself (published ports), so it counts as outside the VPC.
+  add("-A RIVAN-INGRESS -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN");
+  add(`-A RIVAN-INGRESS -s ${env.gateway}/32 -g RIVAN-RT-IN`);
+  add(`-A RIVAN-INGRESS -s ${env.subnet} -j RETURN`);
+  for (const c of n.vpcCidrs) add(`-A RIVAN-INGRESS -s ${c} -j RETURN`);
+  add("-A RIVAN-INGRESS -g RIVAN-RT-IN");
+  for (const r of routes) add(`-A RIVAN-RT-IN -s ${r.cidr} -j ${r.in ? "RETURN" : "DROP"}`);
+  add("-A RIVAN-RT-IN -j DROP");
+
+  // Route table, outbound: longest prefix first; working routes leave the VPC, anything else
+  // (no route, blackhole, unsupported target) is dropped. The Docker network's own addresses
+  // (RivanShell, routers) only get replies: instances talk to each other on VPC addresses.
+  add(`-A RIVAN-ROUTE -d ${env.gateway}/32 -g RIVAN-RT-OUT`);
+  add(`-A RIVAN-ROUTE -d ${env.subnet} -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN`);
+  add(`-A RIVAN-ROUTE -d ${env.subnet} -j DROP`);
+  for (const c of n.vpcCidrs) add(`-A RIVAN-ROUTE -d ${c} -j RETURN`);
+  add("-A RIVAN-ROUTE -g RIVAN-RT-OUT");
+  add(`-A RIVAN-RT-OUT -d \${HGW}/32 -p tcp --dport 9000 -j ${n.awsApi ? "RETURN" : "DROP"}`);
+  for (const r of routes) add(`-A RIVAN-RT-OUT -d ${r.cidr} -j ${r.out ? "RETURN" : "DROP"}`);
+  add("-A RIVAN-RT-OUT -j DROP");
+
+  // Network Firewall: traffic on routes through a firewall endpoint, both directions, every
+  // packet (stateless rules), then new connections (stateful rules; replies are allowed).
+  for (const c of n.vpcCidrs) {
+    add(`-A RIVAN-FW-IN -s ${c} -j RETURN`);
+    add(`-A RIVAN-FW-OUT -d ${c} -j RETURN`);
+  }
+  add(`-A RIVAN-FW-IN -s ${env.gateway}/32 -g RIVAN-FW-INX`);
+  add(`-A RIVAN-FW-IN -s ${env.subnet} -j RETURN`);
+  add("-A RIVAN-FW-IN -g RIVAN-FW-INX");
+  add(`-A RIVAN-FW-OUT -d ${env.gateway}/32 -g RIVAN-FW-OUTX`);
+  add(`-A RIVAN-FW-OUT -d ${env.subnet} -j RETURN`);
+  add("-A RIVAN-FW-OUT -g RIVAN-FW-OUTX");
+  // The route the packet uses (longest prefix) decides whether it goes through a firewall.
+  const fwChain = new Map();
+  fws.forEach((f, i) => f.cidrs.forEach((cidr) => fwChain.set(cidr, `RIVAN-FW${i + 1}`)));
+  if (fwChain.size) {
+    for (const r of [...routes].sort((a, b) => prefixOf(b.cidr) - prefixOf(a.cidr))) {
+      const target = fwChain.has(r.cidr) ? `-g ${fwChain.get(r.cidr)}` : "-j RETURN";
+      add(`-A RIVAN-FW-INX${r.cidr === "0.0.0.0/0" ? "" : ` -s ${r.cidr}`} ${target}`);
+      add(`-A RIVAN-FW-OUTX${r.cidr === "0.0.0.0/0" ? "" : ` -d ${r.cidr}`} ${target}`);
+    }
+  }
+  const verdict = { pass: "RETURN", drop: "DROP", reject: "REJECT" };
+  fws.forEach((f, i) => {
+    const c = `RIVAN-FW${i + 1}`;
+    for (const r of f.stateless) add(`-A ${c}${fwMatch(r)} ${r.action === "forward" ? `-g ${c}-S` : `-j ${verdict[r.action]}`}`);
+    add(`-A ${c} ${f.statelessDefault === "forward" ? `-g ${c}-S` : `-j ${verdict[f.statelessDefault]}`}`);
+    if (f.domains.deny.length || f.domains.allow) add(`-A ${c}-S -j ${c}-D`);
+    add(`-A ${c}-S -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN`);
+    for (const r of f.stateful) add(`-A ${c}-S${fwMatch(r)} -j ${verdict[r.action]}`);
+    add(`-A ${c}-S -j ${verdict[f.statefulDefault]}`);
+  });
+
+  // Security groups: stateful (replies are allowed), allow rules only.
+  add("-A RIVAN-SG-IN -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN");
+  for (const r of n.sgIn) add(`-A RIVAN-SG-IN${ruleMatch(r, "s")} -j RETURN`);
+  add("-A RIVAN-SG-IN -j DROP");
+  add("-A RIVAN-SG-OUT -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN");
+  for (const r of n.sgOut) add(`-A RIVAN-SG-OUT${ruleMatch(r, "d")} -j RETURN`);
+  add("-A RIVAN-SG-OUT -j DROP");
+  add("COMMIT");
+  return L;
+}
+
+/**
+ * Domain list rule groups (HTTP Host header and TLS SNI): matched with the iptables string
+ * module, loaded separately so a kernel without it only loses domain filtering.
+ */
+function domainRules(n) {
+  const L = [];
+  const web = "-p tcp -m multiport --dports 80,443";
+  (n.firewalls ?? []).forEach((f, i) => {
+    const c = `RIVAN-FW${i + 1}-D`;
+    for (const d of f.domains.deny) L.push(`-A ${c} ${web} -m string --algo bm --string "${d}" -j DROP`);
+    if (f.domains.allow) {
+      L.push(`-A ${c} -m connmark --mark 0x1/0x1 -j RETURN`);
+      for (const d of f.domains.allow) L.push(`-A ${c} ${web} -m string --algo bm --string "${d}" -j CONNMARK --set-xmark 0x1/0x1`);
+      L.push(`-A ${c} -m connmark --mark 0x1/0x1 -j RETURN`);
+      // The first data packet (HTTP request or TLS ClientHello) names the host: drop it otherwise.
+      L.push(`-A ${c} ${web} -m conntrack --ctstate ESTABLISHED -m length --length 120:65535 -j DROP`);
+    }
+  });
+  return L.length ? ["*filter", ...L, "COMMIT"] : [];
+}
+
+/** Kernel routes: the VPC on the Docker interface, peering and transit gateway routes via their router. */
+function routeLines(n, routers) {
+  return [
+    "ip route flush proto 99 2>/dev/null || true",
+    ...n.vpcCidrs.map((c) => `ip route replace ${c} dev "$DEV" src ${n.privateIp} proto 99`),
+    ...effectiveRoutes(n, routers)
+      .filter((r) => isRouted(r.via) && (r.out || r.in))
+      .map((r) => `ip route replace ${r.cidr} via ${routers[r.via]} dev "$DEV" src ${n.privateIp} proto 99`),
+  ];
+}
+
+function rulesTail(n, env, opts) {
+  const domains = domainRules(n);
+  return [
+    "iptables-restore <<RULES",
+    ...filterRules(n, env, opts),
+    "RULES",
+    ...(domains.length
+      ? ["iptables-restore --noflush <<DOMAINS || echo 'rivan: domain list rules need the iptables string module; they are not in force' >&2", ...domains, "DOMAINS"]
+      : []),
+  ];
+}
+
+/**
+ * The shell script that puts an instance's VPC address and rules in place (run as root with
+ * `docker exec`). `env` is the Docker network: { subnet, gateway, imdsIp }; `routers` maps
+ * peering connection and transit gateway IDs to their router's address on it. Exported for tests.
+ */
+export function networkScript(spec, env, routers = {}) {
+  const n = spec.network;
+  const hosts = n.peers.map((p) => `${p.ip}\t${p.names.join(" ")}\t# rivan-vpc`);
+  hosts.unshift(`${n.privateIp}\t${spec.privateDns} ${spec.hostname}\t# rivan-vpc`);
+  return [
+    "set -e",
+    "DEV=$(ip -4 route show default | awk '{print $5; exit}')",
+    '[ -n "$DEV" ] || DEV=eth0',
+    // The VPC address on the Docker interface: peers find each other by ARP on the shared bridge.
+    `ip addr replace ${n.privateIp}/32 dev "$DEV"`,
+    ...routeLines(n, routers),
+    "HGW=$(getent hosts s3.rivan.internal | awk '{print $1; exit}')",
+    '[ -n "$HGW" ] || HGW=255.255.255.255',
+    // /etc/hosts: private DNS names resolve to VPC addresses (replaces Docker's line for this host).
+    `awk -v h="${spec.hostname}" '/# rivan-vpc$/ {next} { for (i = 2; i <= NF; i++) if ($i == h) next; print }' /etc/hosts > /tmp/.rivan-hosts`,
+    "cat >> /tmp/.rivan-hosts <<'HOSTS'",
+    ...hosts,
+    "HOSTS",
+    "cat /tmp/.rivan-hosts > /etc/hosts && rm -f /tmp/.rivan-hosts",
+    ...rulesTail(n, env, { routers }),
+  ].join("\n");
+}
+
+/** The interface on a VPC network (found by its /24, since a database has two networks). */
+const devFor = (env) => `DEV=$(ip -o -4 addr show | awk '$4 ~ /^${env.subnet.split(".").slice(0, 3).join("\\.")}\\./ {print $2; exit}')`;
+
+/**
+ * The script for a database on its VPC network, run in its network namespace from a helper
+ * container (database images have no ip or iptables). Exported for tests.
+ */
+export function attachmentScript(a, env, routers = {}) {
+  const n = a.network;
+  return [
+    "set -e",
+    devFor(env),
+    '[ -n "$DEV" ] || { echo "the database is not on its VPC network"; exit 3; }',
+    `ip addr replace ${n.privateIp}/32 dev "$DEV"`,
+    ...routeLines(n, routers),
+    "HGW=255.255.255.255",
+    ...rulesTail(n, env, { db: true, routers }),
+  ].join("\n");
+}
+
+/** The script for a router: one interface per VPC, no default route, forwarding by its rules. Exported for tests. */
+export function routerScript(r, envs) {
+  const L = ["set -e", "ip route del default 2>/dev/null || true"];
+  r.legs.forEach((leg, i) => {
+    L.push(devFor(envs[i]).replace("DEV=", `DEV${i}=`), `[ -n "$DEV${i}" ] || { echo "not on ${leg.vpcId}"; exit 3; }`);
+    for (const c of leg.cidrs) L.push(`ip route replace ${c} dev "$DEV${i}"`);
+  });
+  L.push("iptables-restore <<'RULES'", "*filter", ":INPUT ACCEPT [0:0]", ":FORWARD DROP [0:0]", ":OUTPUT ACCEPT [0:0]");
+  for (const f of r.forward) L.push(`-A FORWARD -s ${f.src} -d ${f.dst} -j ${f.allow ? "ACCEPT" : "DROP"}`);
+  L.push("COMMIT", "RULES");
+  return L.join("\n");
+}
+
+/** Run a script as root in the container; resolves with { code, output }. */
+async function execRoot(container, script) {
+  const exec = await container.exec({ Cmd: ["/bin/sh", "-c", script], User: "root", AttachStdout: true, AttachStderr: true });
+  const stream = await exec.start({});
+  const chunks = [];
+  const sink = { write: (c) => { chunks.push(Buffer.from(c)); return true; } };
+  docker.modem.demuxStream(stream, sink, sink);
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("timed out applying network rules")), 20_000);
+    stream.on("end", () => { clearTimeout(timer); resolve(); });
+    stream.on("error", (err) => { clearTimeout(timer); reject(err); });
+  });
+  const { ExitCode } = await exec.inspect();
+  return { code: ExitCode, output: Buffer.concat(chunks).toString().trim().slice(-400) };
+}
+
+/** id -> { key, ok, message } of the last rules applied (key: container start time + rules). */
+const networkState = new Map();
+
+/** Apply the VPC rules if the container restarted or the rules changed since the last time. */
+async function applyNetwork(id, force = false) {
+  const spec = loadSpec(id);
+  if (!spec?.network) return;
+  const { container, info } = await getContainer(id);
+  if (!container || !info.State.Running) return;
+  try {
+    const env = await ensureNetwork(spec.accountId, spec.network.vpcId);
+    const script = networkScript(spec, env, await routerIps(spec.network.vpcId));
+    const key = `${info.State.StartedAt}|${crypto.createHash("sha256").update(script).digest("hex")}`;
+    const last = networkState.get(id);
+    if (!force && last?.ok && last.key === key) return;
+    const r = await execRoot(container, script);
+    networkState.set(id, { key, ok: r.code === 0, message: r.code === 0 ? null : `network rules failed (exit ${r.code}): ${r.output}` });
+    if (r.code === 0) log("network rules applied", id);
+    else log("network rules failed", id, r.output);
+  } catch (err) {
+    networkState.set(id, { key: "", ok: false, message: `network rules failed: ${err.message}` });
+    log("network rules failed", id, err.message);
+  }
+}
+
+// ---------------- Routers (peering connections, transit gateways) ----------------
+
+const routerName = (id) => `rivanrtr-${id}`;
+const routerFile = (id) => path.join(DATA_DIR, "routers", `${id}.json`);
+const attachmentFile = (id) => path.join(DATA_DIR, "attachments", `${id}.json`);
+const readJson = (file) => {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+};
+const listJson = (dir) => {
+  try {
+    return fs.readdirSync(path.join(DATA_DIR, dir)).filter((f) => f.endsWith(".json")).map((f) => readJson(path.join(DATA_DIR, dir, f))).filter(Boolean);
+  } catch {
+    return [];
+  }
+};
+/** routerId / database id -> { key, ok, message } */
+const dataPlaneState = new Map();
+
+/** The router container on every VPC network it joins, with its forwarding rules. */
+async function applyRouter(r) {
+  try {
+    const envs = [];
+    for (const leg of r.legs) envs.push(await ensureNetwork(r.accountId, leg.vpcId));
+    const c = docker.getContainer(routerName(r.id));
+    let info = await inspectOrNull(c);
+    if (!info) {
+      const image = IMAGES["rivan-linux"];
+      if (!(await imageExists(image))) throw new Error(`image ${image} isn't built on this VM`);
+      await docker.createContainer({
+        name: routerName(r.id),
+        Image: image,
+        Entrypoint: ["sleep", "infinity"],
+        Cmd: [],
+        Hostname: r.id,
+        Labels: { "rivan.role": "router", "rivan.router": r.id, "rivan.account": r.accountId },
+        HostConfig: {
+          Init: true, Memory: 64 * 1048576, MemorySwap: 64 * 1048576, NanoCpus: 250_000_000, PidsLimit: 64,
+          CapAdd: ["NET_ADMIN"], NetworkMode: envs[0].name, RestartPolicy: { Name: "unless-stopped" },
+          Sysctls: { "net.ipv4.ip_forward": "1", "net.ipv4.conf.all.rp_filter": "0", "net.ipv4.conf.default.rp_filter": "0", "net.ipv4.conf.all.send_redirects": "0" },
+        },
+      });
+      info = await c.inspect();
+    }
+    // Join the legs' networks; leave VPC networks it no longer serves.
+    const wanted = new Set(envs.map((e) => e.name));
+    for (const name of wanted) if (!info.NetworkSettings?.Networks?.[name]) await docker.getNetwork(name).connect({ Container: info.Id }).catch((err) => { if (!/already exists/.test(err.message)) throw err; });
+    for (const name of Object.keys(info.NetworkSettings?.Networks ?? {})) if (!wanted.has(name)) await docker.getNetwork(name).disconnect({ Container: info.Id, Force: true }).catch(() => {});
+    if (!info.State.Running) await c.start().catch((e) => { if (e.statusCode !== 304) throw e; });
+    info = await c.inspect();
+    routerList.at = 0;
+    const script = routerScript(r, envs);
+    const key = `${info.State.StartedAt}|${crypto.createHash("sha256").update(script).digest("hex")}`;
+    const last = dataPlaneState.get(r.id);
+    if (last?.ok && last.key === key) return;
+    const res = await execRoot(c, script);
+    dataPlaneState.set(r.id, { key, ok: res.code === 0, message: res.code === 0 ? null : `router rules failed (exit ${res.code}): ${res.output}` });
+    log(res.code === 0 ? "router ready" : "router rules failed", r.id, res.code === 0 ? r.legs.map((l) => l.vpcId).join(" <-> ") : res.output);
+  } catch (err) {
+    dataPlaneState.set(r.id, { key: "", ok: false, message: `router failed: ${err.message}` });
+    log("router failed", r.id, err.message);
+  }
+}
+
+async function removeRouter(id) {
+  const c = docker.getContainer(routerName(id));
+  const info = await inspectOrNull(c);
+  const vpcs = Object.keys(info?.NetworkSettings?.Networks ?? {}).filter((n) => n.startsWith(NETWORK_PREFIX)).map((n) => n.slice(NETWORK_PREFIX.length));
+  if (info) await c.remove({ force: true }).catch(() => {});
+  fs.rmSync(routerFile(id), { force: true });
+  dataPlaneState.delete(id);
+  routerList.at = 0;
+  for (const v of vpcs) if (VPC.test(v)) await pruneNetwork(v).catch(() => {});
+}
+
+// ---------------- RDS databases on VPC networks ----------------
+
+/** Collect a container's output (non-TTY logs are framed: 8-byte header per chunk). */
+function demux(buf) {
+  const out = [];
+  let i = 0;
+  while (i + 8 <= buf.length) {
+    const len = buf.readUInt32BE(i + 4);
+    out.push(buf.subarray(i + 8, i + 8 + len));
+    i += 8 + len;
+  }
+  return Buffer.concat(out).toString();
+}
+
+/** Run a script in another container's network namespace (the database images have no ip or iptables). */
+async function runInNetns(target, script) {
+  const helper = await docker.createContainer({
+    Image: IMAGES["rivan-linux"], Entrypoint: ["/bin/sh", "-c"], Cmd: [script], User: "root",
+    Labels: { "rivan.role": "netns-helper" },
+    HostConfig: { NetworkMode: `container:${target}`, CapAdd: ["NET_ADMIN"], Memory: 64 * 1048576, PidsLimit: 64 },
+  });
+  try {
+    await helper.start();
+    const done = await Promise.race([helper.wait(), new Promise((_, reject) => setTimeout(() => reject(new Error("timed out applying network rules")), 20_000))]);
+    const logs = await helper.logs({ stdout: true, stderr: true });
+    return { code: done.StatusCode, output: demux(Buffer.isBuffer(logs) ? logs : Buffer.from(logs)).trim().slice(-400) };
+  } finally {
+    await helper.remove({ force: true }).catch(() => {});
+  }
+}
+
+/** Put a database on its VPC network with its private IP and rules. */
+async function applyAttachment(a) {
+  const c = docker.getContainer(`rivandb-${a.id}`);
+  const info = await inspectOrNull(c);
+  if (!info || !info.State.Running) return;
+  try {
+    const env = await ensureNetwork(a.accountId, a.network.vpcId);
+    for (const name of Object.keys(info.NetworkSettings?.Networks ?? {}))
+      if (name.startsWith(NETWORK_PREFIX) && name !== env.name) await docker.getNetwork(name).disconnect({ Container: info.Id, Force: true }).catch(() => {});
+    if (!info.NetworkSettings?.Networks?.[env.name]) await docker.getNetwork(env.name).connect({ Container: info.Id }).catch((err) => { if (!/already exists/.test(err.message)) throw err; });
+    const script = attachmentScript(a, env, await routerIps(a.network.vpcId));
+    const key = `${info.State.StartedAt}|${crypto.createHash("sha256").update(script).digest("hex")}`;
+    const last = dataPlaneState.get(a.id);
+    if (last?.ok && last.key === key) return;
+    if (!(await imageExists(IMAGES["rivan-linux"]))) throw new Error(`image ${IMAGES["rivan-linux"]} isn't built on this VM`);
+    const res = await runInNetns(info.Id, script);
+    dataPlaneState.set(a.id, { key, ok: res.code === 0, message: res.code === 0 ? null : `network rules failed (exit ${res.code}): ${res.output}` });
+    log(res.code === 0 ? "database on VPC network" : "database network rules failed", a.id, res.code === 0 ? `${a.network.privateIp} in ${a.network.vpcId}` : res.output);
+  } catch (err) {
+    dataPlaneState.set(a.id, { key: "", ok: false, message: `network rules failed: ${err.message}` });
+    log("database network failed", a.id, err.message);
+  }
+}
+
+async function removeAttachment(id) {
+  const a = readJson(attachmentFile(id));
+  const info = await inspectOrNull(docker.getContainer(`rivandb-${id}`));
+  if (info) for (const name of Object.keys(info.NetworkSettings?.Networks ?? {})) if (name.startsWith(NETWORK_PREFIX)) await docker.getNetwork(name).disconnect({ Container: info.Id, Force: true }).catch(() => {});
+  fs.rmSync(attachmentFile(id), { force: true });
+  dataPlaneState.delete(id);
+  if (a?.network?.vpcId) await pruneNetwork(a.network.vpcId).catch(() => {});
+}
+
+/**
+ * Replace an account's routers or database attachments in one Region with the given list
+ * (the console sends the full set after every VPC change).
+ */
+async function syncDataPlane(kind, accountId, region, items) {
+  const file = kind === "routers" ? routerFile : attachmentFile;
+  const current = listJson(kind).filter((x) => x.accountId === accountId && x.region === region);
+  const keep = new Set(items.map((x) => x.id));
+  for (const old of current) if (!keep.has(old.id)) await (kind === "routers" ? removeRouter(old.id) : removeAttachment(old.id));
+  for (const x of items) {
+    const saved = { ...x, accountId, region };
+    fs.writeFileSync(file(x.id), JSON.stringify(saved), { mode: 0o600 });
+    await (kind === "routers" ? applyRouter(saved) : applyAttachment(saved));
+  }
+}
+
+/** Every few seconds: re-apply after restarts (Docker restart policy, VM reboot, agent restart). */
+async function reconcileNetworks() {
+  for (const r of listJson("routers")) await applyRouter(r);
+  for (const a of listJson("attachments")) await applyAttachment(a);
+  const list = await docker.listContainers({ filters: { label: ["rivan.role=ec2"] } }).catch(() => []);
+  for (const c of list) {
+    const id = c.Labels?.["rivan.instance"];
+    if (ID.test(id ?? "") && !work.has(id)) await applyNetwork(id);
+  }
 }
 
 async function usedPorts() {
@@ -210,7 +843,7 @@ async function createContainer(s, image, hostPorts) {
   const { cpus, memMb } = limits(s);
   const exposed = Object.fromEntries(Object.keys(hostPorts).map((p) => [`${p}/tcp`, {}]));
   const bindings = Object.fromEntries(Object.entries(hostPorts).map(([p, hp]) => [`${p}/tcp`, [{ HostPort: String(hp) }]]));
-  const network = await ensureNetwork(s.accountId);
+  const { name: network } = await ensureNetwork(s.accountId, s.network.vpcId);
   const container = await docker.createContainer({
     name: containerName(s.id),
     Image: image,
@@ -223,7 +856,7 @@ async function createContainer(s, image, hostPorts) {
       `RIVAN_IMDS_PORT=${IMDS_PORT}`,
       `RIVAN_AWS_ENV=${[...AWS_ENV, `AWS_DEFAULT_REGION=${s.metadata.region ?? "ap-southeast-1"}`].join("\n")}`,
     ],
-    Labels: { "rivan.role": "ec2", "rivan.instance": s.id, "rivan.account": s.accountId },
+    Labels: { "rivan.role": "ec2", "rivan.instance": s.id, "rivan.account": s.accountId, "rivan.vpc": s.network.vpcId },
     ExposedPorts: exposed,
     HostConfig: {
       Init: true,
@@ -231,8 +864,9 @@ async function createContainer(s, image, hostPorts) {
       MemorySwap: memMb * 1024 * 1024,
       NanoCpus: Math.round(cpus * 1e9),
       PidsLimit: 512,
-      // NET_ADMIN is only for the boot-time IMDS NAT rule; the entrypoint drops it (and NET_RAW)
-      // from the bounding set before anything else runs.
+      // NET_ADMIN is for the boot-time IMDS NAT rule and the agent's `docker exec` that applies
+      // the VPC rules; the entrypoint drops it (and NET_RAW) from the bounding set of everything
+      // the instance itself runs.
       CapAdd: ["NET_ADMIN"],
       Privileged: false,
       NetworkMode: network,
@@ -243,7 +877,11 @@ async function createContainer(s, image, hostPorts) {
     },
     NetworkingConfig: { EndpointsConfig: { [network]: { Aliases: [s.privateDns, s.hostname, s.id] } } },
   });
-  if ((s.desiredState ?? "running") === "running") await container.start();
+  if ((s.desiredState ?? "running") === "running") {
+    await container.start();
+    saveSpec(s);
+    await applyNetwork(s.id, true);
+  }
   return container;
 }
 
@@ -293,6 +931,7 @@ async function update(s) {
   if (!portsChanged && !keyChanged) {
     const { cpus, memMb } = limits(s);
     await container.update({ Memory: memMb * 1048576, MemorySwap: memMb * 1048576, NanoCpus: Math.round(cpus * 1e9) }).catch((err) => log("update limits failed", s.id, err.message));
+    await applyNetwork(s.id);
     return;
   }
   work.set(s.id, { phase: "modifying" });
@@ -312,7 +951,8 @@ async function update(s) {
 }
 
 async function remove(id, keepVolume) {
-  const { container } = await getContainer(id);
+  const { container, info } = await getContainer(id);
+  const vpcId = info?.Config?.Labels?.["rivan.vpc"] ?? loadSpec(id)?.network?.vpcId;
   if (container) {
     if (keepVolume && VOLUME.test(keepVolume)) {
       await container.stop({ t: 5 }).catch(() => {});
@@ -324,6 +964,8 @@ async function remove(id, keepVolume) {
   fs.rmSync(specFile(id), { force: true });
   work.delete(id);
   credentialCache.delete(id);
+  networkState.delete(id);
+  if (vpcId && VPC.test(vpcId)) await pruneNetwork(vpcId).catch((err) => log("prune network failed", vpcId, err.message));
 }
 
 async function status(id) {
@@ -332,7 +974,12 @@ async function status(id) {
   const ports = Object.entries(hostPortsOf(info)).map(([port, hostPort]) => ({ port: Number(port), hostPort }));
   if (w && w.phase !== "failed") return { state: w.phase, ports };
   if (!info) return w ? { state: "failed", message: w.message, ports } : { state: "deleted", ports };
-  return { state: info.State.Running ? "running" : "stopped", ports, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode };
+  const net = networkState.get(id);
+  return {
+    state: info.State.Running ? "running" : "stopped", ports, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode,
+    ...(info.State.Running && net && !net.ok ? { message: net.message } : {}),
+    network: info.State.Running ? (net ? (net.ok ? "applied" : "failed") : "pending") : "stopped",
+  };
 }
 
 // ---------------- Instance metadata service ----------------
@@ -486,6 +1133,21 @@ async function route(req, res) {
     await docker.getImage(volumeImage(id)).remove({ force: true }).catch(() => {});
     return send(res, 200, { ok: true });
   }
+  if ((root === "routers" || root === "attachments") && id === "sync" && m === "POST") {
+    const b = await body(req);
+    if (!ACCOUNT.test(b.accountId ?? "") || !/^[a-z]{2}(-[a-z]+)+-\d$/.test(b.region ?? "") || !Array.isArray(b.items) || b.items.length > 100) throw new BadRequest("bad sync");
+    for (const x of b.items) {
+      if (root === "routers") checkRouter({ ...x, accountId: b.accountId });
+      else checkAttachment({ ...x, accountId: b.accountId });
+    }
+    await syncDataPlane(root, b.accountId, b.region, b.items);
+    return send(res, 200, { ok: true });
+  }
+  if ((root === "routers" || root === "attachments") && id && m === "GET") {
+    if (!(root === "routers" ? ROUTER : DB).test(id)) throw new BadRequest("bad id");
+    const st = dataPlaneState.get(id);
+    return send(res, 200, { network: st ? (st.ok ? "applied" : "failed") : "pending", ...(st && !st.ok ? { message: st.message } : {}) });
+  }
   if (root !== "instances") return send(res, 404, { error: "not found" });
   if (!id && m === "POST") {
     const s = await body(req);
@@ -515,6 +1177,8 @@ async function route(req, res) {
     if (sub === "start") await container.start().catch((e) => { if (e.statusCode !== 304) throw e; });
     if (sub === "stop") await container.stop({ t: 10 }).catch((e) => { if (e.statusCode !== 304) throw e; });
     if (sub === "reboot") await container.restart({ t: 10 });
+    // A (re)started container has a fresh network namespace: put the VPC rules back.
+    if (sub !== "stop") await applyNetwork(id, true);
     return send(res, 200, { ok: true });
   }
   return send(res, 404, { error: "not found" });
@@ -533,7 +1197,13 @@ if (process.env.NODE_ENV !== "test") {
     console.error("SESSION_SECRET must be set (same value as the web service).");
     process.exit(1);
   }
-  fs.mkdirSync(path.join(DATA_DIR, "instances"), { recursive: true });
+  for (const dir of ["instances", "routers", "attachments"]) fs.mkdirSync(path.join(DATA_DIR, dir), { recursive: true });
   http.createServer(handle(route)).listen(PORT, () => log(`Rivan EC2 agent listening on :${PORT}`));
   http.createServer(handle(imds)).listen(IMDS_PORT, () => log(`Instance metadata service listening on :${IMDS_PORT}`));
+  let reconciling = false;
+  setInterval(() => {
+    if (reconciling) return;
+    reconciling = true;
+    reconcileNetworks().catch((err) => log("reconcile failed", err.message)).finally(() => { reconciling = false; });
+  }, 10_000);
 }

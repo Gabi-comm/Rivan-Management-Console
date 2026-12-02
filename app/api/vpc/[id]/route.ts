@@ -1,5 +1,6 @@
 import { getAccount } from "@/lib/session";
-import { VpcInputError, deleteVpc, updateVpc, type VpcOp } from "@/lib/vpc-store";
+import { refreshAfterVpcChange } from "@/lib/ec2-runtime";
+import { VpcInputError, deleteVpc, getResource, updateVpc, type VpcOp } from "@/lib/vpc-store";
 
 /** Delete a VPC and everything inside it (subnets, route tables, gateways, endpoints…). */
 export async function DELETE(_req: Request, ctx: RouteContext<"/api/vpc/[id]">) {
@@ -27,7 +28,7 @@ export async function PATCH(req: Request, ctx: RouteContext<"/api/vpc/[id]">) {
   }
   try {
     updateVpc(account.id, id, body);
-    return Response.json({ ok: true });
+    return refreshAfterVpcChange(account, getResource(account.id, id)?.region, Response.json({ ok: true }));
   } catch (err) {
     if (err instanceof VpcInputError) {
       const status = err.errors.vpc ? 404 : 400;

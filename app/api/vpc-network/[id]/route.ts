@@ -5,10 +5,18 @@ import { deleteNetworkResource, runNetworkAction } from "@/lib/vpc-network";
 import { VpcInputError, getResource } from "@/lib/vpc-store";
 import { runtimeRefreshRegion } from "@/lib/ec2-runtime";
 
-/** Security group rules and Elastic IPs decide which instance ports are published on the VM. */
+/**
+ * Resources whose changes reach running instances: security groups and Elastic IPs (published
+ * ports and rules), network ACLs, gateways and endpoints (route targets), prefix lists (rules).
+ */
+const AFFECTS_INSTANCES = [
+  "sg", "eip", "nacl", "igw", "nat", "endpoint", "prefix-list", "pcx",
+  // Routers and firewalls: peering, transit gateways and Network Firewall carry traffic.
+  "tgw", "tgw-attachment", "tgw-route-table", "firewall", "firewall-policy", "nfw-rule-group", "vpc-endpoint-association",
+];
 const affectsInstances = (accountUuid: string, id: string) => {
   const r = getResource(accountUuid, id);
-  return r && ["sg", "eip"].includes(r.type) ? r.region : null;
+  return r && AFFECTS_INSTANCES.includes(r.type) ? r.region : null;
 };
 
 function errorResponse(err: unknown, what: string) {

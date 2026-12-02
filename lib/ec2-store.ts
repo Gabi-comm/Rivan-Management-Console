@@ -356,10 +356,18 @@ function groupIds(accountUuid: string, region: string, vpcId: string, ids: strin
   return unique;
 }
 
-function usedIps(accountUuid: string, subnetId: string): string[] {
-  return rows<InstanceData>(accountUuid, "instance")
-    .filter((r) => r.state !== "terminated" && r.data.subnetId === subnetId)
-    .map((r) => r.data.privateIp);
+/** Private IPs taken in a subnet: instances and RDS databases. */
+export function usedIps(accountUuid: string, subnetId: string): string[] {
+  const dbs = (db.prepare("SELECT data FROM vpc_resources WHERE account_id = ? AND type = 'rds-instance'").all(accountUuid) as { data: string }[])
+    .map((r) => JSON.parse(r.data) as { subnetId?: string; privateIp?: string })
+    .filter((d) => d.subnetId === subnetId && d.privateIp)
+    .map((d) => d.privateIp!);
+  return [
+    ...rows<InstanceData>(accountUuid, "instance")
+      .filter((r) => r.state !== "terminated" && r.data.subnetId === subnetId)
+      .map((r) => r.data.privateIp),
+    ...dbs,
+  ];
 }
 
 function adjustSubnet(accountUuid: string, subnetId: string, delta: number) {

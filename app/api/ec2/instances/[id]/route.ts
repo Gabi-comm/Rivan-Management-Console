@@ -25,5 +25,5 @@ export async function GET(_req: Request, ctx: RouteContext<"/api/ec2/instances/[
   const { id } = await ctx.params;
   const view = getInstanceView(account, id);
   if (!view) return Response.json({ error: "Instance not found." }, { status: 404 });
-  return Response.json({ instance: view, runtime: await runtimeStatus(view) }, { headers: { "Cache-Control": "no-store" } });
+  return Response.json({ instance: view, runtime: await runtimeStatus(account, view) }, { headers: { "Cache-Control": "no-store" } });
 }

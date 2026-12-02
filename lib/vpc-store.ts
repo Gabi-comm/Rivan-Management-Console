@@ -55,12 +55,20 @@ function toResource(r: Row): VpcResource {
   };
 }
 
+/** Types whose lists include the default VPC's resources (created on first look, like AWS). */
+const DEFAULT_VPC_TYPES = new Set<string>(["vpc", "subnet", "route-table", "igw", "nacl", "sg"]);
+/** Unit tests build their own VPCs and call ensureDefaultVpc directly. */
+const AUTO_DEFAULT_VPC = !process.env.VITEST;
+
 export function listResources(accountUuid: string, region: string, type: VpcType): VpcResource[] {
-  return (
+  if (AUTO_DEFAULT_VPC && DEFAULT_VPC_TYPES.has(type)) ensureDefaultVpc(accountUuid, region);
+  const list = (
     db
       .prepare("SELECT * FROM vpc_resources WHERE account_id = ? AND region = ? AND type = ? ORDER BY created_at DESC")
       .all(accountUuid, region, type) as Row[]
   ).map(toResource);
+  // The default VPC comes first, so "Select a VPC" dropdowns start on it, as on AWS.
+  return type === "vpc" ? list.sort((a, b) => Number(!!b.data.isDefault) - Number(!!a.data.isDefault)) : list;
 }
 
 export function getResource(accountUuid: string, id: string): VpcResource | null {
@@ -129,6 +137,97 @@ function ensureDefaultDhcp(accountUuid: string, region: string, now: number): st
     data: { domainName: `${region}.compute.internal`, domainNameServers: "RivanProvidedDNS", default: true },
   }], now);
   return id;
+}
+
+db.exec(`CREATE TABLE IF NOT EXISTS vpc_defaults (
+  account_id TEXT NOT NULL,
+  region     TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (account_id, region)
+)`);
+const defaultsDone = new Set<string>();
+
+/**
+ * The region's default VPC, as every AWS account has: 172.31.0.0/16 with a public /20 subnet
+ * per Availability Zone (public IPs on by default), an attached internet gateway, a main route
+ * table with 0.0.0.0/0 to it, and the default network ACL and security group. Created once per
+ * account and Region; deleting it later doesn't bring it back.
+ */
+export function ensureDefaultVpc(accountUuid: string, region: string) {
+  const key = `${accountUuid}|${region}`;
+  if (defaultsDone.has(key)) return;
+  const azs = availabilityZones(region);
+  if (!/^[a-z]{2}(-[a-z]+)+-\d$/.test(region) || !azs.length) return;
+  const done = db.prepare("SELECT 1 FROM vpc_defaults WHERE account_id = ? AND region = ?").get(accountUuid, region);
+  if (done) {
+    defaultsDone.add(key);
+    return;
+  }
+  const owner = db.prepare("SELECT account_id FROM accounts WHERE id = ?").get(accountUuid) as { account_id: string } | undefined;
+  if (!owner) return;
+  const own = !db.isTransaction;
+  if (own) db.exec("BEGIN IMMEDIATE");
+  try {
+    // Another worker may have won the race.
+    if (!db.prepare("SELECT 1 FROM vpc_defaults WHERE account_id = ? AND region = ?").get(accountUuid, region)) {
+      const now = Date.now();
+      const dhcpId = ensureDefaultDhcp(accountUuid, region, now);
+      const vpcId = newResourceId("vpc");
+      const rtbId = newResourceId("route-table");
+      const naclId = newResourceId("nacl");
+      const sgId = newResourceId("sg");
+      const igwId = newResourceId("igw");
+      const cidr = "172.31.0.0/16";
+      const items: Insert[] = [
+        {
+          id: vpcId, type: "vpc", name: "", vpcId, state: "available",
+          data: {
+            cidr, ipv6Cidr: null, tenancy: "default", encryption: "none", dnsHostnames: true, dnsResolution: true,
+            dhcpOptionsId: dhcpId, mainRouteTableId: rtbId, mainNetworkAclId: naclId, defaultSecurityGroupId: sgId,
+            blockPublicAccess: "Off", isDefault: true, ownerId: owner.account_id, tags: [],
+          },
+        },
+        {
+          id: naclId, type: "nacl", name: "", vpcId, state: "available",
+          data: {
+            default: true,
+            inbound: [{ rule: 100, protocol: "All", port: "All", source: "0.0.0.0/0", action: "Allow" }, { rule: "*", protocol: "All", port: "All", source: "0.0.0.0/0", action: "Deny" }],
+            outbound: [{ rule: 100, protocol: "All", port: "All", source: "0.0.0.0/0", action: "Allow" }, { rule: "*", protocol: "All", port: "All", source: "0.0.0.0/0", action: "Deny" }],
+          },
+        },
+        {
+          id: sgId, type: "sg", name: "", vpcId, state: "available",
+          data: {
+            groupName: "default", description: "default VPC security group",
+            inbound: [{ protocol: "All", port: "All", source: sgId }],
+            outbound: [{ protocol: "All", port: "All", destination: "0.0.0.0/0" }],
+          },
+        },
+        { id: igwId, type: "igw", name: "", vpcId, state: "attached", data: { tags: [] } },
+        {
+          id: rtbId, type: "route-table", name: "", vpcId, state: "available",
+          data: {
+            main: true, subnetIds: [], tags: [],
+            routes: [{ destination: cidr, target: "local", state: "active" }, { destination: "0.0.0.0/0", target: igwId, state: "active" }],
+          },
+        },
+        ...azs.map((az, i) => ({
+          id: newResourceId("subnet"), type: "subnet" as VpcType, name: "", vpcId, state: "available",
+          data: {
+            cidr: `172.31.${i * 16}.0/20`, az: az.name, azId: az.id, public: true, availableIps: 4091,
+            mapPublicIp: true, defaultForAz: true, routeTableId: rtbId, networkAclId: naclId, tags: [],
+          },
+        })),
+      ];
+      insertAll(accountUuid, region, items, now);
+      db.prepare("INSERT INTO vpc_defaults (account_id, region, created_at) VALUES (?, ?, ?)").run(accountUuid, region, now);
+    }
+    if (own) db.exec("COMMIT");
+  } catch (err) {
+    if (own) db.exec("ROLLBACK");
+    throw err;
+  }
+  defaultsDone.add(key);
 }
 
 export class VpcInputError extends Error {

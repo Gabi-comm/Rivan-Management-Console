@@ -1,5 +1,6 @@
 import "server-only";
 import { signToken } from "./jwt";
+import type { NetPolicy, NetRouter } from "./ec2-netpolicy";
 
 /**
  * Client for the ec2-agent service (see ec2-agent/index.js), which runs each Linux instance
@@ -57,6 +58,8 @@ export type Ec2AgentSpec = {
   /** Kept root volume to boot from (no AMI image). */
   fromVolume?: string;
   metadata: Record<string, string | null>;
+  /** VPC rules applied inside the instance (route table, network ACL, security groups). */
+  network: Omit<NetPolicy, "routeTableId" | "networkAclId">;
 };
 
 export type Ec2AgentStatus = {
@@ -64,6 +67,8 @@ export type Ec2AgentStatus = {
   ports: { port: number; hostPort: number }[];
   message?: string;
   startedAt?: string;
+  /** Whether the VPC rules are in place inside the running instance. */
+  network?: "applied" | "pending" | "failed" | "stopped";
 };
 
 export const ec2Agent = {
@@ -84,4 +89,12 @@ export const ec2Agent = {
   reboot: (id: string) => call("POST", `/instances/${id}/reboot`),
   remove: (id: string, keepVolume?: string) => call("DELETE", `/instances/${id}${keepVolume ? `?keepVolume=${keepVolume}` : ""}`),
   deleteVolume: (volumeId: string) => call("DELETE", `/volumes/${volumeId}`),
+  /** Replace the account's peering and transit gateway routers in a Region. */
+  syncRouters: (accountId: string, region: string, items: NetRouter[]) => call("POST", "/routers/sync", { accountId, region, items }, 90_000),
+  /** Replace the account's databases on VPC networks in a Region. */
+  syncAttachments: (accountId: string, region: string, items: Ec2AgentAttachment[]) => call("POST", "/attachments/sync", { accountId, region, items }, 90_000),
+  attachmentStatus: (id: string) => call<{ network: "applied" | "pending" | "failed"; message?: string }>("GET", `/attachments/${id}`),
 };
+
+/** An RDS database on its VPC network (rivandb-<id>, run by rds-agent). */
+export type Ec2AgentAttachment = { id: string; network: Ec2AgentSpec["network"] };

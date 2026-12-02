@@ -3,6 +3,7 @@ import { headers } from "next/headers";
 import type { DbRow } from "@/components/rds/DatabaseList";
 import { endpointOf, engineLabel, list, recommendationsFor } from "./rds";
 import { RDS_SIMULATED } from "./rds-agent";
+import { rdsVpcHost } from "./ec2-runtime";
 import { getResource, type VpcResource } from "./vpc-store";
 
 /** The host people use to reach public DB instances: RDS_PUBLIC_HOST, or the host in the browser's address bar. */
@@ -42,6 +43,8 @@ export async function dbDetail(accountUuid: string, r: VpcResource) {
     pg ? `psql -h ${host} -p ${port} -U ${user} -d ${db}` : `mysql -h ${host} -P ${port} -u ${user} -p${db ? ` ${db}` : ""}`;
   const connect = [{ label: d.public ? "From your PC or any machine that can reach the Rivan server" : "From RivanShell (open it from the console header)", command: cmd(endpoint.host, endpoint.port) }];
   if (d.public) connect.push({ label: "From RivanShell (private network)", command: cmd(`rivandb-${r.id}`, Number(d.port)) });
+  // Instances in the VPC reach it on its private IP, through its security groups and network ACL.
+  if (d.privateIp) connect.push({ label: "From an EC2 instance in the same VPC (security groups apply)", command: cmd(rdsVpcHost(r), Number(d.port)) });
 
   const name = (id: unknown) => {
     const x = id ? getResource(accountUuid, String(id)) : null;
@@ -73,6 +76,9 @@ export async function dbDetail(accountUuid: string, r: VpcResource) {
       ["VPC", name(r.vpcId)],
       ["DB subnet group", name(d.subnetGroupId)],
       ["Availability Zone", String(d.az)],
+      ["Subnet", name(d.subnetId)],
+      ["Private IP address", d.privateIp ? String(d.privateIp) : "–"],
+      ["Endpoint inside the VPC", d.privateIp ? rdsVpcHost(r) : "–"],
       ["Publicly accessible", d.public ? "Yes" : "No"],
       ["VPC security groups", ((d.securityGroupIds as string[]) ?? []).map(name).join("\n") || "–"],
       ["Certificate authority", String(d.ca)],

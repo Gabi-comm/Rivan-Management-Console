@@ -15,11 +15,14 @@ Tell students this at the start. It turns the gaps into teaching points instead 
 
 | Service | In Rivan Console | What students can really touch |
 |---|---|---|
-| **EC2 instances** | Simulated: launch, stop, start, terminate, IPs, volumes and billing all behave like AWS, but no machine boots. | The **lab server** (an Ubuntu VM in VMware) is the real server they SSH into with SecureCRT. |
-| **Security groups, route tables, IGW, NAT** | Simulated: rules and routes are saved and checked, but they don't filter real packets. | Ports really open and close on the lab server and on Docker containers. |
-| **RDS** | **Real.** Each database is a MySQL, MariaDB or PostgreSQL container started by the `rds-agent`. | Connect with `mysql` / `psql` from RivanShell or from a container. |
+| **EC2 instances** | **Real** for Linux AMIs: each instance is a container started by the `ec2-agent`, with your key pair, user data and its own private IP in the VPC. Windows AMIs stay simulated. Billing is simulated. | SSH in with SecureCRT (the instance page shows the host and port), or use **Connect → EC2 Instance Connect** in the browser. |
+| **Default VPC** | Every account gets one per region, like AWS: `172.31.0.0/16`, a public subnet in each AZ, an internet gateway, a main route table, a default NACL and a default security group. | Launch straight into it without building a VPC first. |
+| **Security groups, NACLs, route tables, IGW, NAT** | **Enforced** on instance traffic: the agent turns them into firewall rules and routes inside each instance. | `ping`, `curl`, `ssh` between instances work or fail exactly as the rules say. |
+| **VPC peering, transit gateways, Network Firewall** | **Enforced.** Peering and transit gateways forward real packets between VPCs (routes needed on both sides). Network Firewall stateless and stateful rules and domain lists filter traffic routed through the firewall endpoint. Suricata-format rules are saved but not enforced. | Ping across VPCs, block a port or a domain with the firewall. |
+| **Site-to-Site VPN** | Saved only; it carries no traffic. | — |
+| **RDS** | **Real.** Each database is a MySQL, MariaDB or PostgreSQL container started by the `rds-agent`. It gets a private IP in its subnet, and its VPC security groups are enforced for traffic from instances. | Connect with `mysql` / `psql` from an instance in the VPC, from RivanShell, or from a container. |
 | **S3** | **Real.** Objects are stored (encrypted) on the Rivan VM. Works with the AWS CLI. | Upload, download, presign, flow logs, backups. |
-| **IAM** | Root sign-in plus access keys (max 2 per account). No IAM users, roles or policies yet. | Access keys used by the AWS CLI in RivanShell. |
+| **IAM** | **Real.** Users, groups, roles and policies, enforced for access keys used by the AWS CLI (S3, EKS, IAM, STS). Root sign-in for the console. | Access keys in RivanShell, roles on instances. |
 | **RivanShell** | **Real.** A personal Ubuntu container with the AWS CLI, `mysql`, `psql`, `dig`, `curl` and more. | Everything in the terminal drawer. |
 
 ---
@@ -162,7 +165,7 @@ Show the lab server VM in VMware: its vCPU, RAM, disk and bridged network adapte
 
 **1.5 Create a security group**
 EC2 → **Security groups → Create security group**
-- Name `studentN-web-sg`, default VPC
+- Name `studentN-web-sg`, VPC: the **default VPC** (`172.31.0.0/16`). Every account already has one in each region, just like AWS, so there's nothing to build yet.
 - Inbound: **SSH 22** from *My IP*, **HTTP 80** from `0.0.0.0/0`
 - Outbound: leave the default (all traffic)
 
@@ -174,10 +177,13 @@ EC2 → **Instances → Launch instances**
 - AMI **Ubuntu Server 24.04 LTS**
 - Type **t3.micro**
 - Key pair `studentN-key`
+- Network: default VPC, any subnet (they're all public), **Auto-assign public IP: Enable**
 - Security group `studentN-web-sg`
 - Storage 8 GiB gp3 → **Launch**
 
 Then watch it move from *Pending* to *Running*. Open the instance and find its instance ID, private IP, public IP, volume, ENI and security group.
+
+**Log in:** instance → **Connect → SSH client**. Use the host and port it shows in SecureCRT with the same private key as Part 1 (user `ubuntu`). Then remove the SSH rule from `studentN-web-sg` and try again: the connection is refused, because the security group is really enforced.
 
 **1.7 Lifecycle and cost**
 1. **Stop** the instance. Its public IP changes after the next start, but the private IP stays. Why?
@@ -277,7 +283,17 @@ INSERT INTO items (name, price) VALUES ('Router', 3500), ('Switch', 2200), ('Cab
 SELECT * FROM items;
 ```
 
-> **Talk point:** this is a *real* MySQL server. It's private, so only things on the cloud's internal network (like RivanShell) can reach it. Your PC can't, and that's the point.
+**Connect from the web server (the 2-tier path):**
+1. The database page → **Connectivity & security** shows a **Private IP address** in `private-a` or `private-b` and an **Endpoint inside the VPC**. Copy that endpoint.
+2. SSH to `studentN-web`, then:
+   ```bash
+   sudo apt-get install -y mysql-client      # or: sudo apt install mariadb-client
+   mysql -h <endpoint inside the VPC> -u admin -p -e "SELECT * FROM shop.items;"
+   ```
+   It works because `studentN-db-sg` allows 3306 from anything in `studentN-web-sg2`.
+3. **Negative test:** launch a second small instance in `public-a` with a different security group (or remove the 3306 rule from `studentN-db-sg`) and try the same command. It hangs and times out: the database's security group drops it.
+
+> **Talk point:** this is a *real* MySQL server on your VPC's private network. Only the web tier's security group is allowed in. RivanShell is the instructor's back door (it's on the cloud's management network, outside your VPC), and your PC can't reach it at all. That's the point of a private subnet.
 
 ### 2.7 Watch your traffic: VPC flow logs to S3
 1. **VPC → Your VPCs → `studentN-vpc` → Flow logs → Create flow log**

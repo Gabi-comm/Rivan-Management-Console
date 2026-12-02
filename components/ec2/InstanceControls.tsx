@@ -363,7 +363,15 @@ function ConnectModal({
               </span>
             </span>
           )}
-          {container.message && container.state !== "running" && (
+          {container.state === "running" && container.network && container.network !== "stopped" && (
+            <span className="text-[#414d5c]">
+              <b>VPC rules:</b>{" "}
+              <span className={container.network === "applied" ? "text-[#037f0c]" : container.network === "failed" ? "text-[#db0000]" : "text-[#7a5b00]"}>
+                {container.network === "applied" ? "In force" : container.network === "failed" ? "Failed" : "Applying"}
+              </span>
+            </span>
+          )}
+          {container.message && (container.state !== "running" || container.network === "failed") && (
             <p className="w-full text-xs text-[#db0000]">{container.message}</p>
           )}
         </div>
@@ -406,6 +414,15 @@ function ConnectModal({
                   from RivanShell (or another instance) with its private DNS name:
                 </p>
                 <CommandLine value={privateCmd} />
+              </Notice>
+            )}
+            {container && instance.publicIp && container.sshBlockers.length > 0 && (
+              <Notice tone="warn" title="The VPC blocks SSH from outside">
+                <ul className="list-disc space-y-1 pl-4">
+                  {container.sshBlockers.map((b) => (
+                    <li key={b}>{b}</li>
+                  ))}
+                </ul>
               </Notice>
             )}
             {container && instance.publicIp && !container.sshPort && (

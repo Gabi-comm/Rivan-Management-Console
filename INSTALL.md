@@ -329,6 +329,7 @@ All settings live in `.env`. Copy them from [.env.example](.env.example).
 | `EC2_MAX_CPUS` | `1` | Hard CPU cap per instance container (smaller instance types get less). |
 | `EC2_MAX_MB` | `1024` | Memory cap per instance container (smaller instance types get less). |
 | `EC2_MAX_INSTANCES_TOTAL` | `30` | Instance containers across the whole lab server. |
+| `EC2_NETWORK_POOL` | `100.64.0.0/16` | Address range for the per-VPC Docker networks (one /24 per VPC that has instances). |
 
 **EKS**
 
@@ -459,7 +460,7 @@ docker compose logs -f nginx          # web server
 - Anyone who can reach port **8025** can read verification emails in Mailpit. Restrict it or set a Mailpit UI password (`MP_UI_AUTH_FILE`) outside a lab.
 - The shell gateway and the RDS agent both mount the Docker socket, which is root-level access on the VM. Neither has a published port, and both accept only short-lived tokens signed with `SESSION_SECRET`. Keep `.env` private.
 - Public RDS databases are reachable from the whole LAN on ports 20000-20999. Use strong database passwords.
-- The EC2 agent also mounts the Docker socket. Public EC2 instances are reachable from the whole LAN on ports 22000-23999 (key-based SSH only, no passwords). Security group source CIDRs are not enforced on those ports, so treat every published port as open to the LAN.
+- The EC2 agent also mounts the Docker socket. Public EC2 instances are reachable from the whole LAN on ports 22000-23999 (key-based SSH only, no passwords). Who gets through is decided by the instance's security groups, network ACL and route table, so a security group rule like `22 from 192.168.1.0/24` limits SSH to that LAN range.
 - Keep a copy of the encryption key (`S3_MASTER_KEY`, or `SESSION_SECRET`) with your backups. It protects S3 objects and access-key secrets.
 
 
@@ -518,9 +519,42 @@ does everything when `EC2_AGENT_URL` is empty (the Connect page says so).
   (the instance restarts, keeping its disk).
 - **EC2 Instance Connect:** Connect > EC2 Instance Connect opens a browser terminal on the
   instance as the AMI user. No key or open port needed.
-- **Private networking:** all instances of an account share one Docker network
-  (`rivan-ec2-<account-id>`). From RivanShell or another instance, reach an instance by its
-  private DNS name (`ip-10-0-1-25.ap-southeast-1.compute.internal`) or its instance ID.
+- **Private networking:** each VPC is its own Docker network (`rivan-ec2-<vpc-id>`, a /24 from
+  `EC2_NETWORK_POOL`), so different VPCs can't reach each other, as on AWS without peering.
+  Every instance holds its real VPC private IP (`10.0.1.25`), so `ping 10.0.2.40` and
+  `ssh ubuntu@ip-10-0-2-40.ap-southeast-1.compute.internal` work between instances, and
+  RivanShell reaches instances by private DNS name.
+- **VPC rules are enforced** inside every instance (iptables, applied by the agent; students
+  can't change them, even with sudo) and update within seconds of a change in the console:
+  - **Route tables:** the subnet's route table (or the VPC's main table) decides what leaves the
+    VPC. `0.0.0.0/0 -> igw-...` gives internet access in both directions, but only to instances
+    with a public IP (or Elastic IP) and only while the gateway is attached. `0.0.0.0/0 -> nat-...`
+    gives outbound access only, and only if the NAT gateway is public, available and in a subnet
+    whose route table points at the internet gateway. Peering, transit gateway and Network
+    Firewall routes are described below. Routes to a VPN gateway or a blackhole drop the
+    traffic. "Internet" includes the classroom LAN and the instance's published VM ports.
+  - **VPC peering:** an active peering connection gets a small router container
+    (`rivanrtr-<pcx-id>`) joined to both VPC networks. Traffic flows when both VPCs' route tables
+    have a route for the other VPC's CIDR to the `pcx-...`; security groups can reference groups
+    in the peer VPC. Peering isn't transitive and doesn't share the internet gateway.
+  - **Transit gateways:** each available transit gateway gets a router (`rivanrtr-<tgw-id>`) joined
+    to every attached VPC. The VPC's route table sends the CIDR to the `tgw-...`, and the router
+    forwards by the attachment's associated transit gateway route table (longest prefix, static
+    routes before propagated ones, blackhole routes drop).
+  - **Network Firewall:** a route to the firewall endpoint (`vpce-...` in the firewall subnet) sends
+    that traffic through the firewall policy, applied inside the instance. Stateless rules
+    (pass, drop, forward to stateful) and the stateless default run first, then stateful 5-tuple
+    rules, domain allow and deny lists, and the stateful default. Traffic then follows the
+    firewall subnet's route table (for example to the internet gateway).
+  - **AWS APIs** (S3, IAM, STS and EKS on the Rivan VM) need an internet route, or an S3 gateway
+    endpoint on the route table (which, in this lab, opens all four).
+  - **Network ACLs:** stateless, numbered rules, lowest first, ending in the implicit deny, for
+    traffic entering or leaving the subnet (not between instances of the same subnet). Return
+    traffic needs its own rule, typically outbound TCP 1024-65535.
+  - **Security groups:** stateful, allow-only, inbound and outbound, by CIDR, prefix list or
+    security group (the members' private IPs).
+  - The Connect page shows whether the rules are in force, and which route table or network ACL
+    rule stops SSH from outside.
 - **Instance metadata and roles:** `curl http://169.254.169.254/latest/meta-data/` works
   (IMDSv1 and IMDSv2), and `ec2-metadata` is installed. Attach a role with Actions > Modify IAM
   role (or the IAM instance profile field in the launch wizard). The role must trust
@@ -532,10 +566,36 @@ does everything when `EC2_AGENT_URL` is empty (the Connect page says so).
 
 Known limitations:
 
-- Security group source CIDRs and outbound rules are not enforced; only the inbound TCP port
-  list decides which ports are published. UDP and ICMP rules are ignored on the VM ports.
-- The private IPv4 address the console shows is not the container's real address. Use the
-  private DNS name.
+- Only TCP ports are published on the VM (UDP and ICMP rules still apply between instances).
+- Use VPC CIDRs that don't overlap the classroom LAN, the Docker networks on the VM, or
+  `EC2_NETWORK_POOL` (100.64.0.0/16). Otherwise replies to those addresses stay inside the VPC.
+- RivanShell connects from outside the VPC (its own address on the VPC's Docker network), like
+  CloudShell: security group and network ACL rules apply to it, route tables don't.
+- IPv6 isn't supported in instances. Site-to-Site VPN connections are saved and shown in the
+  console but don't carry traffic.
+- Transit gateways only route between attached VPCs (no VPN or Direct Connect attachments).
+- Network Firewall: Suricata-format rule groups are saved but not enforced. Domain lists match
+  the TLS SNI and HTTP Host header with the iptables `string` module; if the VM's kernel lacks
+  it, domain rules are skipped and the rest of the policy still applies.
+- Instances can't open new connections to addresses on the Docker networks themselves (only
+  replies are allowed), so they can't reach Rivan's internal containers directly.
+
+### Default VPC
+
+Like AWS, every account gets a default VPC the first time it opens a VPC or EC2 page in a
+region: `172.31.0.0/16`, one public `/20` subnet per Availability Zone (auto-assign public IP on),
+an attached internet gateway, a main route table with `0.0.0.0/0 -> igw-...`, and the default
+network ACL and security group. It's listed first. If you delete it, it isn't created again.
+
+### RDS on the VPC network
+
+With `RDS_AGENT_URL` and `EC2_AGENT_URL` both set, each database gets a private IP in one of its
+subnet group's subnets and joins that VPC's Docker network. The database page shows the
+**Private IP address** and an **Endpoint inside the VPC**
+(`<id>.<hash>.<region>.rds.rivan.internal`, which instances resolve). Traffic from instances to
+the database goes through the database's VPC security groups, and peering, transit gateways and
+Network Firewall apply too. RivanShell (management network) and the public VM port of a
+publicly accessible database don't go through the security groups.
 - There is no systemd. Use `sudo service nginx start`; add service names to
   `/etc/rivan/autostart` to start them on every boot.
 - CPU and memory follow the instance type, capped by `EC2_MAX_CPUS` and `EC2_MAX_MB`. EBS size

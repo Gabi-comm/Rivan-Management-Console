@@ -143,13 +143,16 @@ async function attachInstance(ws, accountId, instanceId, user) {
     ws.close(4004, "The instance isn't running.");
     return;
   }
+  // `docker exec` keeps the container's NET_ADMIN (the agent uses it to apply the VPC rules).
+  // Start as root only to drop it, and NET_RAW, from the bounding set, then become the user,
+  // so `sudo iptables -F` in this shell fails just like it does over SSH.
   const exec = await container.exec({
-    Cmd: ["/bin/bash", "-l"],
+    Cmd: ["capsh", "--drop=cap_net_admin,cap_net_raw", `--user=${user}`, "--", "-l"],
     AttachStdin: true,
     AttachStdout: true,
     AttachStderr: true,
     Tty: true,
-    User: user,
+    User: "root",
     WorkingDir: user === "root" ? "/root" : `/home/${user}`,
     Env: ["TERM=xterm-256color", `USER=${user}`, `HOME=/home/${user}`],
   });
@@ -177,12 +180,15 @@ async function attachInstance(ws, accountId, instanceId, user) {
 }
 
 /** Join the account's EC2 network (if it has instances) so instances resolve by private DNS. */
+/** Join the account's EC2 VPC networks (rivan-ec2-<vpc-id>), so instances resolve by private DNS name. */
 async function joinEc2Network(accountId, container) {
-  const net = docker.getNetwork(`rivan-ec2-${accountId}`);
-  const info = await inspectOrNull(net);
-  if (!info) return;
-  if (Object.keys(info.Containers ?? {}).some((id) => id === container.id)) return;
-  await net.connect({ Container: container.id }).catch(() => {});
+  const nets = await docker.listNetworks({ filters: { label: ["rivan.role=ec2", `rivan.account=${accountId}`] } }).catch(() => []);
+  for (const n of nets) {
+    const net = docker.getNetwork(n.Id);
+    const info = await inspectOrNull(net);
+    if (!info || Object.keys(info.Containers ?? {}).some((id) => id === container.id)) continue;
+    await net.connect({ Container: container.id }).catch(() => {});
+  }
 }
 
 async function attach(ws, claims) {

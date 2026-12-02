@@ -9,6 +9,9 @@ import { RDS_CA, RDS_CLASSES, RDS_PARAMETERS, engineInfo, engineOfFamily, family
 import type { VpcType } from "./vpc-catalog";
 import { VpcInputError, getResource, listResources, type VpcResource } from "./vpc-store";
 import { ensureServiceLinkedRole } from "./iam-store";
+import { allocateIps } from "./ec2-plan";
+import { usedIps } from "./ec2-store";
+import { runtimeRefreshRegion } from "./ec2-runtime";
 
 /**
  * Rivan RDS. DB instances, snapshots and their settings are rows in vpc_resources
@@ -229,6 +232,7 @@ export async function createInstance(account: Account, region: string, input: Cr
   }
 
   const id = `db-${hex(17)}`;
+  const placement = placeInSubnet(account.id, subnets, az);
   const optionGroupId = input.optionGroupId || ensureDefaultOptionGroup(account, region, engine.id, version.major);
   const data = {
     identifier, engine: engine.id, engineVersion: version.version, major: version.major, family, instanceClass: cls!.id,
@@ -236,6 +240,7 @@ export async function createInstance(account: Account, region: string, input: Cr
     subnetGroupId: sng.id, securityGroupIds: sgIds, az, paramGroupId, optionGroupId, backupRetention,
     deletionProtection: !!input.deletionProtection, ca: RDS_CA.current, hostPort: null, paramStatus: "in-sync",
     lastBackupAt: null, restoredFrom: snapshot?.id ?? null, simulated: RDS_SIMULATED, ownerId: account.accountId, tags: [],
+    subnetId: placement?.subnetId ?? null, privateIp: placement?.privateIp ?? null,
   };
   if (!RDS_SIMULATED) {
     await agent.create({
@@ -252,13 +257,37 @@ export async function createInstance(account: Account, region: string, input: Cr
   return { id, password: input.autoPassword ? password : undefined };
 }
 
+/** A private IP for the database in its Availability Zone's subnet (like the RDS network interface). */
+function placeInSubnet(accountUuid: string, subnets: VpcResource[], az: string): { subnetId: string; privateIp: string } | null {
+  const subnet = subnets.find((s) => s.data.az === az) ?? subnets[0];
+  if (!subnet) return null;
+  const ip = allocateIps(String(subnet.data.cidr), usedIps(accountUuid, subnet.id), 1)?.[0];
+  return ip ? { subnetId: subnet.id, privateIp: ip } : null;
+}
+
+/** Databases created before they had a private IP get one (so they can join their VPC network). */
+function backfillPlacement(accountUuid: string, r: VpcResource): boolean {
+  if (r.data.privateIp || !r.data.subnetGroupId) return false;
+  const sng = getResource(accountUuid, String(r.data.subnetGroupId));
+  const subnets = ((sng?.data.subnetIds as string[]) ?? []).map((s) => getResource(accountUuid, s)).filter(Boolean) as VpcResource[];
+  const placement = placeInSubnet(accountUuid, subnets, String(r.data.az));
+  if (!placement) return false;
+  saveRow(accountUuid, { ...r, data: { ...r.data, ...placement } });
+  return true;
+}
+
 // ---------------- Status sync ----------------
 
 const TRANSITIONAL = ["creating", "starting", "stopping", "rebooting", "modifying", "backing-up", "deleting"];
 
 /** Bring transitional instances up to date with the agent (or the simulation clock). */
 export async function syncInstances(account: Account, region: string): Promise<VpcResource[]> {
-  const rows = list(account.id, region, "rds-instance");
+  let rows = list(account.id, region, "rds-instance");
+  let vpcChanged = false;
+  if (rows.some((r) => backfillPlacement(account.id, r))) {
+    vpcChanged = true;
+    rows = list(account.id, region, "rds-instance");
+  }
   await Promise.all(
     rows.filter((r) => TRANSITIONAL.includes(r.state) || (!RDS_SIMULATED && r.state === "available")).map(async (r) => {
       if (r.state === "backing-up") return;
@@ -287,6 +316,8 @@ export async function syncInstances(account: Account, region: string): Promise<V
           if (state !== r.state && state === "available" && r.state === "creating") {
             addRdsEvent(account, region, { id: r.id, name: r.name, type: "db-instance" }, "availability", "DB instance is available.");
           }
+          // Running or not changes who can reach it (its VPC network, peers' security group rules).
+          if (state !== r.state && (state === "available" || r.state === "available")) vpcChanged = true;
           if (state === "failed" && r.state !== "failed") {
             addRdsEvent(account, region, { id: r.id, name: r.name, type: "db-instance" }, "failure", `DB instance failed: ${s.message ?? "unknown error"}.`);
           }
@@ -297,6 +328,7 @@ export async function syncInstances(account: Account, region: string): Promise<V
     }),
   );
   runAutomatedBackups(account, region);
+  if (vpcChanged) await runtimeRefreshRegion(account, region);
   return list(account.id, region, "rds-instance");
 }
 
@@ -397,6 +429,8 @@ export async function modifyInstance(account: Account, id: string, input: Modify
   }
   const what = [...Object.keys(changes).filter((k) => !["stateSince", "paramStatus"].includes(k)), ...(input.password ? ["master password"] : [])];
   addRdsEvent(account, r.region, { id, name: r.name, type: "db-instance" }, "configuration change", `Modified ${what.join(", ")}.`);
+  // New security groups: new rules on the database and on instances that reference them.
+  if (changes.securityGroupIds) await runtimeRefreshRegion(account, r.region);
 }
 
 export async function deleteInstance(account: Account, id: string, opts: { finalSnapshotName?: string; retainBackups?: boolean }) {
@@ -419,6 +453,7 @@ export async function deleteInstance(account: Account, id: string, opts: { final
   }
   db.prepare("DELETE FROM vpc_resources WHERE account_id = ? AND id = ?").run(account.id, id);
   addRdsEvent(account, r.region, { id, name: r.name, type: "db-instance" }, "deletion", "DB instance deleted.");
+  await runtimeRefreshRegion(account, r.region);
 }
 
 // ---------------- Snapshots ----------------

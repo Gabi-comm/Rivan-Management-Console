@@ -376,9 +376,15 @@
       </li>
 
       <li>
-        <h3>Prove it works from RivanShell <span class="svc test">TEST</span></h3>
+        <h3>Prove it works <span class="svc test">TEST</span></h3>
         <ul>
-          <li>Open <b>RivanShell</b> (terminal icon in the header). In this lab it plays the part of your EC2 web server.</li>
+          <li><b>From the web server:</b> instance → <b>Connect → SSH client</b>, log in with SecureCRT and your key. Use the database's <b>Endpoint inside the VPC</b> (RDS → Connectivity &amp; security).</li>
+        </ul>
+<pre># On studentN-web: db-sg lets web-sg in on 3306
+sudo apt-get install -y mysql-client
+mysql -h &lt;endpoint-inside-the-VPC&gt; -u admin -p -e "SELECT 1;"</pre>
+        <ul>
+          <li><b>From RivanShell</b> (terminal icon in the header) for the rest. It sits on the cloud's management network, outside your VPC.</li>
         </ul>
 <pre># IAM: give the CLI your access key (region ap-southeast-1, output json)
 aws configure
@@ -407,6 +413,7 @@ aws s3 cp shop-*.sql s3://rivan-&lt;yourname&gt;-N/backups/</pre>
           <li>Account menu → Security credentials → <b>Deactivate</b> your access key. Run <span class="mono">aws s3 ls</span> again. What error do you get? Re-activate it.</li>
           <li>Try to add <span class="mono">0.0.0.0/0 → igw-…</span> to a route table <i>before</i> the IGW is attached (use a second test VPC). What does the console say?</li>
           <li>Try to create a subnet <span class="mono">10.N.1.128/25</span>. Why is it refused?</li>
+          <li>Remove the 3306 rule from <span class="mono">db-sg</span> and run the <span class="mono">mysql</span> command on the web server again. What happens? Put the rule back.</li>
         </ul>
         <div class="record"><span><b>Error 1</b> ______________________</span><span><b>Error 2</b> ______________________</span></div>
       </li>
@@ -442,10 +449,11 @@ aws s3 cp shop-*.sql s3://rivan-&lt;yourname&gt;-N/backups/</pre>
 
   <div class="notes">
     <strong>Lab notes.</strong>
-    In Rivan Console, <strong>RDS, S3, IAM access keys and RivanShell are real</strong>: the database is a live MySQL server and objects are really stored.
-    EC2 instances, security groups, route tables and endpoints are <strong>simulated</strong>: they are saved and checked like AWS, but don't boot a machine or filter packets.
-    That is why RivanShell stands in for the web server in task 8.
-    In real AWS you'd give the EC2 server an <strong>IAM role</strong> (instance profile) instead of an access key; Rivan doesn't have roles yet, so this lab uses an access key.
+    In Rivan Console, <strong>EC2 (Linux), RDS, S3, IAM and RivanShell are real</strong>: instances are live Linux machines you SSH into, the database is a live MySQL server on your VPC's private network, and objects are really stored.
+    <strong>Security groups, NACLs, route tables, the internet gateway, NAT, peering, transit gateways and Network Firewall are enforced</strong> on instance traffic. Site-to-Site VPN is saved only.
+    Every account also has a <strong>default VPC</strong> (<span class="mono">172.31.0.0/16</span>) in each region, like AWS; this lab builds its own VPC instead.
+    RivanShell is on the management network, so it can reach the database even though it isn't in web-sg.
+    In real AWS you'd give the EC2 server an <strong>IAM role</strong> (instance profile) instead of an access key typed into it; Rivan supports roles too, but this lab keeps the access key in RivanShell.
     <br><strong>Cleanup:</strong> terminate EC2 → delete RDS (no final snapshot) and its subnet group → delete the endpoint → detach and delete the IGW → delete the VPC → deactivate and delete the access key.
   </div>
 

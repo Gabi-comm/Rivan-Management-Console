@@ -5,6 +5,7 @@ import { getAccount } from "@/lib/session";
 import { createNetworkResource } from "@/lib/vpc-network";
 import { parentRegion } from "@/lib/vpc-plan";
 import { VpcInputError } from "@/lib/vpc-store";
+import { runtimeRefreshRegion } from "@/lib/ec2-runtime";
 
 /** Create any resource from the spec-driven list pages (VPC and RDS): { type, values }. */
 export async function POST(req: Request) {
@@ -20,7 +21,11 @@ export async function POST(req: Request) {
     if (body.type === "rds-snapshot") {
       return Response.json(await createSnapshot(account, region, String(values.instanceId ?? ""), String(values.name ?? ""), "manual"));
     }
-    return Response.json(createNetworkResource(account, region, body.type as NetworkType, values));
+    const created = createNetworkResource(account, region, body.type as NetworkType, values);
+    // A gateway endpoint adds routes to the chosen route tables; transit gateway attachments
+    // and firewall endpoints change what the routers and firewalls carry.
+    if (["endpoint", "tgw-attachment", "vpc-endpoint-association", "firewall"].includes(String(body.type))) await runtimeRefreshRegion(account, region);
+    return Response.json(created);
   } catch (err) {
     if (err instanceof VpcInputError) {
       return Response.json({ error: Object.values(err.errors)[0], errors: err.errors }, { status: 400 });

@@ -16,6 +16,37 @@ import {
 
 export type Route = { destination: string; target: string; state: string };
 
+export type RouteTargetKind = "igw" | "nat" | "endpoint" | "pcx" | "tgw" | "firewall";
+export type RouteTarget = { id: string; label: string; kind: RouteTargetKind };
+
+/**
+ * Targets a route table in `vpcId` can use, from the Region's resources: its internet gateways,
+ * NAT gateways and gateway endpoints, active peering connections it is part of, transit
+ * gateways it has an attachment to, and Network Firewall endpoints in the VPC.
+ */
+export function routeTargetsIn(all: VpcResource[], vpcId: string): RouteTarget[] {
+  const label = (id: string, name: string) => (name ? `${id} | ${name}` : id);
+  const out: RouteTarget[] = [];
+  for (const r of all) {
+    const t = r.type as string;
+    if ((t === "igw" || t === "nat" || t === "endpoint") && r.vpcId === vpcId) out.push({ id: r.id, label: label(r.id, r.name), kind: t });
+    else if (t === "pcx" && r.state === "active" && (r.vpcId === vpcId || r.data.peerVpcId === vpcId)) out.push({ id: r.id, label: label(r.id, r.name), kind: "pcx" });
+    else if (t === "tgw" && all.some((a) => (a.type as string) === "tgw-attachment" && a.data.tgwId === r.id && a.vpcId === vpcId)) out.push({ id: r.id, label: label(r.id, r.name), kind: "tgw" });
+    else if (t === "firewall" && r.vpcId === vpcId) {
+      for (const e of (r.data.endpoints as { endpointId: string; az: string }[]) ?? []) out.push({ id: e.endpointId, label: `${e.endpointId} | ${r.name} (${e.az})`, kind: "firewall" });
+    } else if (t === "vpc-endpoint-association" && r.vpcId === vpcId && r.data.endpointId) {
+      out.push({ id: String(r.data.endpointId), label: `${String(r.data.endpointId)} | ${r.name || "firewall"} (${String(r.data.az ?? "")})`, kind: "firewall" });
+    }
+  }
+  return out;
+}
+
+function regionResources(accountUuid: string, region: string): VpcResource[] {
+  return (db.prepare("SELECT * FROM vpc_resources WHERE account_id = ? AND region = ?").all(accountUuid, region) as {
+    id: string; region: string; type: string; name: string; vpc_id: string | null; state: string; data: string; created_at: number;
+  }[]).map((r) => ({ id: r.id, region: r.region, type: r.type as VpcResource["type"], name: r.name, vpcId: r.vpc_id, state: r.state, data: JSON.parse(r.data), createdAt: r.created_at }));
+}
+
 function write(r: VpcResource, data: Record<string, unknown>, name = r.name) {
   db.prepare("UPDATE vpc_resources SET name = ?, data = ? WHERE id = ?").run(name, JSON.stringify(data), r.id);
 }
@@ -111,7 +142,9 @@ export function updateRouteTable(accountUuid: string, id: string, change: RouteT
     }
     case "routes": {
       const blocks = [vpc.data.cidr as string, ...((vpc.data.secondaryCidrs as string[]) ?? [])];
-      const targets = new Set(items.filter((i) => ["igw", "nat", "endpoint"].includes(i.type)).map((i) => i.id));
+      const options = routeTargetsIn(regionResources(accountUuid, rt.region), rt.vpcId!);
+      const targets = new Set(options.map((o) => o.id));
+      const gatewayEndpoints = new Set(options.filter((o) => o.kind === "endpoint").map((o) => o.id));
       const errors: Record<string, string> = {};
       const seen = new Set<string>(blocks);
       const old = (rt.data.routes as Route[]) ?? [];
@@ -131,7 +164,7 @@ export function updateRouteTable(accountUuid: string, id: string, change: RouteT
         }
         if (seen.has(dest)) return (errors[`route${i}`] = `Destination ${dest} is already in this route table.`);
         if (!targets.has(target)) return (errors[`route${i}`] = "Choose a target in this VPC.");
-        if (dest.startsWith("pl-") !== target.startsWith("vpce-")) {
+        if (dest.startsWith("pl-") !== gatewayEndpoints.has(target)) {
           return (errors[`route${i}`] = "Gateway endpoints only route prefix lists.");
         }
         seen.add(dest);

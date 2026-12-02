@@ -82,7 +82,8 @@ services:
     restart: unless-stopped
 
   # EC2: runs each Linux instance as a container (sshd, user data, AWS CLI) on one network per
-  # account (rivan-ec2-<account>). Public instances get a VM port in 22000-23999 for each inbound
+  # VPC (rivan-ec2-<vpc-id>), with the VPC's route tables, network ACLs and security groups
+  # enforced inside each instance. Public instances get a VM port in 22000-23999 for each inbound
   # TCP port their security groups allow. Also serves the instance metadata service (IMDS) and
   # gets role credentials from web:3000. Internal only. Build the images first (ec2-image-*).
   ec2-agent:
@@ -94,6 +95,7 @@ services:
       EC2_MAX_CPUS: ${EC2_MAX_CPUS:-1}
       EC2_MAX_MB: ${EC2_MAX_MB:-1024}
       EC2_MAX_INSTANCES_TOTAL: ${EC2_MAX_INSTANCES_TOTAL:-30}
+      EC2_NETWORK_POOL: ${EC2_NETWORK_POOL:-100.64.0.0/16}
     volumes:
       # Root-equivalent on the VM, like the RDS agent. Only the web service can reach it.
       - /var/run/docker.sock:/var/run/docker.sock

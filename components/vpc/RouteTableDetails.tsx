@@ -13,6 +13,10 @@ import { CopyButton, ErrorAlert, KeyValue, Modal, Panel, StatusText, Tabs, send 
 import { btn, btnPrimary, field, fieldError } from "./styles";
 
 const dash = "–";
+const TARGET_KIND: Record<RouteTableView["targetOptions"][number]["kind"], string> = {
+  igw: "Internet Gateway", nat: "NAT Gateway", endpoint: "Gateway Endpoint", pcx: "Peering Connection",
+  tgw: "Transit Gateway", firewall: "Gateway Load Balancer Endpoint (Network Firewall)",
+};
 const ul = "underline decoration-1 underline-offset-2 hover:text-link";
 const stop = (e: MouseEvent) => e.stopPropagation();
 
@@ -310,7 +314,7 @@ function EditRoutesModal({ r, onClose }: { r: RouteTableView; onClose: () => voi
                     .filter((o) => (isPl ? o.kind === "endpoint" : o.kind !== "endpoint"))
                     .map((o) => (
                       <option key={o.id} value={o.id}>
-                        {o.kind === "igw" ? "Internet Gateway" : o.kind === "nat" ? "NAT Gateway" : "Gateway Endpoint"}: {o.label}
+                        {TARGET_KIND[o.kind]}: {o.label}
                       </option>
                     ))}
               </select>

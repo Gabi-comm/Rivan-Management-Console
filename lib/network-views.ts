@@ -1,6 +1,6 @@
 import "server-only";
 import type { CidrReservation, SubnetShare } from "./subnet-store";
-import type { Route } from "./route-table-store";
+import { routeTargetsIn, type Route, type RouteTarget } from "./route-table-store";
 import type { Tag } from "./vpc-plan";
 import { listResources, namesById, type FlowLog, type VpcResource } from "./vpc-store";
 import { arnFor, type RelatedResource } from "./vpc-views";
@@ -52,7 +52,7 @@ export type RouteTableView = {
   edgeIgw: { id: string; name: string; state: string } | null;
   vpcSubnets: { id: string; name: string; cidr: string; routeTableId: string | null; explicitTable: string | null }[];
   vpcIgws: { id: string; name: string }[];
-  targetOptions: { id: string; label: string; kind: "igw" | "nat" | "endpoint" }[];
+  targetOptions: RouteTarget[];
   tags: Tag[];
   flowLogs: FlowLog[];
   related: RelatedResource[];
@@ -184,9 +184,7 @@ export function listRouteTableViews(accountUuid: string, region: string, ownerId
         edgeIgw: igw ? { id: igw.id, name: igw.name, state: igw.state } : null,
         vpcSubnets: subnets.map((s) => ({ ...brief(s), routeTableId: (s.data.routeTableId as string) ?? null, explicitTable: explicitOf(s.id) })),
         vpcIgws: inVpc.filter((r) => r.type === "igw").map((g) => ({ id: g.id, name: g.name })),
-        targetOptions: inVpc
-          .filter((r) => r.type === "igw" || r.type === "nat" || r.type === "endpoint")
-          .map((r) => ({ id: r.id, label: label(r), kind: r.type as "igw" | "nat" | "endpoint" })),
+        targetOptions: routeTargetsIn(all, rt.vpcId!),
         tags: [...(rt.name ? [{ key: "Name", value: rt.name }] : []), ...((rt.data.tags as Tag[]) ?? [])],
         flowLogs: [],
         related: [
