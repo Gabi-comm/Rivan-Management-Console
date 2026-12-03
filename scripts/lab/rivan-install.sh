@@ -56,8 +56,9 @@ else
 fi
 
 step "5/6 Database images for RDS (MySQL, MariaDB, PostgreSQL)"
+echo "    About 1.5 GB in total. The progress bars below show it is still downloading."
 for img in mysql:8.4 mariadb:11.4 postgres:17; do
-  docker pull -q "$img" && ok "$img"
+  docker pull "$img" && ok "$img"
 done
 
 step "6/6 Done"
