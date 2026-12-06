@@ -31,14 +31,24 @@ type Ctx = {
   all: (t: string) => VpcResource[];
   listNames: Map<string, string>;
   members: (group: VpcResource) => VpcResource[];
+  /** "ec2": the page is shown inside the EC2 console, so links must not jump to the VPC console. */
+  frame?: "ec2";
 };
 
 const vpcLink = (id: unknown, ctx: Ctx): ReactNode =>
   typeof id === "string" && id ? (
-    <Link key={id} href={`/console/vpc/vpcs/${id}`} className="underline decoration-1 underline-offset-2 hover:text-link">
-      {id}
-      {ctx.names.get(id) ? ` | ${ctx.names.get(id)}` : ""}
-    </Link>
+    ctx.frame === "ec2" ? (
+      // Inside EC2 the VPC ID is plain text: a click selects the row instead of leaving EC2.
+      <span key={id}>
+        {id}
+        {ctx.names.get(id) ? ` | ${ctx.names.get(id)}` : ""}
+      </span>
+    ) : (
+      <Link key={id} href={`/console/vpc/vpcs/${id}`} className="underline decoration-1 underline-offset-2 hover:text-link">
+        {id}
+        {ctx.names.get(id) ? ` | ${ctx.names.get(id)}` : ""}
+      </Link>
+    )
   ) : (
     dash
   );
@@ -505,6 +515,7 @@ export async function NetworkResourcePage({
     all,
     listNames,
     members: (g) => resourceGroupMembers(account.id, region, g),
+    frame,
   };
 
   if (type === "dns-rule-group" && !showList && all(type).length === 0) {
