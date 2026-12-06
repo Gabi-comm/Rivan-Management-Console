@@ -4,7 +4,7 @@ import { InfoLink } from "@/components/console/InfoLink";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, type ReactNode } from "react";
-import { ChevronDown, ChevronLeft, ChevronRight, ExternalLink, Info, RotateCw, Search, Settings, X } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, Info, RotateCw, Search, Settings, X } from "lucide-react";
 import type { RelatedResource, VpcView } from "@/lib/vpc-views";
 import type { FlowLog } from "@/lib/vpc-store";
 import type { Tag } from "@/lib/vpc-plan";
@@ -663,7 +663,6 @@ function IntegrationsTab({ vpc }: { vpc: VpcView }) {
         </button>
         <div className="ml-auto flex gap-2">
           <button className={`${btn} px-2`} aria-label="Refresh" onClick={() => router.refresh()}><RotateCw size={16} /></button>
-          <span className={`${btn} cursor-default`}>Learn more <ExternalLink size={14} /></span>
         </div>
       </div>
       {expanded && (
