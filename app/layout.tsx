@@ -19,7 +19,13 @@ export const metadata: Metadata = {
   },
   description:
     "Rivan Console: your own cloud for VPC, EC2, RDS and S3, running in your lab.",
-  icons: { icon: "/rivan-logo.png" },
+  icons: {
+    icon: [
+      { url: "/favicon.ico", sizes: "any" },
+      { url: "/rivan-console-icon.png", type: "image/png", sizes: "512x512" },
+    ],
+    apple: "/apple-touch-icon.png",
+  },
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
