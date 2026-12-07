@@ -3,15 +3,10 @@
 **Rivan Console** is a self-hosted, cloud-style management console for lab networks. It runs on a
 VMware Ubuntu VM with its own IP address, so any browser on the LAN can open it. Users create a
 Rivan account, pick a region, and manage cloud building blocks: **VPC, EC2, RDS and S3**.
-
-> Built by Rivan Security Inc Academy for networking and cloud practice.
-> Full requirements: [requirement.md](requirement.md)
-
 ---
 
 ## Contents
 
-- [Features](#features)
 - [Architecture](#architecture)
 - [Tech stack](#tech-stack)
 - [Quick start (local development)](#quick-start-local-development)
@@ -24,73 +19,6 @@ Rivan account, pick a region, and manage cloud building blocks: **VPC, EC2, RDS 
 - [Project structure](#project-structure)
 - [Security notes](#security-notes)
 - [Roadmap](#roadmap)
-
----
-
-## Features
-
-### Phase 1 (done)
-
-| Area | What it does |
-|------|--------------|
-| **Landing page** | Hero with an animated RivanShell demo, a 7-step "How it works" topology animation, service cards, lab setup steps |
-| **Sign up** | Email + Rivan account name → **Security Verification** (CAPTCHA with audio and refresh) → **Confirm it's you** → **6-digit email code** → **root password** → account created with a 12-digit account ID |
-| **Sign in** | Email + password, 8-hour session, rate-limited |
-| **Console header** | Service search (`Alt+S`), all-services menu, **RivanShell** (real Ubuntu bash), notifications (events + running services), **region / Local Zone picker**, account menu (account ID, name, email, sign out) |
-| **Console Home** | **Recently visited** services, **Cost and usage** (month-to-date cost, forecasted month-end cost, 6-month stacked chart by service) |
-
-### Phase 2: VPC (done)
-
-| Area | What it does |
-|------|--------------|
-| **VPC dashboard** | Create VPC / Launch EC2 Instances, **Resources by Region** cards (18 resource types, current region + "See all regions"), Refresh, Service Health / Settings / Network Manager rail |
-| **Sidebar** | Every VPC section (Virtual private cloud, Security, PrivateLink and Lattice, DNS firewall, Network Firewall, VPN, Verified Access, Transit gateways, Traffic Mirroring), **Filter by VPC** |
-| **Your VPCs** | Filterable table (ARN copy, state, encryption, CIDRs…), Copy ARNs, Actions (Edit VPC settings, Manage tags, Delete VPC), bottom details pane, **VPC encryption controls** tab |
-| **Create VPC** | *VPC only* or *VPC and more*: CIDR with IP counts, IPv6, tenancy, encryption control, 1-3 AZs, public/private subnets, custom subnet CIDRs, NAT (regional / zonal), S3 gateway endpoint, DNS options, tags, live **Preview** map, **Preview code** (Rivan CLI) |
-| **Create VPC workflow** | Step-by-step creation log with links to every new resource, then **View VPC** |
-| **VPC details** | Details plus **Resource map** (hover to trace traffic, Show all details), **CIDRs** (add/remove secondary blocks), **Flow logs** (create/delete), **Tags** (manage), **Related resources** drawer, **Integrations** (internet monitor) |
-| **Subnets** | Multi-select list (ARN, AZ, route table, NACL…), Actions (subnet settings, replace route table / network ACL, CIDR reservations, share, flow logs, tags, delete), detail tabs (Route table, Network ACL, CIDR reservations, Sharing…), **Create subnet** with several subnets at once and overlap checks |
-| **Route tables** | List with explicit/edge associations and Main, tabs for **Routes** (edit to IGW / NAT targets), **Subnet associations**, **Edge associations**, Route propagation, Tags; Set main route table, **Create route table**, delete |
-| **Resource lists** | Internet gateways, NAT gateways, Elastic IPs, endpoints, network ACLs, security groups, DHCP option sets |
-
-NAT gateways and their Elastic IPs are metered hourly, so they appear in **Cost and usage** on Console Home.
-
-### Phase 3: EC2 (done)
-
-| Area | What it does |
-|------|--------------|
-| **EC2 dashboard** | Regional resource counts, refresh, launch shortcut, and links to instances, key pairs, volumes and VPC networking |
-| **Instances** | Filterable list and details, tags, start/stop/reboot/terminate, **Connect**, and **Actions** for instance type, security groups and termination protection |
-| **Launch instance** | Wizard with name and tags, AMI, instance type, key pair, VPC/subnet, public IPv4, existing or new security group, root volume, user data, termination protection and launch count |
-| **Key pairs** | Create RSA or ED25519 keys with a one-time private key download, import public keys, view fingerprints and delete keys |
-| **Volumes** | Root EBS volumes, attachment and performance details, delete-on-termination setting, and deletion of available volumes |
-| **Instance types** | Browse vCPU, memory, networking and on-demand prices |
-| **AMI catalog** | Linux and Windows images with platform, architecture, default user and root volume requirements |
-
-EC2 instances are **simulated lab resources**: no real VM is started, so SSH/RDP to them will not
-connect. The **Connect** dialog shows the real-world workflow for practising connection setup.
-
-### Phase 4: RDS (done)
-
-| Area | What it does |
-|------|--------------|
-| **DB instances** | MySQL, MariaDB and PostgreSQL databases, networking, credentials, parameters, events and metrics |
-| **Snapshots** | Manual and automated snapshots, restores, retained backups and exports to S3 |
-
-RDS runs real database containers through the internal RDS agent on the VM. Without
-`RDS_AGENT_URL`, local development uses an explicitly labelled simulation.
-
-### Phase 5: S3 (done)
-
-| Area | What it does |
-|------|--------------|
-| **Buckets** | Globally unique names, region, tags, Block Public Access, policy, versioning, website and lifecycle |
-| **Objects** | Real streamed uploads/downloads, folders, copy, tags, metadata, storage classes and version history |
-| **Sharing** | Policy-controlled public access and expiring GET/PUT presigned URLs usable across the LAN |
-| **Metrics** | Account quota, region/class storage breakdowns and 14 daily BucketSizeBytes / NumberOfObjects points |
-| **Integrations** | VPC flow-log samples, RDS snapshot exports, cost meters and notifications |
-
----
 
 ## Architecture
 
