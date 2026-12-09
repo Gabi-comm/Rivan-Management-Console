@@ -623,7 +623,12 @@ async function publicDispatch(
         throw new S3Error("InvalidObjectState: restore the archived object first.", 403);
       const redirect = detailsOf(row).systemMetadata["x-amz-website-redirect-location"];
       if (redirect) return new Response(null, { status: 301, headers: { Location: redirect } });
-      return objectResponse(req, row, false, status);
+      const page = objectResponse(req, row, false, status);
+      // Website documents load in a CSP sandbox, so the page's origin is opaque ("null") and
+      // every request it makes is cross-site. With CORP same-site the browser blocks the site's
+      // own CSS, images and scripts. Website objects are public by policy, so allow them.
+      page.headers.set("Cross-Origin-Resource-Policy", "cross-origin");
+      return page;
     }
     if (!key) {
       if (req.method !== "GET" || url.searchParams.get("list-type") !== "2") {

@@ -845,6 +845,9 @@ describe("public and website response security", () => {
     expect(missing.status).toBe(404);
     expect(await missing.text()).toBe("Missing");
     expect(missing.headers.get("x-content-type-options")).toBe("nosniff");
+    // Sandboxed website pages (opaque origin) must still load their own CSS and images.
+    expect(missing.headers.get("cross-origin-resource-policy")).toBe("cross-origin");
+    expect(index.headers.get("cross-origin-resource-policy")).toBe("cross-origin");
     store.updateBucket(account, "test-bucket", { op: "block-public-access", settings: DEFAULT_BPA });
     expect(
       (await http.publicS3(new Request("http://localhost/s3-website/test-bucket/"), "test-bucket", [], true))
